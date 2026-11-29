@@ -951,7 +951,7 @@ jq -n '{
   e2e_checks:["E1-editor: 编辑账号保存业务信息", "E2-viewer: 查看者独立 Edge Guest 只读并验证写入 403"],
   e2e_plan:[
     {id:"E1", scenario:"E1-editor: 编辑账号保存业务信息", capability_basis:"候选支持编辑登录", entrypoint:"qa/e2e.py run", preflight_hint:"qa/e2e.py preflight", preserve_first_run:false},
-    {id:"E2", scenario:"E2-viewer: 查看者独立 Edge Guest 只读并验证写入 403", capability_basis:"QA 夹具注册临时 VIEWER", entrypoint:"qa/e2e.py run --with-viewer", preflight_hint:"qa/e2e.py preflight --with-viewer", preserve_first_run:false}
+    {id:"E2", scenario:"E2-viewer: 查看者独立 Edge Guest 只读并验证写入 403", capability_basis:"QA 夹具注册临时 VIEWER", entrypoint:"QA_FIXTURE_MODE=viewer qa/e2e.py run --with-viewer", preflight_hint:"QA_FIXTURE_MODE=viewer qa/e2e.py preflight --with-viewer", preserve_first_run:false}
   ],
   previous_blocker_dispositions:[], requires_human_decision:false, blocking_issues:[], non_blocking_notes:[],
   requirements_coverage:[{
@@ -964,6 +964,7 @@ E2E_EVIDENCE_BRANCH="qa/test17-none" REVIEWS_ROOT="$req_rev" run_loop review
 assert_calls "$((before_req_app + 1))" 'set-state pr 7 approved'
 grep -Fq 'REQ-VIEWER-E2E' "$fixture/review-comment" || fail '评审报告未渲染必验条款编号 REQ-VIEWER-E2E'
 grep -Fq '`scheduled_e2e` (E2)' "$fixture/review-comment" || fail '评审报告未渲染 scheduled_e2e (E2) 放行去向'
+grep -Fq '仅在目标环境可执行的关闭条件' "$fixture/last-prompt" || fail 'Review 未收到实机预检转必验的规则'
 
 # 17c: E2E 对查看者场景仍记 NOT_RUN 却输出 verdict=pass -> 宿主机拒绝放行（不转 e2e-passed，强制转 blocked）
 before_nr_pass="$(grep -Fxc -- 'set-state pr 7 e2e-passed' "$fixture/calls" || true)"
@@ -980,6 +981,8 @@ E2E_ROOT="$fixture/e2e-viewer-not-run" run_loop e2e
 assert_calls "$before_nr_pass" 'set-state pr 7 e2e-passed'
 assert_calls "$((before_nr_blk + 1))" 'set-state pr 7 blocked'
 grep -Fq '固化到项目维护 QA 入口' "$fixture/last-prompt" || fail 'E2E 提示词未包含可复用 QA 准备交接给 Dev 的规则'
+grep -Fq 'QA_FIXTURE_MODE=viewer qa/e2e.py run --with-viewer' "$fixture/last-prompt" || fail 'E2E 运行入口缺少场景启动参数'
+grep -Fq 'QA_FIXTURE_MODE=viewer qa/e2e.py preflight --with-viewer' "$fixture/last-prompt" || fail 'E2E 预检缺少场景启动参数'
 
 # 18. 非连续/语义化 e2e_plan ID（E0 / E1 / REQ-VIEWER-E2E / E2）全链路编号交接回归（复现 PR #491 误拦）
 id_rev="$fixture/reviews-plan-ids"
@@ -1076,6 +1079,28 @@ E2E_EVIDENCE_BRANCH="qa/test18-none" REVIEWS_ROOT="$id_rev" run_loop review
 grep -Fq '防漂移保护' "$fixture/review-comment" || fail '未触发防漂移保护提示'
 jq -eRs -L "$fixture/workflow" 'include "workflow-e2e"; review_metadata | [.e2e_plan[].id] == ["E0","E1","REQ-VIEWER-E2E","E2"]' < "$fixture/review-comment" >/dev/null \
   || fail '防漂移保护未同步恢复 e2e_plan 权威编号'
+
+# 18e: 固定基线允许更新现有场景的执行参数，但不得发布指向被丢弃场景的实测条款。
+before_drift_approved="$(grep -Fxc -- 'set-state pr 7 approved' "$fixture/calls" || true)"
+jq '.requirements_coverage = [{id:"REQ-PREFLIGHT", requirement:"实测预检", status:"partial", requires_real_e2e:true,
+  disposition:"scheduled_e2e", e2e_plan_ids:["DRIFT-1"], waiver_ref:"", evidence:"待 QA 实测"}]' "$fixture/verdict.json" > "$fixture/new-verdict"
+mv "$fixture/new-verdict" "$fixture/verdict.json"
+set_pr_body 'Closes #42 锁定计划外的实测项'
+E2E_EVIDENCE_BRANCH="qa/test18-none" REVIEWS_ROOT="$id_rev" run_loop review
+assert_calls "$before_drift_approved" 'set-state pr 7 approved'
+grep -Fq '实测条款引用了锁定基线之外的场景' "$fixture/loop.log" || fail '未发现指向已丢弃场景的实测条款'
+
+jq -s '.[0] + (.[1] | {e2e_checks, e2e_plan})
+  | .requirements_coverage[0].e2e_plan_ids = ["E0"]
+  | .e2e_plan[0].entrypoint = "QA_FIXTURE_MODE=viewer qa/run.py --preflight"
+  | .e2e_plan[0].preflight_hint = "在 QA 主机用 viewer 参数运行"' \
+  "$fixture/verdict.json" "$id_rev/pr-7/e2e-checks-baseline.json" > "$fixture/new-verdict"
+mv "$fixture/new-verdict" "$fixture/verdict.json"
+set_pr_body 'Closes #42 更新既有场景启动参数'
+E2E_EVIDENCE_BRANCH="qa/test18-none" REVIEWS_ROOT="$id_rev" run_loop review
+assert_calls "$((before_drift_approved + 1))" 'set-state pr 7 approved'
+jq -e '.e2e_plan[0] | .id == "E0" and .preserve_first_run and (.entrypoint | startswith("QA_FIXTURE_MODE=viewer "))' \
+  "$id_rev/pr-7/e2e-checks-baseline.json" >/dev/null || fail '既有场景启动参数未保存到基线'
 rm -f "$fixture/issue.json"
 
 # 19. 终审要求复验时，父提交的评审签核不能把新 HEAD 直接送进 E2E 队列。

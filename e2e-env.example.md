@@ -6,6 +6,7 @@
 - Docker / 远端验收主机：`<填写连接方式，例如本机直连 docker / docker context use zapto / ssh zapto>`
 - 首选验收入口：`<例如优先按仓库 qa/README.md 使用 ./qa/env.sh，或按 qa/dind/README.md 使用 qa/dind/run.py>`
 - 已有基线 `QA_ROOT`：`<例如 /home/simon/.local/state/workspace-qa（已含 base 基线时优先复用）>`
+- 场景启动参数：`<例如验收某场景时，在目标 QA 主机为本场景设置 QA_BROWSER_BACKEND 及对应路径，再执行预检、运行和回收命令>`。Review 在 `e2e_plan` 指定该场景的入口和参数。只在目标 QA 环境可完成的预检一并列入必验项，由独立 E2E 在目标主机执行并留证。
 
 ## Windows 原生浏览器驱动配置（如仓库需要 Edge Guest 验收）
 - `QA_WINDOWS_NODE`：`<例如 C:\Program Files\nodejs\node.exe>`

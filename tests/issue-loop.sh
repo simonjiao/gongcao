@@ -505,6 +505,8 @@ assert_calls 1 'set-state issue 19 in-review'
 grep -Fq 'resume thread-abc-123' "$fixture/codex-args.log" || fail '缺项证据补齐未续接原会话'
 grep -Fq 'blocker-b' "$fixture/prompt-2.txt" || fail '原会话补齐提示词未指出缺失的 blocker-b'
 grep -Fq '探针失败退出时恢复原值' "$fixture/prompt-2.txt" || fail '原会话补齐提示词未附带缺失项关闭条件'
+grep -Fq '仅缺这些实机结果无需标记 `blocked`' "$fixture/prompt-1.txt" || fail 'Dev 应将目标 QA 环境预检交给独立验收'
+grep -Fq '仅缺这些实机结果无需标记 `blocked`' "$fixture/prompt-2.txt" || fail 'Dev 证据补齐应保留目标 QA 环境预检交接规则'
 line_checklist="$(grep -n '本轮待关闭阻塞项与关闭条件' "$fixture/prompt-1.txt" | head -n 1 | cut -d: -f1)"
 line_issue_body="$(grep -n 'UNIQUE_ISSUE_19_BODY' "$fixture/prompt-1.txt" | head -n 1 | cut -d: -f1)"
 [[ -n "$line_checklist" && -n "$line_issue_body" && "$line_checklist" -lt "$line_issue_body" ]] \

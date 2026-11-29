@@ -1549,7 +1549,7 @@ while true; do
           [.[] | "- " + (if ((.id // "") | test("\\S")) then "`" + .id + "` " else "" end) + .name + (if ((.details // "") | test("\\S")) then "：" + .details else "" end)] | join("\n")
         ' <<<"$e2e_passed_scenarios_json" 2>/dev/null || true)"
         if [[ -n "$e2e_passed_md" ]]; then
-          e2e_regression_guard_section=$'\n\n'"### 上轮 E2E 已通过子场景（只读回归保护清单）"$'\n'"以下子场景在上一轮真实 E2E 中已通过，本轮修复必须保持其不受破坏："$'\n'"${e2e_passed_md}"$'\n'"- **严禁**把针对单一失败场景的新增前置校验（如登录前窗口前台锁、环境断言）放到所有子场景或清理故障模式的公共入口之前，导致已通过路径在进入测试点前即被阻断；"$'\n'"- 若本轮改动了 \`qa/\` 文件，必须在返回结果的 \`e2e_regression_guard\` 中说明如何保证上述已通过子场景不受影响及对应的本地静态/单元测试验证；"$'\n'"- 若根因属于离线 sandbox 无法复现与验证的外部 OS/桌面交互限制（如 Windows RDP foreground lock），请勿盲目堆叠无法本地验证的 hack，直接输出 \`status: \"blocked\"\` 写清所需的人工/环境确认项。"
+          e2e_regression_guard_section=$'\n\n'"### 上轮 E2E 已通过子场景（只读回归保护清单）"$'\n'"以下子场景在上一轮真实 E2E 中已通过，本轮修复必须保持其不受破坏："$'\n'"${e2e_passed_md}"$'\n'"- **严禁**把针对单一失败场景的新增前置校验（如登录前窗口前台锁、环境断言）放到所有子场景或清理故障模式的公共入口之前，导致已通过路径在进入测试点前即被阻断；"$'\n'"- 若本轮改动了 \`qa/\` 文件，必须在返回结果的 \`e2e_regression_guard\` 中说明如何保证上述已通过子场景不受影响及对应的本地静态/单元测试验证。"
         fi
       fi
     fi
@@ -1568,7 +1568,7 @@ while true; do
         [.[] | "- `" + .id + "`" + (if ((.verification // "") | test("\\S")) then "\n  - 关闭条件：" + .verification else "" end)] | join("\n")
       ' <<<"$expected_review_blockers_json" 2>/dev/null || true)"
       if [[ -n "$rework_checklist_md" ]]; then
-        rework_checklist_section=$'\n\n'"### 本轮待关闭阻塞项与关闭条件（请逐项核验并提交对应证据）"$'\n'"${rework_checklist_md}"$'\n'"- 提交前请逐条核对上述每项关闭条件中的**前置状态/边界输入、操作与预期结果**（包括关闭态/异常退出恢复路径；若关闭条件要求从某个关闭态起测，仅测开启态不算关闭），并在返回结果的 \`blocker_resolutions\` 中按阻塞编号逐项填写 \`precondition_covered\`、\`test_or_check\` 与 \`result\`。真实 Doris 与浏览器 E2E 仍交由独立 E2E 执行。"
+        rework_checklist_section=$'\n\n'"### 本轮待关闭阻塞项与关闭条件（请逐项核验并提交对应证据）"$'\n'"${rework_checklist_md}"$'\n'"- 逐条核对关闭条件的前置状态、操作和预期结果，覆盖本地可验证的边界及异常恢复。按阻塞编号填写对应证据。仅在目标 QA 环境可验证的部分，写清所需启动参数、维护命令、预期结果和待实测项，供 Review 列入 E2E 计划。"
       fi
     fi
     if [[ -n "$final_gate_feedback" ]]; then
@@ -1585,7 +1585,7 @@ while true; do
     developer_result_section="$("$CAT_BIN" <<EOF
 5. 最终按 JSON Schema 返回开发结果。
    - 开发和内部验证完成后，设置 \`status\` 为 \`completed\`，在 \`summary\` 中用中文说明改动、内部验证结果、E2E 执行情况和潜在风险。将 \`blocked_reason\` 留空。
-   - 若本轮为评审返工且上方列出了待关闭阻塞编号，必须在 \`blocker_resolutions\` 中逐项列出每个阻塞 \`id\` 对应的 \`precondition_covered\`（覆盖的前置状态/边界输入）、\`test_or_check\`（执行的内部测试或检查）与 \`result\`（通过结果）；非评审返工或无阻塞编号时返回空数组 \`[]\`。
+   - 若本轮为评审返工且上方列出了待关闭阻塞编号，必须在 \`blocker_resolutions\` 中逐项列出每个阻塞 \`id\` 对应的 \`precondition_covered\`（覆盖的前置状态/边界输入）、\`test_or_check\`（执行的内部测试或检查）与 \`result\`（实际结果，并注明待 QA 实测的部分）；非评审返工或无阻塞编号时返回空数组 \`[]\`。
    - **验证覆盖与复用表（\`verification_matrix\`）**：只要本轮新增或修改了任何内部测试或 \`qa/\` 文件，必须在 \`verification_matrix\` 中逐项列出 \`target\`（验证目标）、\`existing_entry\`（已有测试/QA 入口及源码断言）、\`gap\`（现有覆盖缺口）、\`action\`（\`REUSE\` / \`EXTEND\` / \`NEW\`）与 \`rationale\`（为何必要、少了会漏掉什么）；未改动测试与 \`qa/\` 时返回 \`[]\`。
    - **测试/QA 规模与范围说明（\`size_justification\`）**：若测试增量超出 Issue 估算（或超过生产代码 1.5 倍且 > 80 行）、\`qa/\` 驱动新增超过 150 行、或触及通用 QA 运行时/基础设施文件，应先核查并精简冗余测试或收回非必要改动；确属必要时必须在 \`size_justification\` 中逐项说明理由，否则留空 \`""\`。
    - **E2E 已通过子场景防回归说明（\`e2e_regression_guard\`）**：当本轮为 E2E 返工、上方列出了「上轮 E2E 已通过子场景」且改动了 \`qa/\` 文件时，必须在 \`e2e_regression_guard\` 中说明为何不会阻断已通过子场景/清理模式及本地验证结果；其他情况留空 \`""\`。
@@ -1616,6 +1616,7 @@ EOF
     issue_and_feedback_block=$'\n\n'"### Issue 内容"$'\n'"${body}${merge_conflict_section}${review_feedback_section}"
   fi
 
+  qa_handoff_rule='**目标 QA 环境的预检和实测都交给独立 E2E。** 若沙箱缺少仅在 QA 环境使用的浏览器、窗口管理器、引擎或权限，用本地测试核对入口及分支，记录目标环境的启动参数、命令和预期结果。代码修复与本地检查完成后返回 `completed`，仅缺这些实机结果无需标记 `blocked`，也不得将替身测试写成实机通过。'
   prompt="$("$CAT_BIN" <<EOF
 请处理以下 GitHub Issue：
 
@@ -1632,6 +1633,7 @@ EOF
 2. 仅完成开发实现和相关内部验证（如类型检查、构建检查、改动相关的单元测试或模块级测试）。
    - **最小必要测试集**：先检索现有测试文件与断言，优先复用或在相邻用例上扩展（\`REUSE / EXTEND\`），不复制整套 fixture 起重复用例；新增测试行数明显超出 Issue 估算前先自查是否存在重复或低价值测试。
 3. **不需要执行 E2E（端到端）验证**（例如浏览器自动化 E2E、启动完整外部依赖服务或全链路集成环境测试）；不要在 E2E 环境准备上耗费时间。
+   - ${qa_handoff_rule}
    - **可复用 E2E 入口与准备步骤沉淀**：若本次 Issue 引入**新的用户可见页面流程**、明确要求真实引擎/浏览器验收，或 Review / E2E 退回要求补齐 QA 准备步骤，且目标仓库维护了可复用的 QA/E2E 入口（如 \`qa/README.md\` 登记的 action 目录或维护中的 Playwright spec）且原始 Issue 未禁止改动 \`qa/\`，当既有入口尚未覆盖时，应按仓库 \`REUSE / EXTEND\` 规范在当前 PR 中对既有入口/驱动做**最小可复用扩展**（不另建新 QA 框架，**不在功能 PR 中顺手重构通用 QA 运行时或跨单进程回收底座**；若确需通用 QA 基础设施改造，记录缺口或标为 \`blocked\` 交由独立基础设施单处理）：
      - 优先在现有 \`qa/\` 入口中补齐系统支持的**可复用准备步骤**（如用系统支持的方式创建测试用户/身份、授予同一表对或资源的读取权限、准备隔离夹具），并提供清晰的**预检、运行和清理**命令/步骤；
      - 若 Issue 验收标准同时明确要求真实引擎/浏览器下的**反例或边界场景**（如跨对象/无权拒绝、并发或慢响应切表隔离），一并纳入该既有维护入口，避免下游 \`codex-e2e\` 临场拼装一次性脚本反复试错；
@@ -1780,7 +1782,7 @@ EOF
       evidence_retries=$((evidence_retries + 1))
       printf '[%s] 警告：Issue #%s 第 %d 次执行缺少评审阻塞或测试规模证据，3s 后续接原会话 (%s) 补齐（第 %d/%d 次重试）...\n' \
         "$("$DATE_BIN" '+%F %T')" "$number" "$attempt" "${current_session_id:-new}" "$evidence_retries" "$max_e_retries" >&2
-      current_prompt="你上一次提交的结果缺少以下必交证据（宿主机实测工作树相对 ${base_ref} 的变更规模：$(render_diff_metrics_markdown "$JQ_BIN" "$live_metrics_json" "$issue_test_budget" | tr '\n' ' ')）："$'\n'"${missing_evidence}"$'\n\n'"请保留当前 worktree 中已完成的有效代码改动（不要执行 git commit/push）："$'\n'"1. 若缺少评审阻塞项关闭证据且尚未覆盖要求的前置状态/边界输入/失败恢复路径，请先补齐定向内部测试并运行通过（真实 Doris 与浏览器仍由独立 E2E 执行）；"$'\n'"2. 若触发了测试/QA 规模或通用 QA 运行时复核信号，请先自查并精简重复/低价值测试或收回非必要改动；确属必要则在 size_justification 中写清原因；"$'\n'"3. 若本轮为 E2E 返工且改动了 qa/ 文件，请核查未收紧公共前置 gate 破坏上轮已通过的子场景，并在 e2e_regression_guard 中写明保护方式与本地验证结果；"$'\n'"4. 在 verification_matrix 中逐项补齐每个测试/QA 改动的 target、existing_entry、gap、action（REUSE/EXTEND/NEW）与 rationale，并按 JSON Schema 返回完整结果。"
+      current_prompt="你上一次提交的结果缺少以下必交证据（宿主机实测工作树相对 ${base_ref} 的变更规模：$(render_diff_metrics_markdown "$JQ_BIN" "$live_metrics_json" "$issue_test_budget" | tr '\n' ' ')）："$'\n'"${missing_evidence}"$'\n\n'"请保留当前 worktree 中已完成的有效代码改动（不要执行 git commit/push）："$'\n'"1. 补齐评审阻塞项中前置状态、边界输入和失败恢复的本地定向测试。${qa_handoff_rule}"$'\n'"2. 若触发了测试/QA 规模或通用 QA 运行时复核信号，请先自查并精简重复/低价值测试或收回非必要改动；确属必要则在 size_justification 中写清原因；"$'\n'"3. 若本轮为 E2E 返工且改动了 qa/ 文件，请核查未收紧公共前置 gate 破坏上轮已通过的子场景，并在 e2e_regression_guard 中写明保护方式与本地验证结果；"$'\n'"4. 在 verification_matrix 中逐项补齐每个测试/QA 改动的 target、existing_entry、gap、action（REUSE/EXTEND/NEW）与 rationale，并按 JSON Schema 返回完整结果。"
       if [[ -z "$current_session_id" ]]; then
         current_prompt="${prompt}"$'\n\n'"${current_prompt}"
       fi

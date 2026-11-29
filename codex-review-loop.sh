@@ -953,8 +953,14 @@ EOF
     baseline_issue_body_sha="$("$JQ_BIN" -r '.issue_body_sha // ""' "$e2e_baseline_file")"
     if (( is_e2e_handoff == 0 )) && [[ "$issue_body_sha" == "$baseline_issue_body_sha" ]]; then
       e2e_baseline_locked=1
-      _bl_items="$("$JQ_BIN" -r -L "$SCRIPT_DIR" --argjson checks "$baseline_e2e_checks" --argjson plan "$baseline_e2e_plan" 'include "workflow-e2e"; required_e2e_items($checks; $plan)[] | "- " + .id + " " + .description' <<<"null")"
-      e2e_baseline_section=$'\n\n'"## 已锁定 E2E 必验基线（宿主机防漂移保护）"$'\n'"- 本 PR 既往 approve 已确立以下 \`e2e_checks\` / \`e2e_plan\` 基线，且关联 Issue 正文未发生变更、本轮亦非 E2E \`return_to_review\` 交接。"$'\n'"- **禁止将上轮 E2E 报告中的外部 OS/桌面故障现场（如特定宿主机前台窗口状态、RDP 桌面环境异常等原始 Issue 未要求的条件）倒灌扩写进 \`e2e_checks\` 或篡改 \`e2e_plan\` 编号**；若本轮 approve 且仍需 \`run_e2e\`，宿主机将自动沿用下方既有基线（除非走有效 \`skip_already_passed\` / \`skip_not_needed\`）："$'\n'"${_bl_items}"
+      _bl_items="$("$JQ_BIN" -r -L "$SCRIPT_DIR" --argjson checks "$baseline_e2e_checks" --argjson plan "$baseline_e2e_plan" '
+        include "workflow-e2e";
+        if $plan | valid_e2e_plan then $plan[] | "- " + .id + " " + .scenario
+          + "\n  - 入口 " + .entrypoint + "\n  - 预检 " + .preflight_hint
+          + "\n  - 首跑保留 " + (.preserve_first_run | tostring)
+        else required_e2e_items($checks; $plan)[] | "- " + .id + " " + .description end
+      ' <<<"null")"
+      e2e_baseline_section=$'\n\n'"## 已锁定 E2E 必验基线（宿主机防漂移保护）"$'\n'"- 本 PR 既往 approve 已确立以下 \`e2e_checks\` / \`e2e_plan\` 基线，且关联 Issue 正文未发生变更、本轮亦非 E2E \`return_to_review\` 交接。"$'\n'"- **禁止将上轮 E2E 报告中的外部 OS/桌面故障现场倒灌为必验条件。** 保留既有条款和全部场景编号、顺序、描述与首跑要求。在这些内容一致时，可以更新现有场景的执行入口、启动参数、预检和候选能力依据："$'\n'"${_bl_items}"
     fi
   fi
 
@@ -1071,7 +1077,8 @@ ${pr_diff_snippet:-"(空 diff)"}
    - 若改动扩展了兼容行为或改变共享模块、持久化数据、状态机等现有契约，请核对 Issue 中的具体要求或已有授权。将当前 PR 引入的未授权扩展列为阻塞项，指出需要收回的改动或待确认的范围。
    - 修复建议也须遵守相同的授权范围。发现读取或展示口径不一致时，优先建议在读取或展示层处理，并核查是否能保留现有写入、摘要和重放行为。证据无法确认根因时注明证据缺口。若满足 Issue 必须变更持久化或共享契约且缺少授权，输出 \`request_changes\`，将 \`requires_human_decision\` 设为 \`true\`，并在修复建议中写明待授权的契约和影响。其余情况该字段为 \`false\`。
 3. **关于 E2E 验证、测试规模与前置条件核对**：本工作流明确约定开发阶段仅做内部验证（构建/类型检查/单元测试），**不要因为“未执行 E2E 测试”而给出 request_changes**；若需提示人工验收点，可写在 \`non_blocking_notes\` 中。若目标仓库维护了可复用 QA/E2E 入口，且本 PR 为新增页面流程按仓库 \`REUSE / EXTEND\` 规范对既有入口/驱动做了最小扩展（并通过静态/路由/入口守卫检查），视为合理的测试资产沉淀，**不要将其误判为范围蔓延或要求开发期实跑真实 E2E**；但**功能 PR 不得顺手重构或扩建通用 QA 运行时/跨单进程回收底座**（例如大段修改 \`qa/browser-runtime*\` 等通用基础设施），同样 **Review 自身也不得在功能 PR 复审中追加跨单通用 QA 底座需求作为阻塞项**（此类基础设施缺口应记入 \`non_blocking_notes\` 供终审沉淀为独立 Follow-up Issue）。
-   - **Review 必须先核对每条 E2E 必验项的前置条件（且在首轮即一次性核对完毕）**：你列出的每一条 \`e2e_checks\` 都要能明确指出账号、权限、数据与服务如何准备，并核对候选版本实际具备该能力。当 PR 改动或扩展了 \`qa/\` 入口、或涉及目标引擎默认关闭的可选开关/插件/权限/工作负载组时，**首轮即核对“默认关闭态如何临时启用/授权，以及成功与失败退出时如何恢复原值与清理资源”**，避免拖到后续复审才逐轮追加。
+   - **目标 QA 环境的预检和实测都交给独立 E2E。** 可在 Dev 验证的代码缺陷与测试缺口按原流程关闭。仅在目标环境可执行的关闭条件（含真实二进制的轻量预检），在核实候选入口与本地证据后作为必验项写入 \`requirements_coverage\`（\`requires_real_e2e=true\`、\`scheduled_e2e\`）并关联 \`e2e_plan\`。实机步骤尚未执行本身不构成 Dev 阻塞，也不能被替身测试当成实机通过。复审可据此关闭已验证的代码缺陷，证据写明剩余实测对应的场景 ID。
+   - **Review 必须先核对每条 E2E 必验项的前置条件（且在首轮即一次性核对完毕）**：你列出的每一条 \`e2e_checks\` 都要能明确指出账号、权限、数据与服务如何准备，并核对候选版本实际具备该能力。把场景所需启动参数放进 \`e2e_plan[].entrypoint\` 和对应的 \`preflight_hint\`，让 QA 在目标环境按场景启用。配置中已有的路径按项目环境说明取值。当 PR 改动或扩展了 \`qa/\` 入口、或涉及目标引擎默认关闭的可选开关/插件/权限/工作负载组时，**首轮即核对“默认关闭态如何临时启用/授权，以及成功与失败退出时如何恢复原值与清理资源”**，避免拖到后续复审才逐轮追加。
      - 若仓库系统允许准备（例如可通过系统支持的接口/命令创建测试账号、授权、临时启用开关并恢复、造数），但现有 QA 入口/脚本缺少准备、预检或清理步骤，应直接输出 \`request_changes\` 退回 Dev 在同一 PR 补齐可复用 QA 脚本（而非放行到 E2E 后因缺脚本落入 \`blocked\`）。
      - 若某条设想场景依赖候选版本尚未支持的能力（例如候选后端仅接受单组登录凭据却要求实测双账号登录），**禁止将不可执行的前置条件写入 \`e2e_checks\`**；应先核对 Issue 范围及已有单测/组件测试是否已满足对应回归，仅保留候选版本可真实执行的 E2E 必验项，或明确可用的 QA 准备路径后再交给 Dev 补齐资产。
    - 若 PR 已扩展维护入口而原始 Issue 同时明确要求真实引擎/浏览器下的反例或边界场景（如跨对象/无权拒绝、并发或慢响应切表），请检查这些反例是否也已纳入维护入口，未纳入时在 \`non_blocking_notes\` 与 \`e2e_checks\` 中明确指出（若缺口会导致 E2E 无法按维护入口执行，可退回 Dev 补齐）。
@@ -1275,12 +1282,28 @@ EOF
     if (( e2e_baseline_locked == 1 && valid_skip_bypass == 0 )); then
       cur_sorted_checks="$("$JQ_BIN" -c '.e2e_checks | sort' "$verdict_file")"
       cur_plan_json="$("$JQ_BIN" -c '.e2e_plan // []' "$verdict_file")"
-      if [[ "$cur_sorted_checks" != "$baseline_e2e_checks" ]] || [[ "$baseline_e2e_plan" != "[]" && "$cur_plan_json" != "$baseline_e2e_plan" ]]; then
+      if [[ "$cur_sorted_checks" == "$baseline_e2e_checks" && "$cur_plan_json" != "$baseline_e2e_plan" ]] && \
+         "$JQ_BIN" -e --argjson base "$baseline_e2e_plan" '
+           def scope: map(del(.entrypoint, .preflight_hint, .capability_basis));
+           ($base | length > 0) and (scope == ($base | scope))
+         ' <<<"$cur_plan_json" >/dev/null; then
+        update_e2e_baseline=1
+      elif [[ "$cur_sorted_checks" != "$baseline_e2e_checks" ]] || [[ "$baseline_e2e_plan" != "[]" && "$cur_plan_json" != "$baseline_e2e_plan" ]]; then
         "$JQ_BIN" --argjson base "$baseline_e2e_checks" --argjson base_plan "$baseline_e2e_plan" '
           .e2e_checks = $base
           | if ($base_plan | length) > 0 then .e2e_plan = $base_plan else . end
         ' "$verdict_file" > "${verdict_file}.tmp"
         "$MV_BIN" "${verdict_file}.tmp" "$verdict_file"
+        if ! "$JQ_BIN" -e '
+             [(.e2e_plan // [])[].id] as $plan_ids
+             | all(.requirements_coverage[] | select(.disposition == "scheduled_e2e") | .e2e_plan_ids[];
+                   . as $id | ($plan_ids | index($id)) != null)
+           ' "$verdict_file" >/dev/null; then
+          printf '[%s] 警告：PR #%s 的实测条款引用了锁定基线之外的场景，保留复审并重试。\n' \
+            "$("$DATE_BIN" '+%F %T')" "$pr_num" >&2
+          "$SLEEP_BIN" "$POLL_INTERVAL"
+          continue
+        fi
         extra_notice+=$'\n\n'"> 🔒 宿主机 \`e2e_checks\` 防漂移保护（含 \`e2e_plan\`）：关联 Issue 正文未更新且非 E2E \`return_to_review\` 交接，已忽略本轮复审对必验项或计划编号的改写/扩写并继续沿用既往批准基线。"
       fi
     elif "$JQ_BIN" -e '(.e2e_checks | length) > 0' "$verdict_file" >/dev/null 2>&1; then
