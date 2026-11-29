@@ -5,7 +5,7 @@ set -euo pipefail
 # 监听带 agy:e2e-passed 或 agy:e2e-skipped 标签的 Open PR，进行「Issue 需求 + 最终代码 + 远端 QA 证据 + CI/合并状态」
 # 四位一体终审对账：
 #   - merge           -> 更新规范 PR 标题/正文 -> 发布终审签核评论 -> Draft 转 Ready -> 自动合并（AUTO_MERGE=1, MERGE_METHOD=merge）-> 标 agy:done -> 按需为解除依赖的既有 Open Issue 添加 agy:todo
-#   - require_e2e     -> 免测退回：无需回退开发，直接切 agy:approved 交由 E2E 循环执行实测
+#   - require_e2e     -> 当前提交已获评审签核时交由 E2E 实测，否则先回 Review
 #   - request_changes -> 发布终审问题清单 -> PR 与关联 Issue 切 agy:changes-requested（超限切 blocked）
 #   - blocked         -> 切 agy:blocked 交人工裁决
 
@@ -1515,6 +1515,7 @@ EOF
 
   rm_e2e_decision=""
   rm_e2e_reused_sha=""
+  review_handoff_sha=""
   review_skip_valid=0
   required_checks="[]"
   required_plan="[]"
@@ -1527,6 +1528,7 @@ EOF
   fi
   if [[ -z "$review_handoff_error" ]]; then
     if review_handoff="$(read_review_handoff "$head_sha" "$review_parent_sha" <<<"$prev_review_comment" 2>&1)"; then
+      review_handoff_sha="$("$JQ_BIN" -r '.head_sha' <<<"$review_handoff")"
       required_checks="$("$JQ_BIN" -c '.e2e_checks' <<<"$review_handoff")"
       required_plan="$("$JQ_BIN" -c '.e2e_plan // []' <<<"$review_handoff")"
       rm_e2e_decision="$("$JQ_BIN" -r '.e2e_decision // ""' <<<"$review_handoff")"
@@ -1803,7 +1805,7 @@ ${pr_diff_snippet:-"(空 diff)"}
    - **严禁以“缺少 Owner 人工二次确认/授权”阻止合入**：当 \`AUTO_MERGE=1\` 时，仓库 Owner 已将满足技术与验收标准后的最终合入决策权正式授权给本 \`final-gate\`。Issue 模板或完成标准中常见的常规措辞（如“保留 Owner 合入决定”、“由 Owner 决定是否合入”、“等待人工合并”等）均视为由本 \`final-gate\` 代行把关，**不得**因此输出 \`blocked\` 或 \`request_changes\`（仅在 PR/Issue 明确出现紧急暂停指令如 \`DO NOT MERGE\` / \`HOLD\` / \`暂勿合入\` 时才拦截）。
    - **严禁以未改动文件的既有缺陷或脱离 Issue 范围的极端假想反例阻塞已通过 Review+E2E 的 PR**：本 PR 已通过独立代码评审与真实引擎 E2E 验收；\`final-gate\` 只因「违反原始 Issue 明确验收标准、本次 PR 改动直接引入的真实回归/崩溃、SHA 未对齐、缺少真实 QA 证据、敏感信息泄漏、真实/高风险合并冲突、或 CI 失败」才拒绝 \`merge\`。对于 PR 未修改文件的既有历史行为、或未经实测复现的极罕见理论边界（例如奇异反斜杠表名、毫秒级 TOCTOU 竞态等），**一律归入 \`non_blocking_notes\` 作为后续独立跟进建议，绝不得列为 \`blocking_issues\` 打回 \`request_changes\`**。
    - 仅当存在上述明确阻塞项时拒绝 \`merge\`：
-     - 本 PR 实际上仍需真实 E2E 验收/复验（例如 \`agy:e2e-skipped\` 误判或 SHA 未覆盖运行时变更） -> 输出 \`require_e2e\`（直接进 E2E 队列，不打回开发）；
+     - 本 PR 实际上仍需真实 E2E 验收/复验（例如 \`agy:e2e-skipped\` 误判或 SHA 未覆盖运行时变更） -> 输出 \`require_e2e\`（当前提交已获评审签核时交 E2E，否则先回 Review）；
      - 可通过修改代码/同步主干/补充测试解决的问题 -> 输出 \`request_changes\`；
      - 环境/CI 基础设施异常、证据泄漏需人工清理或需人工决策 -> 输出 \`blocked\`。
 5. **生成规范化的最终 PR 信息与 Issue 说明**：
@@ -2058,10 +2060,17 @@ EOF
       fi
     fi
   elif [[ "$verdict" == "require_e2e" ]]; then
-    final_state="approved"
-    final_action="${LABEL_PREFIX}approved (require-e2e)"
     record_checked_sha=0
-    extra_notice+=$'\n\n'"> ℹ️ 终审评估当前改动仍需执行真实 E2E 验收（无需打回开发），已直接切换为 \`${LABEL_PREFIX}approved\` 交由 E2E 循环处理。"
+    if [[ "$review_handoff_sha" == "$head_sha" ]]; then
+      final_state="approved"
+      final_action="${LABEL_PREFIX}approved (require-e2e)"
+      extra_notice+=$'\n\n'"> 终审要求当前提交执行真实 E2E 验收，已交由 E2E 循环处理。"
+    else
+      final_state="in-review"
+      final_action="${LABEL_PREFIX}in-review (require-e2e-review)"
+      extra_notice+=$'\n\n'"> 终审要求当前提交执行真实 E2E 验收。当前提交缺少匹配的评审签核，先交 Review 确认当前提交及必验场景，再进入 E2E。"
+      extra_notice+=$'\n\n'"<!-- codex-final-gate-require-e2e:${head_sha} -->"
+    fi
   elif [[ "$verdict" == "blocked" ]]; then
     final_state="blocked"
     final_action="${LABEL_PREFIX}blocked"
@@ -2258,7 +2267,7 @@ EOF
     elif [[ "$final_state" == "done" || "$final_state" == "ready-to-merge" ]] && [[ -n "$issue_closing_note" ]]; then
       issue_comment_md="${final_md}"$'\n\n'"#### Issue 验收收口说明"$'\n'"${issue_closing_note}"
     fi
-    if [[ "$final_state" == "done" || "$final_state" == "ready-to-merge" || "$final_state" == "blocked" || "$final_state" == "approved" ]]; then
+    if [[ "$final_state" == "done" || "$final_state" == "ready-to-merge" || "$final_state" == "blocked" || "$final_state" == "approved" || "$final_state" == "in-review" ]]; then
       printf '%s\n' "$issue_comment_md" | gh_state comment issue "$issue_num" - "$FINAL_GATE_COMMENT_MARKER" || true
       gh_state set-state issue "$issue_num" "$issue_state" || true
     elif [[ "$final_state" == "changes-requested" && "$AUTO_REQUEUE_ISSUE" == "1" ]]; then

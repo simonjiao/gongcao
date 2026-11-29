@@ -44,6 +44,9 @@ case "$*" in
   'get-comment pr 7 <!-- codex-e2e-comment -->')
     [[ -f "$MOCK_DIR/e2e-comment" ]] && cat "$MOCK_DIR/e2e-comment"
     ;;
+  'get-comment pr 7 <!-- codex-final-gate-comment -->')
+    [[ -f "$MOCK_DIR/final-comment" ]] && cat "$MOCK_DIR/final-comment"
+    ;;
   'get-comment '*|'get-pr-diff '*)
     ;;
   'get-issue '*)
@@ -119,6 +122,9 @@ case "$*" in
   'comment issue 42 - <!-- codex-e2e-comment -->')
     printf '%s\n' write-issue-e2e >> "$MOCK_DIR/calls"
     cat >/dev/null
+    ;;
+  'comment pr 7 - <!-- codex-final-gate-comment -->')
+    cat > "$MOCK_DIR/final-comment"
     ;;
   'comment issue '*' <!-- gongcao-auto-queue-comment -->')
     printf 'comment-auto-queue issue %s\n' "$3" >> "$MOCK_DIR/calls"
@@ -1071,5 +1077,40 @@ grep -Fq '防漂移保护' "$fixture/review-comment" || fail '未触发防漂移
 jq -eRs -L "$fixture/workflow" 'include "workflow-e2e"; review_metadata | [.e2e_plan[].id] == ["E0","E1","REQ-VIEWER-E2E","E2"]' < "$fixture/review-comment" >/dev/null \
   || fail '防漂移保护未同步恢复 e2e_plan 权威编号'
 rm -f "$fixture/issue.json"
+
+# 19. 终审要求复验时，父提交的评审签核不能把新 HEAD 直接送进 E2E 队列。
+cp "$fixture/original-comment" "$fixture/review-comment"
+jq -n '{verdict:"require_e2e", summary:"终审要求实测", merge_method:"merge", merge_method_reason:"默认",
+  audit_checks:[], pr_title:"", pr_body:"", issue_closing_note:"", blocking_issues:[], non_blocking_notes:[],
+  follow_up_issues:[], queue_next_issues:[]}' > "$fixture/decision.json"
+review_route_final="$fixture/final-require-e2e"
+mkdir -p "$review_route_final/pr-7"
+review_route_sha="$(git -C "$fixture/repo" commit-tree "$MOCK_SHA^{tree}" -p "$MOCK_SHA" -m 'Final Gate sync')"
+git -C "$fixture/repo" push -q origin "$review_route_sha:refs/heads/test/final-review-route"
+printf '%s\t%s\n' "$review_route_sha" "$MOCK_SHA" > "$review_route_final/pr-7/resolved-conflicts.tsv"
+jq -n --arg sha "$review_route_sha" '[{number:7,title:"Final Gate sync",body:"Closes #42",
+  url:"https://example.invalid/pull/7",state:"OPEN",headRefName:"test/final-review-route",baseRefName:"main",
+  headRefOid:$sha,mergeable:"MERGEABLE",labels:[{name:"agy:e2e-passed"}],updatedAt:"final-sync"}]' > "$fixture/pr.json"
+before_final_review_pr="$(grep -Fxc -- 'set-state pr 7 in-review' "$fixture/calls" || true)"
+before_final_review_issue="$(grep -Fxc -- 'set-state issue 42 in-review' "$fixture/calls" || true)"
+before_final_approved="$(grep -Fxc -- 'set-state pr 7 approved' "$fixture/calls" || true)"
+FINAL_ROOT="$review_route_final" run_loop final-gate
+assert_calls "$((before_final_review_pr + 1))" 'set-state pr 7 in-review'
+assert_calls "$((before_final_review_issue + 1))" 'set-state issue 42 in-review'
+assert_calls "$before_final_approved" 'set-state pr 7 approved'
+grep -Fq "<!-- codex-final-gate-require-e2e:${review_route_sha} -->" "$fixture/final-comment" \
+  || fail '终审复验交接缺少当前 SHA'
+
+# 复审收到当前 SHA 的终审复验请求时，免测建议不能覆盖复验。
+jq '.e2e_decision = "skip_not_needed" | .e2e_checks = []' "$fixture/approve.json" > "$fixture/verdict.json"
+REVIEWS_ROOT="$fixture/reviews-final-require-e2e" run_loop review
+grep -Fq '终审复验交接' "$fixture/last-prompt" || fail 'Review 未收到终审复验要求'
+assert_calls "$((before_final_approved + 1))" 'set-state pr 7 approved'
+grep -Fq '终审要求当前提交实测' "$fixture/review-comment" || fail '复审免测覆盖了终审复验要求'
+
+# 当前 HEAD 已有有效评审签核时，保持直接复验。
+FINAL_ROOT="$review_route_final" run_loop final-gate
+assert_calls "$((before_final_approved + 2))" 'set-state pr 7 approved'
+assert_calls "$((before_final_review_pr + 1))" 'set-state pr 7 in-review'
 
 printf 'workflow convergence tests passed\n'

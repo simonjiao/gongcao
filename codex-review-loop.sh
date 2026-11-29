@@ -60,6 +60,7 @@ LABEL_PREFIX="${LABEL_PREFIX:-agy:}"
 REVIEW_LABEL="${REVIEW_LABEL:-${LABEL_PREFIX}in-review}"
 REVIEW_COMMENT_MARKER="${REVIEW_COMMENT_MARKER:-<!-- codex-review-comment -->}"
 E2E_COMMENT_MARKER="${E2E_COMMENT_MARKER:-<!-- codex-e2e-comment -->}"
+FINAL_GATE_COMMENT_MARKER="${FINAL_GATE_COMMENT_MARKER:-<!-- codex-final-gate-comment -->}"
 E2E_EVIDENCE_BRANCH="${E2E_EVIDENCE_BRANCH:-qa/e2e-evidence}"
 ALLOW_SKIP_E2E="${ALLOW_SKIP_E2E:-1}"     # 1=评审确认免 E2E 或已有祖先提交 E2E 通过时直接转 agy:e2e-skipped -> final-gate；0=一律转 agy:approved
 CODEX_MODEL="${CODEX_MODEL:-gpt-6.2-sol}" # 默认使用 GPT-6.2-Sol
@@ -925,6 +926,13 @@ EOF
     prev_e2e_comment="$(gh_state get-comment issue "$issue_num" "$E2E_COMMENT_MARKER" 2>/dev/null || true)"
   fi
   prev_e2e_snippet="${prev_e2e_comment:0:8000}"
+  final_gate_comment="$(gh_state get-comment pr "$pr_num" "$FINAL_GATE_COMMENT_MARKER" 2>/dev/null || true)"
+  final_gate_requires_e2e=0
+  final_gate_e2e_section=""
+  if [[ "$final_gate_comment" == *"<!-- codex-final-gate-require-e2e:${head_sha} -->"* ]]; then
+    final_gate_requires_e2e=1
+    final_gate_e2e_section=$'\n\n'"## 终审复验交接"$'\n'"终审要求当前提交执行真实 E2E。请核对当前提交，若批准则交接必验场景并选择 run_e2e。"$'\n\n'"${final_gate_comment:0:8000}"
+  fi
   e2e_handoff_section=""
   is_e2e_handoff=0
   if [[ -n "$active_e2e_handoff_token" ]] || [[ "$prev_e2e_comment" == *"<!-- codex-e2e-handoff:${head_sha}:"* ]]; then
@@ -1032,7 +1040,7 @@ EOF
 ${pr_body:-"(empty)"}
 
 ## 关联 Issue 要求
-${issue_section}${e2e_handoff_section}${e2e_baseline_section}${prev_review_section}${blocker_history_section}${rereview_delta_section}
+${issue_section}${e2e_handoff_section}${final_gate_e2e_section}${e2e_baseline_section}${prev_review_section}${blocker_history_section}${rereview_delta_section}
 
 ## 变更规模与测试/QA 复核信号（宿主机实测）
 ${review_metrics_md}
@@ -1256,7 +1264,7 @@ EOF
     # 若已有批准基线、关联 Issue 正文未更新且非 E2E return_to_review 交接，
     # 除非满足有效的免测路由（skip_not_needed 或通过祖先校验的 skip_already_passed），否则宿主机强制沿用既有基线，阻止复审将上轮 E2E 环境故障倒灌进必验项。
     valid_skip_bypass=0
-    if [[ "$ALLOW_SKIP_E2E" == "1" ]] && "$JQ_BIN" -e '(.e2e_checks | length) == 0' "$verdict_file" >/dev/null 2>&1; then
+    if (( final_gate_requires_e2e == 0 )) && [[ "$ALLOW_SKIP_E2E" == "1" ]] && "$JQ_BIN" -e '(.e2e_checks | length) == 0' "$verdict_file" >/dev/null 2>&1; then
       if [[ "$effective_e2e_decision" == "skip_not_needed" ]]; then
         valid_skip_bypass=1
       elif [[ "$effective_e2e_decision" == "skip_already_passed" && "$prior_e2e_has_pass" == "true" && "$prior_e2e_is_ancestor" == "true" && -n "$prior_e2e_sha" ]]; then
@@ -1279,7 +1287,10 @@ EOF
       update_e2e_baseline=1
     fi
 
-    if "$JQ_BIN" -e '.e2e_checks | length > 0' "$verdict_file" >/dev/null; then
+    if (( final_gate_requires_e2e == 1 )); then
+      effective_e2e_decision="run_e2e"
+      e2e_downgrade_note="（终审要求当前提交实测）"
+    elif "$JQ_BIN" -e '.e2e_checks | length > 0' "$verdict_file" >/dev/null; then
       effective_e2e_decision="run_e2e"
       e2e_downgrade_note="（本轮评审列出必验场景）"
     elif [[ "$ALLOW_SKIP_E2E" != "1" ]]; then
