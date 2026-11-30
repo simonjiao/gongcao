@@ -1611,7 +1611,7 @@ EOF
   fi
 
   if (( picked_from_changes_requested == 1 )) && [[ -n "${merge_conflict_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}" ]]; then
-    issue_and_feedback_block="${merge_conflict_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}"$'\n\n'"### 关联 Issue 原始要求"$'\n'"${body}"
+    issue_and_feedback_block=$'\n\n'"### 关联 Issue 原始要求"$'\n'"${body}${merge_conflict_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}"
   else
     issue_and_feedback_block=$'\n\n'"### Issue 内容"$'\n'"${body}${merge_conflict_section}${review_feedback_section}"
   fi

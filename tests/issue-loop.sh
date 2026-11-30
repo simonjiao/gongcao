@@ -473,7 +473,7 @@ jq -e '
 ' "$fixture/gh-put-payload.json" >/dev/null \
   || { cat "$fixture/gh-put-payload.json" >&2; fail 'gh-state set-state 未清除 ready-for-agent 或误删了 hold-merge/bug'; }
 
-# 12. 评审返工：阻塞清单与反馈置顶 + 缺少逐项证据时续接原会话补齐 + 兼容旧版评论与 approve 评论
+# 12. 评审返工：Issue 正文先于返工清单 + 缺少逐项证据时续接原会话补齐 + 兼容旧版评论与 approve 评论
 printf '[]\n' > "$fixture/issues.json"
 jq -n '[{number:19, title:"测试返工逐项证据", body:"UNIQUE_ISSUE_19_BODY", url:"https://example.invalid/issues/19", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
   > "$fixture/changes-issues.json"
@@ -509,8 +509,8 @@ grep -Fq '仅缺这些实机结果无需标记 `blocked`' "$fixture/prompt-1.txt
 grep -Fq '仅缺这些实机结果无需标记 `blocked`' "$fixture/prompt-2.txt" || fail 'Dev 证据补齐应保留目标 QA 环境预检交接规则'
 line_checklist="$(grep -n '本轮待关闭阻塞项与关闭条件' "$fixture/prompt-1.txt" | head -n 1 | cut -d: -f1)"
 line_issue_body="$(grep -n 'UNIQUE_ISSUE_19_BODY' "$fixture/prompt-1.txt" | head -n 1 | cut -d: -f1)"
-[[ -n "$line_checklist" && -n "$line_issue_body" && "$line_checklist" -lt "$line_issue_body" ]] \
-  || fail "返工提示词未将阻塞清单置顶于 Issue 正文之前 (checklist=$line_checklist, body=$line_issue_body)"
+[[ -n "$line_issue_body" && -n "$line_checklist" && "$line_issue_body" -lt "$line_checklist" ]] \
+  || fail "返工提示词未将 Issue 正文放在阻塞清单之前 (body=$line_issue_body, checklist=$line_checklist)"
 grep -Fq '本轮阻塞项逐项验证' "$state_dir/sessions/issue-19/summary.md" || fail '最终 summary 未渲染阻塞项逐项验证表'
 grep -Fq '异常退出恢复原值' "$state_dir/sessions/issue-19/summary.md" || fail '最终 summary 缺少 blocker-b 证据'
 rm -f "$fixture/changes-issues.json" "$fixture/review-comment.md"
@@ -600,13 +600,13 @@ grep -Fq '上轮 E2E 已通过子场景（只读回归保护清单）' "$fixture
 grep -Fq 'before-create 与 leave-private-input' "$fixture/prompt-1.txt" || fail '返工提示词未列出已通过的清理门禁场景'
 line_e2e_guard="$(grep -n '上轮 E2E 已通过子场景' "$fixture/prompt-1.txt" | head -n 1 | cut -d: -f1)"
 line_issue21_body="$(grep -n 'UNIQUE_ISSUE_21_BODY' "$fixture/prompt-1.txt" | head -n 1 | cut -d: -f1)"
-[[ -n "$line_e2e_guard" && -n "$line_issue21_body" && "$line_e2e_guard" -lt "$line_issue21_body" ]] \
-  || fail "E2E 回归保护清单未置顶于 Issue 正文之前 (guard=$line_e2e_guard, body=$line_issue21_body)"
+[[ -n "$line_issue21_body" && -n "$line_e2e_guard" && "$line_issue21_body" -lt "$line_e2e_guard" ]] \
+  || fail "返工提示词未将 Issue 正文放在 E2E 回归保护清单之前 (body=$line_issue21_body, guard=$line_e2e_guard)"
 grep -Fq 'e2e_regression_guard' "$fixture/prompt-2.txt" || fail '补齐提示词未要求填写 e2e_regression_guard'
 grep -Fq '#### E2E 已通过子场景防回归说明' "$state_dir/sessions/issue-21/summary.md" || fail 'summary 未渲染 E2E 已通过子场景防回归说明'
 rm -f "$fixture/changes-issues.json" "$fixture/e2e-comment.md"
 
-# 15. E2E return_to_dev（codex-e2e-meta）触发 Dev 置顶阻塞清单、blocker_resolutions 强校验与原会话补齐
+# 15. E2E return_to_dev（codex-e2e-meta）触发 Dev 注入阻塞清单、blocker_resolutions 强校验与原会话补齐
 printf '[]\n' > "$fixture/issues.json"
 jq -n '[{number:22, title:"测试E2E退回关闭校验", body:"UNIQUE_ISSUE_22_BODY", url:"https://example.invalid/issues/22", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
   > "$fixture/changes-issues.json"
@@ -623,7 +623,7 @@ printf '0\n' > "$fixture/codex-count"
 run_dev_loop codex 2
 assert_calls 1 'set-state issue 22 in-review'
 [[ "$(<"$fixture/codex-count")" == "2" ]] || fail 'E2E 退回缺少 blocker_resolutions 应触发原会话补齐'
-grep -Fq 'e1-preflight-gap' "$fixture/prompt-1.txt" || fail 'E2E 退回未将 action_items 置顶注入 prompt-1'
+grep -Fq 'e1-preflight-gap' "$fixture/prompt-1.txt" || fail 'E2E 退回未将 action_items 注入首轮提示词'
 grep -Fq 'e1-preflight-gap' "$fixture/prompt-2.txt" || fail 'E2E 退回补齐提示词未指出缺失的 e1-preflight-gap'
 rm -f "$fixture/changes-issues.json" "$fixture/review-comment.md" "$fixture/e2e-comment.md"
 
