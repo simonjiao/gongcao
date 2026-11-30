@@ -1352,6 +1352,7 @@ ${pr_diff_snippet:-"(空 diff)"}
 1. 当前工作目录是 PR 最新提交（\`${head_sha}\`）的独立检出（\`${e2e_wt}\`）。**不要预设 E2E 必须在当前本机启动服务**；先阅读目标仓库的规范与验收入口文档（如 \`AGENTS.md\`、\`qa/README.md\`、\`docs/\`、\`README.md\` 等）以及上方外部环境说明，优先直接调用仓库既有或本 PR 已最小扩展好的维护中 QA action/spec；仅在确实无维护入口时才编写外部临时驱动，一次性核齐前置 fixture（如 \`fixture_mysql\`）与核心必测场景，核心场景全部通过后若确需补测个别边界，**只运行独立轻量增量脚本，禁止把已通过的全量流程从头重跑**；向远端或隔离目录同步/解包候选源码时**保持 Git 原始文件权限（勿使用 \`umask 077\`）**，避免容器内非 root 进程无法读取挂载的初始化脚本。
 2. **严禁修改仓库业务代码或提交 commit**，也不要执行 git push 或直接操作 GitHub Issue/PR；你只负责验收与输出客观证据。
    - **在目标 QA 环境启动时按场景传入参数。** 结合项目环境说明与 \`e2e_plan\`，在目标环境执行对应预检和维护入口。场景选择的运行参数同时用于该场景的预检、正常运行、探针和回收。把已移交的实机预检按必验编号执行并保存结果。启动前宿主机钩子仅核对环境的结果，不能充当该场景的预检证据。
+   - **验收收尾覆盖本轮创建的全部隔离环境。** 主实例和派生实例都使用项目规定的归属记录和生命周期入口。验证清理门禁拒绝后，先归档原始证据，再按项目规则撤回已确认由本轮注入的测试状态，复查门禁并回收；真实运行或提交结果仍不明时，保留该实例并记录具体阻塞。
 3. 将本次验收产生的关键原始证据（日志、命令输出、报告或截图等，**注意脱敏，勿写入明文密码/Token/私钥**）保存到专用目录 \`${artifacts_dir}\`，**不同场景或同轮多次子运行必须分目录保存到 \`${artifacts_dir}/runs/<scenario_id>/attempt-<N>/\`，严禁复跑覆盖 \`attempt-1\` 首跑产物**；外层脚本会自动计算所有归档文件 SHA256 并推送到独立的远程证据分支 \`${E2E_EVIDENCE_BRANCH}\` 并在 PR/Issue 中关联链接；同时在 \`evidence_paths\` 中列出相对于 \`${artifacts_dir}\` 的关键文件路径。验收结束后按仓库规范清理你本次创建的临时资源、测试数据或临时进程，不要在仓库工作区残留脏文件；清理本机或远端临时目录/文件（含 \`trap\` 回调）时**不要使用 \`rm -f\` 或 \`rm -rf\`**（会被 Codex 工具路由器安全策略拦截），请优先调用仓库自带清理入口或改用 Python \`shutil.rmtree\` / \`Path.unlink(missing_ok=True)\` 等安全方式。
 4. **严禁使用字节码反编译或调试器/断点注入手段**：禁止运行 \`javap\` 字节码反编译、挂载 JDWP 调试器（\`-agentlib:jdwp\`）或编写断点注入探针（如 \`ReplayProbe\` / \`jdb\`），此类操作会触发安全风控并导致远端环境泄漏。使用标准服务启停、公开接口、数据库状态与真实浏览器 UI 实测评审列出的场景，包括使用已有状态的跨版本续读等。
 5. 严格按原因接续，区分五种结论（\`verdict\`）：
@@ -1498,7 +1499,15 @@ EOF
   if (( preflight_short_circuited == 0 )) && [[ "$DRY_RUN" != "1" ]]; then
     if ! run_host_e2e_cleanup "$pr_num" "$issue_num" "$head_sha" "$e2e_wt" "$run_ts" "normal"; then
       cleanup_ok="false"
-      "$JQ_BIN" '.remaining_risks = ((.remaining_risks // []) + ["宿主机资源清理命令返回非零，已保留 cleanup_failed 租约并阻断同实例叠加启动。"])' \
+      "$JQ_BIN" '
+        .remaining_risks = ((.remaining_risks // []) + ["宿主机资源清理命令返回非零，已保留 cleanup_failed 租约并阻断同实例叠加启动。"])
+        | if .verdict == "pass" then
+            .verdict = "blocked"
+            | .failure_stage = "cleanup-gate"
+            | .reproducible_in_dev_sandbox = false
+            | .summary += "\n\n场景已通过，宿主机尚未完成本轮 QA 环境清理。"
+          else . end
+      ' \
         "$result_file" > "${result_file}.tmp" && "$MV_BIN" "${result_file}.tmp" "$result_file"
     fi
   fi

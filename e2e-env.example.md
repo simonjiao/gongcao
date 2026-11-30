@@ -23,7 +23,8 @@
     - 退出码契约：`0`=预检通过；`10`=仓库 QA 入口/脚本缺口（零 Token 直接 `return_to_dev`）；`11`=候选版本能力不支持（零 Token 直接 `return_to_review`）；其他非零=外部环境不可达（零 Token 直接 `blocked`）。
   - `E2E_CLEANUP_CMD`（宿主机幂等资源清理，验收正常结束、超时崩溃、重启恢复与 `start-gongcao.sh stop` 时触发）：
     - 接收环境变量：`PR_NUM`、`ISSUE_NUM`、`HEAD_SHA`、`E2E_INSTANCE_ID`、`E2E_WT`、`E2E_LEASE_FILE`、`CLEANUP_REASON`（`normal|crash|startup-recovery|shutdown`）。
-    - 返回 `0` 移除宿主机租约；返回非零时租约记为 `cleanup_failed` 并阻止同一实例叠加启动。
+    - `E2E_INSTANCE_ID` 是主实例 ID。项目钩子按项目的归属记录回收本轮主实例和所有派生实例，核对资源终态后返回 `0`。
+    - 返回非零时租约记为 `cleanup_failed`，阻止同一 PR 叠加启动。场景已通过但资源清理失败时，整轮记为 `blocked`，原场景证据继续归档。
 
 ## 快速 Blocked 条件（满足任一条即直接返回 verdict=blocked，不要长时间重试）
 - 目标 Docker daemon / 远端 SSH 主机不可达

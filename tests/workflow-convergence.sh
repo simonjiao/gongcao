@@ -901,8 +901,14 @@ grep -Fq "<!-- codex-e2e-handoff:${MOCK_SHA}:" "$fixture/e2e-comment" || fail '�
 # 资源清理失败保留 cleanup_failed 租约，并阻止下一次叠加启动 codex-e2e
 lease_e2e="$fixture/e2e-lease"
 before_lease_e2e="$(grep -Fxc -- codex-e2e "$fixture/calls" || true)"
+before_lease_pass="$(grep -Fxc -- 'set-state pr 7 e2e-passed' "$fixture/calls" || true)"
+before_lease_blocked="$(grep -Fxc -- 'set-state pr 7 blocked' "$fixture/calls" || true)"
 E2E_ROOT="$lease_e2e" E2E_CLEANUP_CMD='echo "destroy failed"; exit 1' run_loop e2e
 assert_calls "$((before_lease_e2e + 1))" codex-e2e
+assert_calls "$before_lease_pass" 'set-state pr 7 e2e-passed'
+assert_calls "$((before_lease_blocked + 1))" 'set-state pr 7 blocked'
+jq -e 'select(.verdict == "blocked" and .failure_stage == "cleanup-gate") | [.scenarios[].status] == ["passed"]' \
+  "$lease_e2e"/pr-7/result-*.json >/dev/null || fail '清理失败应阻断整轮验收并保留场景结果'
 [[ -f "$lease_e2e/active-leases/pr-7.json" ]] || fail '清理失败后未保留 active-leases 租约'
 jq -e '.status == "cleanup_failed"' "$lease_e2e/active-leases/pr-7.json" >/dev/null || fail '租约状态应为 cleanup_failed'
 # 移除 verified_shas 模拟下轮重试 -> 因租约补偿清理仍失败，必须阻止再次调用 codex-e2e
