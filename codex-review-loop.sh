@@ -966,7 +966,8 @@ EOF
 
   review_diff_metrics_json="$(compute_diff_metrics "$GIT_BIN" "$JQ_BIN" "$review_wt" "origin/${base_branch}" HEAD)"
   review_test_budget="$(parse_issue_test_budget "${issue_body:-}")"
-  review_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$review_diff_metrics_json" "$review_test_budget")"
+  review_prod_budget="$(parse_issue_prod_budget "${issue_body:-}")"
+  review_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$review_diff_metrics_json" "$review_test_budget" "$review_prod_budget")"
 
   pr_diff_raw="$(gh_state get-pr-diff "$pr_num" 2>/dev/null || true)"
   # 使用纯 Bash 切片截断，避免 set -o pipefail 下 printf | head 触发 SIGPIPE (141) 退出
@@ -1087,7 +1088,8 @@ ${pr_diff_snippet:-"(空 diff)"}
    - \`skip_not_needed\`：本次整个 PR 仅改动文档（\`docs/\`、\`*.md\`）、注释、纯单元测试、静态检查/格式化或构建元数据，完全不改变运行时行为，或原始 Issue 明确说明无需 E2E。
    - \`skip_already_passed\`：本 PR 或关联 Issue **已经通过过 E2E 验收**（\`has_pass=true\` 且 \`is_ancestor=true\`），且自已通过 E2E 的提交（\`${prior_e2e_sha:-(无)}\`）之后无新增改动或增量改动全部为非运行时改动（文档、单测、命名整理、注释等），不破坏既有 E2E 结论，可直接进入 \`final-gate\` 避免重复 E2E。
 4. **严格区分阻塞项与范围外建议（务实分级，禁止范围蔓延）**：
-   - 仅将「违反原始 Issue 明确验收标准、真实运行崩溃（如空指针 / \`TypeError\`）、本次改动引入的真实数据正确性/安全回归、缺少关键内部单测、或对照上方宿主机实测变更规模与 PR 验证覆盖表存在明显的**重复/低价值测试膨胀、无正当理由超出测试/QA 规模估算，或在功能 PR 夹带通用 QA 运行时基础设施改造**」列入 \`blocking_issues\` 并返回 \`request_changes\`（指明应精简或拆出的具体测试/QA 范围）。
+   - 仅将「违反原始 Issue 明确验收标准、真实运行崩溃（如空指针 / \`TypeError\`）、本次改动引入的真实数据正确性/安全回归、缺少关键内部单测、或对照上方宿主机实测变更规模与 PR 验证覆盖表存在明显的**重复/低价值测试膨胀、无正当理由超出生产/测试/QA 规模估算、为单一功能平行重造仓库既有机制，或在功能 PR 夹带通用 QA 运行时基础设施改造**」列入 \`blocking_issues\` 并返回 \`request_changes\`（指明应复用收拢或精简拆出的具体文件与范围）。
+   - **首轮复用与去重优先（第 1 轮重点核查）**：当生产代码或测试/QA 增量超出 Issue 参考上限，或宿主机实测「最大新增文件」中出现体量较大的 \`[新建]\` 文件时，首轮评审必须优先核查仓库是否已有同类模块/生命周期/夹具可复用扩展；若发现平行重造导致代码或状态机分叉膨胀，应在首轮即以单一根因要求收拢复用，避免后续多轮在平行实现上反复打补丁。
    - **以下情况若认为有参考价值，一律放入 \`non_blocking_notes\`（作为非阻塞项记录），不得阻塞通过**：
      - 超出原始 Issue 范围的延伸需求、次要/极端边缘的 UI 展示优化、仓库历史既有问题或轻微风格建议；
      - 仅在人工伪造非法内部 JSON 结构（例如后端内部契约字段被篡改为非预期类型）或极罕见理论标识符构造下才触发的额外防御；

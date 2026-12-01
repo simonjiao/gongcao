@@ -184,6 +184,16 @@ case "$mode" in
       printf '{"status":"completed","summary":"已补齐 E2E 退回项关闭证据","blocked_reason":"","commit_message":"fix: qa preflight","branch_name":"feat/e2e-return-check","blocker_resolutions":[{"id":"e1-preflight-gap","precondition_covered":"enable_audit_plugin=false 态","test_or_check":"pytest qa/test_environment.py","result":"passed"}],"verification_matrix":[],"size_justification":""}\n' > "$out_file"
     fi
     ;;
+  prod-shrink-pass)
+    if (( count == 1 )); then
+      mkdir -p src
+      seq 1 250 | sed 's/^/prod_line_/' > src/parallel_worker.py
+      printf '{"status":"completed","summary":"初版新建模块完成","blocked_reason":"","commit_message":"feat: initial parallel impl","branch_name":"feat/prod-shrink-pass","blocker_resolutions":[],"verification_matrix":[],"size_justification":"初版直接新建了独立模块。","e2e_regression_guard":""}\n' > "$out_file"
+    else
+      seq 1 120 | sed 's/^/reused_line_/' > src/parallel_worker.py
+      printf '{"status":"completed","summary":"已复用既有模块并精简重复逻辑","blocked_reason":"","commit_message":"feat: reuse existing helper","branch_name":"feat/prod-shrink-pass","blocker_resolutions":[],"verification_matrix":[],"size_justification":"","e2e_regression_guard":""}\n' > "$out_file"
+    fi
+    ;;
   *)
     printf 'Unknown mode: %s\n' "$mode" >&2
     exit 99
@@ -558,7 +568,7 @@ grep -Fq '测试/QA 规模与范围说明' "$state_dir/sessions/issue-20/summary
 grep -Fq '## 变更规模（宿主机实测）' "$state_dir/sessions/issue-20/pr-body.md" || fail 'PR 正文未注入宿主机实测变更规模'
 grep -Fq '内部测试（Issue 测试估算上限：75 行）' "$state_dir/sessions/issue-20/pr-body.md" || fail 'PR 正文规模表未标注 Issue 测试估算上限'
 
-# 13b. 单元测试 lib/diff-metrics.sh 分类与估算解析
+# 13b. 单元测试 lib/diff-metrics.sh 分类、生产/测试预算解析、Top 文件与触发渲染
 bash -euo pipefail -c '
   source "'"$fixture"'/workflow/lib/diff-metrics.sh"
   [[ "$(classify_diff_path "qa/README.md")" == "docs" ]]
@@ -570,6 +580,29 @@ bash -euo pipefail -c '
   ! is_qa_infra_path "qa/metadata-evidence-browser.cjs"
   [[ "$(parse_issue_test_budget "生产约 110–200 行，必要测试 30–75 行")" == "75" ]]
   [[ "$(parse_issue_test_budget "无估算说明")" == "0" ]]
+  [[ "$(parse_issue_prod_budget "生产约 110–200 行，必要测试 30–75 行")" == "200" ]]
+  [[ "$(parse_issue_prod_budget "建议规模：生产参考 220–450 行")" == "450" ]]
+  [[ "$(parse_issue_prod_budget "production code budget: 100-280 lines")" == "280" ]]
+  [[ "$(parse_issue_prod_budget "reproduce 10 lines only")" == "0" ]]
+  [[ "$(parse_issue_prod_budget "无估算说明")" == "0" ]]
+
+  sample_repo="'"$fixture"'/metrics-unit-repo"
+  git init -q -b main "$sample_repo"
+  git -C "$sample_repo" config user.name Test
+  git -C "$sample_repo" config user.email test@example.invalid
+  printf "base\n" > "$sample_repo/existing.py"
+  git -C "$sample_repo" add existing.py
+  git -C "$sample_repo" commit -qm init
+  seq 1 260 | sed "s/^/x_/" > "$sample_repo/new_large.py"
+  printf "extra\n" >> "$sample_repo/existing.py"
+  m_json="$(compute_diff_metrics git jq "$sample_repo" HEAD WORKTREE)"
+  jq -e ".prod.added == 261 and .top_files[0].path == \"new_large.py\" and .top_files[0].is_new == true and .top_files[0].added == 260 and .top_files[1].path == \"existing.py\" and .top_files[1].is_new == false" <<<"$m_json" >/dev/null
+  trig="$(evaluate_size_review_triggers jq "$m_json" 0 200)"
+  grep -Fq "生产代码新增 +261 行，超出 Issue 参考上限 200 行" <<<"$trig"
+  md="$(render_diff_metrics_markdown jq "$m_json" 0 200)"
+  grep -Fq "生产代码（Issue 参考上限：200 行）" <<<"$md"
+  grep -Fq "最大新增文件（Top 3，优先核查复用/去重）" <<<"$md"
+  grep -Fq "\`new_large.py\` [新建]" <<<"$md"
 '
 
 # 14. E2E 返工回归保护门禁：注入上轮 E2E 已通过子场景保护清单，改动 qa/ 缺少 e2e_regression_guard 时自动 resume 补齐
@@ -626,5 +659,23 @@ assert_calls 1 'set-state issue 22 in-review'
 grep -Fq 'e1-preflight-gap' "$fixture/prompt-1.txt" || fail 'E2E 退回未将 action_items 注入首轮提示词'
 grep -Fq 'e1-preflight-gap' "$fixture/prompt-2.txt" || fail 'E2E 退回补齐提示词未指出缺失的 e1-preflight-gap'
 rm -f "$fixture/changes-issues.json" "$fixture/review-comment.md" "$fixture/e2e-comment.md"
+
+# 16. 生产代码超 Issue 参考预算 -> 即使已填写 size_justification 也强制触发一次同会话去重/复用精简检查
+printf 'prod-shrink-pass' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+: > "$fixture/codex-args.log"
+set_issue 23 "测试生产预算精简门禁" "实现通用功能，生产参考 100–200 行，必要测试 30–60 行。"
+run_dev_loop codex 2
+assert_calls 1 'set-state issue 23 in-review'
+[[ "$(<"$fixture/codex-count")" == "2" ]] || fail '超出生产预算即使填写 size_justification 也应触发 1 次精简检查'
+grep -Fq 'resume thread-abc-123' "$fixture/codex-args.log" || fail '精简检查未续接原会话'
+grep -Fq '先检索复用，严禁平行重造' "$fixture/prompt-1.txt" || fail '首轮 Dev 提示词缺少通用复用与反平行重造规则'
+grep -Fq '去重、复用与精简检查' "$fixture/prompt-2.txt" || fail '二次续接提示词未说明执行去重、复用与精简检查'
+grep -Fq '超出 Issue 参考上限 200 行' "$fixture/prompt-2.txt" || fail '精简提示词未指出超出生产代码参考上限 200 行'
+grep -Fq '`src/parallel_worker.py` [新建]' "$fixture/prompt-2.txt" || fail '精简提示词未列出最大新增文件及 [新建] 标记'
+grep -Fq '生产代码（Issue 参考上限：200 行）' "$state_dir/sessions/issue-23/pr-body.md" || fail 'PR 正文规模表未标注生产代码参考上限'
+if grep -Fq '超出 Issue 参考上限 200 行' "$state_dir/sessions/issue-23/pr-body.md"; then
+  fail '精简回预算内后 PR 正文不应仍报生产代码超限'
+fi
 
 printf 'issue loop tests passed\n'

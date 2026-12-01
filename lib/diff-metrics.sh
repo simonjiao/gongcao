@@ -52,6 +52,31 @@ is_qa_infra_path() {
   return 1
 }
 
+# 从 Issue 正文中提取「生产代码 / 生产约 / 生产参考」行数估算上限（提取不到返回 0）
+parse_issue_prod_budget() {
+  local text="${1:-}"
+  local match="" nums="" upper="0" n=""
+  if [[ -z "$text" ]]; then
+    printf '0'
+    return
+  fi
+
+  match="$(printf '%s' "$text" | grep -oiE '((^|[^a-zA-Z0-9_])prod(uction)?([[:space:]]+code)?([[:space:]]+budget)?|生产代码|生产参考|生产规模|生产新增|生产约|产品代码)[^0-9\n]{0,12}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
+  if [[ -z "$match" ]]; then
+    printf '0'
+    return
+  fi
+
+  nums="$(printf '%s' "$match" | grep -oE '[0-9]+' || true)"
+  while IFS= read -r n; do
+    [[ "$n" =~ ^[0-9]+$ ]] || continue
+    if (( n > upper )); then
+      upper="$n"
+    fi
+  done <<<"$nums"
+  printf '%s' "$upper"
+}
+
 # 从 Issue 正文中提取「必要测试 / 测试约」行数估算上限（提取不到返回 0）
 parse_issue_test_budget() {
   local text="${1:-}"
@@ -100,15 +125,23 @@ compute_diff_metrics() {
   local qa_add=0 qa_del=0 qa_files=0
   local docs_add=0 docs_del=0 docs_files=0
   local -a qa_infra_list=()
+  local -a file_rows=()
+  local -A added_files_map=()
 
-  local numstat_out=""
+  local numstat_out="" added_out="" af=""
   if [[ "$target" == "WORKTREE" ]]; then
     numstat_out="$("$git_bin" -C "$wt" diff --numstat "$compare_base" 2>/dev/null || true)"
+    added_out="$("$git_bin" -C "$wt" diff --diff-filter=A --name-only "$compare_base" 2>/dev/null || true)"
   else
     numstat_out="$("$git_bin" -C "$wt" diff --numstat "${compare_base}..${target}" 2>/dev/null || true)"
+    added_out="$("$git_bin" -C "$wt" diff --diff-filter=A --name-only "${compare_base}..${target}" 2>/dev/null || true)"
   fi
+  while IFS= read -r af; do
+    [[ -z "$af" ]] && continue
+    added_files_map["$af"]=1
+  done <<<"$added_out"
 
-  local add="" del="" fpath="" cat_name=""
+  local add="" del="" fpath="" cat_name="" is_new="0"
   while IFS=$'\t' read -r add del fpath; do
     [[ -z "$fpath" ]] && continue
     # 处理 rename 形式 "a/{old => new}/b" 或 "old => new"，取目标路径
@@ -122,11 +155,20 @@ compute_diff_metrics() {
     [[ "$add" =~ ^[0-9]+$ ]] || add=0
     [[ "$del" =~ ^[0-9]+$ ]] || del=0
     cat_name="$(classify_diff_path "$fpath")"
+    is_new="0"
+    [[ -n "${added_files_map[$fpath]:-}" ]] && is_new="1"
     case "$cat_name" in
-      prod) prod_add=$((prod_add + add)); prod_del=$((prod_del + del)); prod_files=$((prod_files + 1)) ;;
-      test) test_add=$((test_add + add)); test_del=$((test_del + del)); test_files=$((test_files + 1)) ;;
+      prod)
+        prod_add=$((prod_add + add)); prod_del=$((prod_del + del)); prod_files=$((prod_files + 1))
+        file_rows+=("${fpath}"$'\t'"${cat_name}"$'\t'"${add}"$'\t'"${del}"$'\t'"${is_new}")
+        ;;
+      test)
+        test_add=$((test_add + add)); test_del=$((test_del + del)); test_files=$((test_files + 1))
+        file_rows+=("${fpath}"$'\t'"${cat_name}"$'\t'"${add}"$'\t'"${del}"$'\t'"${is_new}")
+        ;;
       qa)
         qa_add=$((qa_add + add)); qa_del=$((qa_del + del)); qa_files=$((qa_files + 1))
+        file_rows+=("${fpath}"$'\t'"${cat_name}"$'\t'"${add}"$'\t'"${del}"$'\t'"${is_new}")
         if is_qa_infra_path "$fpath"; then
           qa_infra_list+=("$fpath")
         fi
@@ -148,10 +190,17 @@ compute_diff_metrics() {
       fi
       cat_name="$(classify_diff_path "$ufile")"
       case "$cat_name" in
-        prod) prod_add=$((prod_add + ulines)); prod_files=$((prod_files + 1)) ;;
-        test) test_add=$((test_add + ulines)); test_files=$((test_files + 1)) ;;
+        prod)
+          prod_add=$((prod_add + ulines)); prod_files=$((prod_files + 1))
+          file_rows+=("${ufile}"$'\t'"${cat_name}"$'\t'"${ulines}"$'\t'"0"$'\t'"1")
+          ;;
+        test)
+          test_add=$((test_add + ulines)); test_files=$((test_files + 1))
+          file_rows+=("${ufile}"$'\t'"${cat_name}"$'\t'"${ulines}"$'\t'"0"$'\t'"1")
+          ;;
         qa)
           qa_add=$((qa_add + ulines)); qa_files=$((qa_files + 1))
+          file_rows+=("${ufile}"$'\t'"${cat_name}"$'\t'"${ulines}"$'\t'"0"$'\t'"1")
           if is_qa_infra_path "$ufile"; then
             qa_infra_list+=("$ufile")
           fi
@@ -166,6 +215,23 @@ compute_diff_metrics() {
     qa_infra_json="$(printf '%s\n' "${qa_infra_list[@]}" | "$jq_bin" -Rsc 'split("\n") | map(select(length > 0)) | unique')"
   fi
 
+  local top_files_json='[]'
+  if (( ${#file_rows[@]} > 0 )); then
+    top_files_json="$(printf '%s\n' "${file_rows[@]}" | "$jq_bin" -Rsc '
+      split("\n")
+      | map(select(length > 0) | split("\t") | select(length >= 5) | {
+          path: .[0],
+          category: .[1],
+          added: ((.[2] | tonumber?) // 0),
+          deleted: ((.[3] | tonumber?) // 0),
+          is_new: (.[4] == "1")
+        })
+      | map(select(.added > 0))
+      | sort_by(-.added, .path)
+      | .[:5]
+    ')"
+  fi
+
   local test_or_qa_changed=false
   if (( test_files > 0 || qa_files > 0 )); then
     test_or_qa_changed=true
@@ -177,6 +243,7 @@ compute_diff_metrics() {
     --argjson qa_add "$qa_add" --argjson qa_del "$qa_del" --argjson qa_files "$qa_files" \
     --argjson docs_add "$docs_add" --argjson docs_del "$docs_del" --argjson docs_files "$docs_files" \
     --argjson qa_infra_files "$qa_infra_json" \
+    --argjson top_files "$top_files_json" \
     --argjson test_or_qa_changed "$test_or_qa_changed" \
     '{
       prod: {added: $prod_add, deleted: $prod_del, files: $prod_files},
@@ -184,28 +251,35 @@ compute_diff_metrics() {
       qa:   {added: $qa_add,   deleted: $qa_del,   files: $qa_files},
       docs: {added: $docs_add, deleted: $docs_del, files: $docs_files},
       qa_infra_files: $qa_infra_files,
+      top_files: $top_files,
       test_or_qa_changed: $test_or_qa_changed
     }'
 }
 
-# 根据宿主机实测规模与 Issue 测试估算，输出需要说明理由/人工或评审复核的信号列表（无触发时输出空）
+# 根据宿主机实测规模与 Issue 估算，输出需要说明理由/人工或评审复核的信号列表（无触发时输出空）
 evaluate_size_review_triggers() {
   local jq_bin="$1"
   local metrics_json="$2"
   local test_budget="${3:-0}"
+  local prod_budget="${4:-0}"
   local qa_limit="${QA_SIZE_REVIEW_THRESHOLD:-150}"
   local default_test_min="${TEST_SIZE_REVIEW_MIN:-80}"
 
   [[ "$test_budget" =~ ^[0-9]+$ ]] || test_budget=0
+  [[ "$prod_budget" =~ ^[0-9]+$ ]] || prod_budget=0
   [[ "$qa_limit" =~ ^[0-9]+$ ]] || qa_limit=150
   [[ "$default_test_min" =~ ^[0-9]+$ ]] || default_test_min=80
 
   "$jq_bin" -r \
     --argjson budget "$test_budget" \
+    --argjson prod_budget "$prod_budget" \
     --argjson qa_limit "$qa_limit" \
     --argjson test_min "$default_test_min" \
     '
     [
+      (if $prod_budget > 0 and (.prod.added > $prod_budget) then
+        "生产代码新增 +" + (.prod.added | tostring) + " 行，超出 Issue 参考上限 " + ($prod_budget | tostring) + " 行"
+      else empty end),
       (if $budget > 0 and (.test.added > $budget) then
         "内部测试新增 +" + (.test.added | tostring) + " 行，超出 Issue 估算上限 " + ($budget | tostring) + " 行"
       elif $budget == 0 and (.test.added > $test_min) and ((.test.added * 2) > (.prod.added * 3)) then
@@ -226,8 +300,14 @@ render_diff_metrics_markdown() {
   local jq_bin="$1"
   local metrics_json="$2"
   local test_budget="${3:-0}"
+  local prod_budget="${4:-0}"
   local triggers=""
-  triggers="$(evaluate_size_review_triggers "$jq_bin" "$metrics_json" "$test_budget")"
+  triggers="$(evaluate_size_review_triggers "$jq_bin" "$metrics_json" "$test_budget" "$prod_budget")"
+
+  local prod_budget_note=""
+  if [[ "$prod_budget" =~ ^[0-9]+$ ]] && (( prod_budget > 0 )); then
+    prod_budget_note="（Issue 参考上限：${prod_budget} 行）"
+  fi
 
   local budget_note=""
   if [[ "$test_budget" =~ ^[0-9]+$ ]] && (( test_budget > 0 )); then
@@ -235,10 +315,10 @@ render_diff_metrics_markdown() {
   fi
 
   local table=""
-  table="$("$jq_bin" -r --arg bnote "$budget_note" '
+  table="$("$jq_bin" -r --arg pnote "$prod_budget_note" --arg bnote "$budget_note" '
     "| 类别 | 文件数 | 新增行 | 删除行 |\n"
     + "| --- | ---: | ---: | ---: |\n"
-    + "| 生产代码 | " + (.prod.files|tostring) + " | +" + (.prod.added|tostring) + " | -" + (.prod.deleted|tostring) + " |\n"
+    + "| 生产代码" + $pnote + " | " + (.prod.files|tostring) + " | +" + (.prod.added|tostring) + " | -" + (.prod.deleted|tostring) + " |\n"
     + "| 内部测试" + $bnote + " | " + (.test.files|tostring) + " | +" + (.test.added|tostring) + " | -" + (.test.deleted|tostring) + " |\n"
     + "| QA 驱动与入口 | " + (.qa.files|tostring) + " | +" + (.qa.added|tostring) + " | -" + (.qa.deleted|tostring) + " |\n"
     + "| 文档 | " + (.docs.files|tostring) + " | +" + (.docs.added|tostring) + " | -" + (.docs.deleted|tostring) + " |"
@@ -251,5 +331,15 @@ render_diff_metrics_markdown() {
       [[ -z "$_t" ]] && continue
       printf -- '- %s\n' "$_t"
     done <<<"$triggers"
+
+    local top_lines=""
+    top_lines="$("$jq_bin" -r '
+      (.top_files // [])[:3]
+      | map("- `" + .path + "`" + (if .is_new then " [新建]" else "" end) + "（" + .category + "，+" + (.added | tostring) + " / -" + (.deleted | tostring) + "）")
+      | join("\n")
+    ' <<<"$metrics_json" 2>/dev/null || true)"
+    if [[ -n "$top_lines" ]]; then
+      printf '\n**最大新增文件（Top 3，优先核查复用/去重）**：\n%s\n' "$top_lines"
+    fi
   fi
 }

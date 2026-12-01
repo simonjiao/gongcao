@@ -1144,4 +1144,25 @@ FINAL_ROOT="$review_route_final" run_loop final-gate
 assert_calls "$((before_final_approved + 2))" 'set-state pr 7 approved'
 assert_calls "$((before_final_review_pr + 1))" 'set-state pr 7 in-review'
 
+# 20. 评审提示词包含生产代码参考上限、最大新增文件（Top 3 [新建]）与首轮平行重造收拢规则
+git -C "$fixture/repo" checkout -q -b test/prod-budget-review main
+mkdir -p "$fixture/repo/src"
+seq 1 240 | sed 's/^/worker_line_/' > "$fixture/repo/src/duplicate_engine.py"
+git -C "$fixture/repo" add src/duplicate_engine.py
+git -C "$fixture/repo" commit -qm 'add large new module'
+git -C "$fixture/repo" push -q origin test/prod-budget-review
+budget_sha="$(git -C "$fixture/repo" rev-parse HEAD)"
+git -C "$fixture/repo" checkout -q main
+jq -n '{title:"通用规模控制单", body:"实现核心能力，生产参考 100–200 行，必要测试 30–60 行。", state:"OPEN", labels:[], url:"https://example.invalid/issues/42"}' > "$fixture/issue.json"
+jq -n --arg sha "$budget_sha" '[{number:7,title:"Budget check",body:"Closes #42",
+  url:"https://example.invalid/pull/7",state:"OPEN",headRefName:"test/prod-budget-review",baseRefName:"main",
+  headRefOid:$sha,mergeable:"MERGEABLE",labels:[],updatedAt:"budget-review-1"}]' > "$fixture/pr.json"
+cp "$fixture/approve.json" "$fixture/verdict.json"
+REVIEWS_ROOT="$fixture/reviews-prod-budget" run_loop review
+grep -Fq '生产代码（Issue 参考上限：200 行）' "$fixture/last-prompt" || fail 'Review 提示词未展示生产代码 Issue 参考上限'
+grep -Fq '生产代码新增 +240 行，超出 Issue 参考上限 200 行' "$fixture/last-prompt" || fail 'Review 提示词未展示生产代码超限信号'
+grep -Fq '`src/duplicate_engine.py` [新建]' "$fixture/last-prompt" || fail 'Review 提示词未列出最大新增文件及 [新建] 标记'
+grep -Fq '首轮复用与去重优先' "$fixture/last-prompt" || fail 'Review 提示词缺少首轮平行重造复用核查规则'
+rm -f "$fixture/issue.json"
+
 printf 'workflow convergence tests passed\n'
