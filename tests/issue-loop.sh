@@ -61,6 +61,13 @@ case "$*" in
   'list-issues '*)
     cat "$MOCK_DIR/issues.json"
     ;;
+  'list-prs '*)
+    if [[ -f "$MOCK_DIR/inflight-prs.json" ]]; then
+      cat "$MOCK_DIR/inflight-prs.json"
+    else
+      printf '[]\n'
+    fi
+    ;;
   'set-state issue '*)
     printf '%s\n' "$*" >> "$MOCK_DIR/calls"
     ;;
@@ -218,6 +225,22 @@ case "$mode" in
     fi
     printf '{"status":"completed","summary":"完成本地修改（期间远端修改同一文件）","blocked_reason":"","commit_message":"feat: local conflict work","branch_name":"feat/push-conflict"}\n' > "$out_file"
     ;;
+  concurrent-pair)
+    wt_base="$(basename "$PWD")"
+    printf '%s\n' "$$" > "$MOCK_DIR/started-${wt_base}"
+    _wait=0
+    while (( _wait < 40 )); do
+      if [[ -f "$MOCK_DIR/started-issue-35" && -f "$MOCK_DIR/started-issue-36" ]]; then
+        printf 'OVERLAP_CONFIRMED\n' > "$MOCK_DIR/concurrent-overlap"
+        break
+      fi
+      /usr/bin/sleep 0.1
+      _wait=$((_wait + 1))
+    done
+    printf 'done-%s\n' "$wt_base" > "work-${wt_base}.txt"
+    printf '{"status":"completed","summary":"并发完成 %s","blocked_reason":"","commit_message":"feat: concurrent %s","branch_name":"feat/concurrent-%s"}\n' \
+      "$wt_base" "$wt_base" "$wt_base" > "$out_file"
+    ;;
   *)
     printf 'Unknown mode: %s\n' "$mode" >&2
     exit 99
@@ -244,10 +267,11 @@ if [[ "${1:-}" == "--version" ]]; then
   printf 'sleep 9.4-mock\n'
   exit 0
 fi
+count_file="${MOCK_SLEEP_FILE:-$MOCK_DIR/sleep-count}"
 count=0
-[[ -f "$MOCK_DIR/sleep-count" ]] && count="$(<"$MOCK_DIR/sleep-count")"
+[[ -f "$count_file" ]] && count="$(<"$count_file")"
 count=$((count + 1))
-printf '%s\n' "$count" > "$MOCK_DIR/sleep-count"
+printf '%s\n' "$count" > "$count_file"
 if (( count >= MOCK_SLEEPS )); then exit 91; fi
 EOF
 
@@ -1021,5 +1045,60 @@ jq -n '[{number:33, title:"推送期内容冲突回队列与超限阻断", body:
 MAX_REMOTE_CONFLICT_RETRIES=1 run_dev_loop codex 1
 assert_calls 1 'set-state issue 33 blocked'
 rm -f "$fixture/changes-issues.json" "$fixture/race-hook.sh"
+
+# 18. 多 worker 并发（DEV_CONCURRENCY=2 + claim.lock + issue-<N>.lock 防重抢 + 下游背压 MAX_INFLIGHT_PRS）
+# 18a. 两个 worker 并发认领 #35 与 #36：验证真实并行重叠执行且每单仅认领/推进一次
+jq -n '[
+  {number:35, title:"并发单A", body:"需求-35", url:"https://example.invalid/issues/35", state:"OPEN", labels:[{name:"agy:todo"}]},
+  {number:36, title:"并发单B", body:"需求-36", url:"https://example.invalid/issues/36", state:"OPEN", labels:[{name:"agy:todo"}]}
+]' > "$fixture/issues.json"
+printf 'concurrent-pair' > "$fixture/codex-mode"
+rm -f "$fixture/started-issue-35" "$fixture/started-issue-36" "$fixture/concurrent-overlap"
+printf '0\n' > "$fixture/sleep-w1"
+printf '0\n' > "$fixture/sleep-w2"
+
+DEV_CONCURRENCY=2 DEV_WORKER_ID=1 MOCK_SLEEPS=1 MOCK_SLEEP_FILE="$fixture/sleep-w1" \
+  timeout 20s bash "$fixture/workflow/codex-issue-loop.sh" > "$fixture/w1.log" 2>&1 &
+pid_w1=$!
+DEV_CONCURRENCY=2 DEV_WORKER_ID=2 MOCK_SLEEPS=1 MOCK_SLEEP_FILE="$fixture/sleep-w2" \
+  timeout 20s bash "$fixture/workflow/codex-issue-loop.sh" > "$fixture/w2.log" 2>&1 &
+pid_w2=$!
+
+rc_w1=0; wait "$pid_w1" || rc_w1=$?
+rc_w2=0; wait "$pid_w2" || rc_w2=$?
+[[ "$rc_w1" == "91" ]] || { cat "$fixture/w1.log" >&2; fail "18a worker-1 exit $rc_w1"; }
+[[ "$rc_w2" == "91" ]] || { cat "$fixture/w2.log" >&2; fail "18a worker-2 exit $rc_w2"; }
+[[ -f "$fixture/concurrent-overlap" ]] || { cat "$fixture/w1.log" "$fixture/w2.log" >&2; fail '18a 两个 worker 未实现真实并发执行'; }
+assert_calls 1 'set-state issue 35 in-review'
+assert_calls 1 'set-state issue 36 in-review'
+[[ -f "$state_dir/worktrees/issue-35/work-issue-35.txt" && -f "$state_dir/worktrees/issue-36/work-issue-36.txt" ]] \
+  || fail '18a 并发执行后缺少独立 worktree 产物'
+
+# 18b. 槽位满载保护：槽位 1 与 2 均被占用时，第 3 个 DEV_CONCURRENCY=2 实例立即报错退出
+(
+  flock -x 9
+  (
+    flock -x 8
+    if DEV_CONCURRENCY=2 MOCK_SLEEPS=1 timeout 10s bash "$fixture/workflow/codex-issue-loop.sh" > "$fixture/slot-full.log" 2>&1; then
+      fail '18b 并发槽位已满时第 3 个实例不应启动成功'
+    fi
+    grep -Fq '已达并发上限 2' "$fixture/slot-full.log" || fail '18b 槽位满载报错信息不符合预期'
+  ) 8>"$state_dir/issue-loop-worker-2.lock"
+) 9>"$state_dir/issue-loop.lock"
+
+# 18c. 下游背压 MAX_INFLIGHT_PRS：在途 PR 达上限时暂缓认领新 todo，但仍立即处理 changes-requested 返工
+jq -n '[{number:201},{number:202}]' > "$fixture/inflight-prs.json"
+printf 'complete' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+set_issue 37 "背压暂缓的新todo" "需求-37"
+run_dev_loop codex 1 env MAX_INFLIGHT_PRS=2
+[[ "$(<"$fixture/codex-count")" == "0" ]] || fail '18c 下游背压已满时不应认领新 todo'
+grep -Fq '下游背压' "$fixture/loop.log" || fail '18c 未记录下游背压暂停日志'
+
+jq -n '[{number:38, title:"背压下仍优先处理返工", body:"需求-38", url:"https://example.invalid/issues/38", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
+  > "$fixture/changes-issues.json"
+run_dev_loop codex 1 env MAX_INFLIGHT_PRS=2
+assert_calls 1 'set-state issue 38 in-review'
+rm -f "$fixture/inflight-prs.json" "$fixture/changes-issues.json"
 
 printf 'issue loop tests passed\n'

@@ -44,6 +44,8 @@ if [[ -z "$REPO_ARG" || "$REPO_ARG" == "-h" || "$REPO_ARG" == "--help" ]]; then
   POLL_INTERVAL      默认 60
   BASE_BRANCH        可选基准分支
   DEV_ENGINE         开发执行器 agy 或 codex，默认 agy
+  DEV_CONCURRENCY    Dev 并发 worker 数量，默认 1（设为 2+ 在 dev 窗口自动分屏启动多个并行 worker）
+  MAX_INFLIGHT_PRS   可选：下游在途 PR 背压上限（默认 0 不限；仅限流新 todo，changes-requested 返工不受限）
   E2E_ENV_FILE       可选：项目私有 E2E 环境说明文件路径
   E2E_PREFLIGHT_CMD  可选：宿主机 E2E 轻量预检命令（exit 0=通过，10=退Dev，11=退Review，其他=blocked）
   E2E_CLEANUP_CMD    可选：宿主机幂等资源清理命令（每次验收结束、超时崩溃、启动补偿与 stop 时触发）
@@ -158,8 +160,14 @@ case "$ACTION" in
       fi
     done
 
-    # 窗口 0：dev
-    dev_env_prefix="$env_prefix"
+    # 窗口 0：dev（支持 DEV_CONCURRENCY 并发 worker 分屏）
+    dev_concurrency="${DEV_CONCURRENCY:-1}"
+    if ! [[ "$dev_concurrency" =~ ^[0-9]+$ ]] || (( dev_concurrency < 1 )); then
+      printf '错误：DEV_CONCURRENCY=%q 无效，须为正整数。\n' "$dev_concurrency" >&2
+      exit 2
+    fi
+    dev_env_prefix="$env_prefix DEV_CONCURRENCY=$(printf '%q' "$dev_concurrency")"
+    [[ -n "${MAX_INFLIGHT_PRS:-}" ]] && dev_env_prefix+=" MAX_INFLIGHT_PRS=$(printf '%q' "$MAX_INFLIGHT_PRS")"
     if [[ "$dev_engine" == "codex" ]]; then
       for name in CODEX_MODEL CODEX_REASONING_EFFORT CODEX_DEV_TIMEOUT; do
         if [[ -n "${!name:-}" ]]; then
@@ -168,7 +176,16 @@ case "$ACTION" in
       done
     fi
     "$TMUX_BIN" new-session -d -s "$SESSION_NAME" -n "dev" \
-      "${dev_env_prefix} $(printf '%q' "${SCRIPT_DIR}/${dev_engine}-issue-loop.sh")"
+      "${dev_env_prefix} DEV_WORKER_ID=1 $(printf '%q' "${SCRIPT_DIR}/${dev_engine}-issue-loop.sh")"
+    if (( dev_concurrency > 1 )); then
+      _dw=2
+      while (( _dw <= dev_concurrency )); do
+        "$TMUX_BIN" split-window -v -t "${SESSION_NAME}:dev" \
+          "${dev_env_prefix} DEV_WORKER_ID=${_dw} $(printf '%q' "${SCRIPT_DIR}/${dev_engine}-issue-loop.sh")"
+        _dw=$((_dw + 1))
+      done
+      "$TMUX_BIN" select-layout -t "${SESSION_NAME}:dev" even-vertical
+    fi
     # 防止任何窗口进程意外退出时窗口直接消失，保留最后报错现场
     "$TMUX_BIN" set-option -t "$SESSION_NAME" remain-on-exit on
 

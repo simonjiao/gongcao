@@ -137,6 +137,9 @@ REVIEW_COMMENT_MARKER="${REVIEW_COMMENT_MARKER:-<!-- codex-review-comment -->}"
 E2E_COMMENT_MARKER="${E2E_COMMENT_MARKER:-<!-- codex-e2e-comment -->}"
 FINAL_GATE_COMMENT_MARKER="${FINAL_GATE_COMMENT_MARKER:-<!-- codex-final-gate-comment -->}"
 POLL_INTERVAL="${POLL_INTERVAL:-60}"   # 无新 issue 时的轮询间隔（秒）
+DEV_CONCURRENCY="${DEV_CONCURRENCY:-1}" # 允许并发运行的 Dev worker 槽位数（默认 1；设为 2+ 支持多 worker 并行）
+DEV_WORKER_ID="${DEV_WORKER_ID:-}"      # 可选显式槽位号（1..DEV_CONCURRENCY）；留空自动抢占首个空闲槽位
+MAX_INFLIGHT_PRS="${MAX_INFLIGHT_PRS:-0}" # 下游在途 PR 背压上限（>0 时，下游积压达到上限则暂缓认领新 todo；changes-requested 返工不受限）
 MAX_BACKOFF="${MAX_BACKOFF:-900}"      # 连续拉取失败时的最大退避上限（秒，默认 15 分钟）
 MAX_TIMEOUT_RETRIES="${MAX_TIMEOUT_RETRIES:-2}" # 超时后自动续接原会话的重试次数上限
 MAX_SCHEMA_RETRIES="${MAX_SCHEMA_RETRIES:-1}"   # Codex 结构化输出不合规时续接原会话修正格式的重试次数上限
@@ -202,16 +205,71 @@ E2E_ROOT="${E2E_ROOT:-${STATE_ROOT}/e2e}"
 TMP_ROOT="${TMP_ROOT:-${STATE_ROOT}/tmp}"
 STATE_FILE="${STATE_FILE:-${STATE_ROOT}/processed_issues.txt}"
 REPO_GIT_LOCK="${STATE_ROOT}/repo-git.lock"
+CLAIM_LOCK="${STATE_ROOT}/claim.lock"
+ISSUE_LOCKS_DIR="${STATE_ROOT}/issue-locks"
 
-"$MKDIR_BIN" -p "$STATE_ROOT" "$WORKTREE_ROOT" "$SESSIONS_ROOT" "$TMP_ROOT"
-"$TOUCH_BIN" "$STATE_FILE" "$REPO_GIT_LOCK"
+"$MKDIR_BIN" -p "$STATE_ROOT" "$WORKTREE_ROOT" "$SESSIONS_ROOT" "$TMP_ROOT" "$ISSUE_LOCKS_DIR"
+"$TOUCH_BIN" "$STATE_FILE" "$REPO_GIT_LOCK" "$CLAIM_LOCK"
 
-# 两种开发执行器消费同一个队列并共享开发 worktree。
-exec {dev_lock_fd}>"${STATE_ROOT}/issue-loop.lock"
-if ! "$FLOCK_BIN" -n "$dev_lock_fd"; then
-  printf '错误：%s 已有开发循环运行。\n' "$STATE_ROOT" >&2
-  exit 1
+if ! [[ "$DEV_CONCURRENCY" =~ ^[0-9]+$ ]] || (( DEV_CONCURRENCY < 1 )); then
+  DEV_CONCURRENCY=1
 fi
+if [[ -n "$DEV_WORKER_ID" ]]; then
+  if ! [[ "$DEV_WORKER_ID" =~ ^[0-9]+$ ]] || (( DEV_WORKER_ID < 1 )); then
+    printf '错误：DEV_WORKER_ID=%q 无效，须为正整数。\n' "$DEV_WORKER_ID" >&2
+    exit 2
+  fi
+  if (( DEV_WORKER_ID > DEV_CONCURRENCY )); then
+    DEV_CONCURRENCY="$DEV_WORKER_ID"
+  fi
+fi
+if ! [[ "$MAX_INFLIGHT_PRS" =~ ^[0-9]+$ ]]; then
+  MAX_INFLIGHT_PRS=0
+fi
+
+# 按并发槽位加锁：槽位 1 沿用 issue-loop.lock（兼容单实例默认行为），槽位 2..N 使用独立槽位锁；
+# 实际 Issue 认领由短临界区 claim.lock + 单 Issue 锁 issue-<N>.lock 串行防重抢。
+DEV_WORKER_SLOT=""
+if [[ -n "$DEV_WORKER_ID" ]]; then
+  _slot_lock="${STATE_ROOT}/issue-loop.lock"
+  (( DEV_WORKER_ID > 1 )) && _slot_lock="${STATE_ROOT}/issue-loop-worker-${DEV_WORKER_ID}.lock"
+  exec {dev_lock_fd}>"$_slot_lock"
+  if ! "$FLOCK_BIN" -n "$dev_lock_fd"; then
+    printf '错误：%s 已有开发循环运行（槽位 %d 已占用）。\n' "$STATE_ROOT" "$DEV_WORKER_ID" >&2
+    exit 1
+  fi
+  DEV_WORKER_SLOT="$DEV_WORKER_ID"
+else
+  _slot=1
+  while (( _slot <= DEV_CONCURRENCY )); do
+    _slot_lock="${STATE_ROOT}/issue-loop.lock"
+    (( _slot > 1 )) && _slot_lock="${STATE_ROOT}/issue-loop-worker-${_slot}.lock"
+    exec {dev_lock_fd}>"$_slot_lock"
+    if "$FLOCK_BIN" -n "$dev_lock_fd"; then
+      DEV_WORKER_SLOT="$_slot"
+      break
+    fi
+    exec {dev_lock_fd}>&-
+    _slot=$((_slot + 1))
+  done
+  if [[ -z "$DEV_WORKER_SLOT" ]]; then
+    if (( DEV_CONCURRENCY == 1 )); then
+      printf '错误：%s 已有开发循环运行。\n' "$STATE_ROOT" >&2
+    else
+      printf '错误：%s 已有开发循环运行（已达并发上限 %d）。\n' "$STATE_ROOT" "$DEV_CONCURRENCY" >&2
+    fi
+    exit 1
+  fi
+fi
+
+issue_lock_fd=""
+release_issue_lock() {
+  if [[ -n "${issue_lock_fd:-}" ]]; then
+    exec {issue_lock_fd}>&- 2>/dev/null || true
+    issue_lock_fd=""
+  fi
+}
+trap 'release_issue_lock' EXIT
 
 # 判断是否完全以 GitHub 状态标签作为队列真相源（人工把标签改回 agy:todo 或 ready-for-agent 时可自动续接）
 is_todo_queue_filter() {
@@ -268,6 +326,7 @@ printf '  状态根目录 : %s\n' "$STATE_ROOT"
 printf '  Worktree 根: %s\n' "$WORKTREE_ROOT"
 printf '  会话记录根 : %s\n' "$SESSIONS_ROOT"
 printf '  执行器配置 : %s\n' "$profile_dir"
+printf '  并发槽位   : worker %d/%d (MAX_INFLIGHT_PRS=%d)\n' "$DEV_WORKER_SLOT" "$DEV_CONCURRENCY" "$MAX_INFLIGHT_PRS"
 printf '  过滤标签   : %s\n' "${FILTER_LABEL:-(无)}"
 printf '  运行模型   : %s (effort=%s, timeout=%s, timeout_retries=%s, quota_retries=%s)\n' \
   "$DEV_MODEL" "${DEV_EFFORT:-(随模型默认)}" "$DEV_TIMEOUT" "$MAX_TIMEOUT_RETRIES" "$MAX_QUOTA_RETRIES"
@@ -1859,13 +1918,36 @@ EOF
   printf '%s\n' "$comment_body" | gh_state comment "$kind" "$target_num" - || true
 }
 
+count_downstream_inflight_prs() {
+  local -a labels=(
+    "${LABEL_PREFIX}in-review"
+    "${LABEL_PREFIX}approved"
+    "${LABEL_PREFIX}e2e-passed"
+    "${LABEL_PREFIX}e2e-skipped"
+  )
+  local -a parts=()
+  local lbl="" part=""
+  for lbl in "${labels[@]}"; do
+    if ! part="$(gh_state list-prs open "$lbl" 50 2>/dev/null)" \
+      || ! "$JQ_BIN" -e 'type == "array"' >/dev/null 2>&1 <<<"$part"; then
+      printf -- '-1'
+      return 0
+    fi
+    parts+=("$part")
+  done
+  printf '%s\n' "${parts[@]}" | "$JQ_BIN" -sr 'add | unique_by(.number) | length' 2>/dev/null || printf -- '-1'
+}
+
 consecutive_poll_errors=0
 idle_announced=0
 quota_wait_announced=0
+backpressure_announced=0
 ACTIVITY_LOG="${STATE_ROOT}/activity.log"
 QUOTA_COOLDOWN_FILE="${STATE_ROOT}/quota_reset_until.${DEV_ENGINE}"
 
 while true; do
+  release_issue_lock
+
   # 若启动时初始化标签失败，在网络恢复后补初始化一次
   if [[ "$GH_SYNC_ENABLED" == "1" && "$INIT_LABELS" == "1" && "$LABELS_READY" == "0" ]]; then
     if gh_state init-labels; then
@@ -1900,54 +1982,94 @@ while true; do
     fi
   fi
 
-  # 通过 gh-state.sh 拉取待处理 issue 列表（优先接回评审打回的 changes-requested，再拉取 todo）
-  issues_json="[]"
+  # 在短临界区 claim.lock 内串行拉取队列并抢占单 Issue 锁（issue-<N>.lock），保证多 worker 并发不重抢同一单
+  next_issue_json=""
   picked_from_changes_requested=0
   poll_failed=0
+  backpressure_paused=0
+  inflight_pr_count=0
+
+  exec {claim_lock_fd}>"$CLAIM_LOCK"
+  "$FLOCK_BIN" -x "$claim_lock_fd"
 
   if [[ "$GH_SYNC_ENABLED" == "1" && "$HANDLE_CHANGES_REQUESTED" == "1" ]]; then
     cr_json=""
     if cr_json="$(gh_state list-issues "$ISSUE_STATE" "${LABEL_PREFIX}changes-requested" "$ISSUE_LIMIT")" \
       && "$JQ_BIN" -e 'type == "array"' >/dev/null 2>&1 <<<"$cr_json"; then
-      if "$JQ_BIN" -e 'length > 0' >/dev/null 2>&1 <<<"$cr_json"; then
-        issues_json="$cr_json"
-        picked_from_changes_requested=1
-      fi
+      while IFS= read -r row; do
+        [[ -z "$row" ]] && continue
+        num="$("$JQ_BIN" -r '.number' <<<"$row")"
+        exec {issue_lock_fd}>"${ISSUE_LOCKS_DIR}/issue-${num}.lock"
+        if "$FLOCK_BIN" -n "$issue_lock_fd"; then
+          next_issue_json="$row"
+          picked_from_changes_requested=1
+          break
+        fi
+        release_issue_lock
+      done < <("$JQ_BIN" -c 'sort_by(.number) | .[]' <<<"$cr_json")
     else
       poll_failed=1
     fi
   fi
 
-  if (( poll_failed == 0 && picked_from_changes_requested == 0 )); then
-    if [[ "$FILTER_LABEL" == *","* ]]; then
-      _merged_parts=()
-      IFS=',' read -r -a _filter_labels <<<"$FILTER_LABEL"
-      for _flbl in "${_filter_labels[@]}"; do
-        _flbl="${_flbl#"${_flbl%%[![:space:]]*}"}"
-        _flbl="${_flbl%"${_flbl##*[![:space:]]}"}"
-        [[ -z "$_flbl" ]] && continue
-        _part_json=""
-        if ! _part_json="$(gh_state list-issues "$ISSUE_STATE" "$_flbl" "$ISSUE_LIMIT")" \
-          || ! "$JQ_BIN" -e 'type == "array"' >/dev/null 2>&1 <<<"$_part_json"; then
-          poll_failed=1
-          break
-        fi
-        _merged_parts+=("$_part_json")
-      done
-      if (( poll_failed == 0 )); then
-        if (( ${#_merged_parts[@]} == 0 )); then
-          issues_json="[]"
-        else
-          issues_json="$(printf '%s\n' "${_merged_parts[@]}" | "$JQ_BIN" -s 'add | unique_by(.number) | sort_by(.number)')"
-        fi
+  if (( poll_failed == 0 )) && [[ -z "$next_issue_json" ]]; then
+    if (( MAX_INFLIGHT_PRS > 0 )) && [[ "$GH_SYNC_ENABLED" == "1" ]]; then
+      inflight_pr_count="$(count_downstream_inflight_prs)"
+      if [[ "$inflight_pr_count" =~ ^[0-9]+$ ]] && (( inflight_pr_count >= MAX_INFLIGHT_PRS )); then
+        backpressure_paused=1
       fi
-    elif ! issues_json="$(gh_state list-issues "$ISSUE_STATE" "$FILTER_LABEL" "$ISSUE_LIMIT")" \
-      || ! "$JQ_BIN" -e 'type == "array"' >/dev/null 2>&1 <<<"$issues_json"; then
-      poll_failed=1
+    fi
+
+    if (( backpressure_paused == 0 )); then
+      issues_json="[]"
+      if [[ "$FILTER_LABEL" == *","* ]]; then
+        _merged_parts=()
+        IFS=',' read -r -a _filter_labels <<<"$FILTER_LABEL"
+        for _flbl in "${_filter_labels[@]}"; do
+          _flbl="${_flbl#"${_flbl%%[![:space:]]*}"}"
+          _flbl="${_flbl%"${_flbl##*[![:space:]]}"}"
+          [[ -z "$_flbl" ]] && continue
+          _part_json=""
+          if ! _part_json="$(gh_state list-issues "$ISSUE_STATE" "$_flbl" "$ISSUE_LIMIT")" \
+            || ! "$JQ_BIN" -e 'type == "array"' >/dev/null 2>&1 <<<"$_part_json"; then
+            poll_failed=1
+            break
+          fi
+          _merged_parts+=("$_part_json")
+        done
+        if (( poll_failed == 0 )); then
+          if (( ${#_merged_parts[@]} == 0 )); then
+            issues_json="[]"
+          else
+            issues_json="$(printf '%s\n' "${_merged_parts[@]}" | "$JQ_BIN" -s 'add | unique_by(.number) | sort_by(.number)')"
+          fi
+        fi
+      elif ! issues_json="$(gh_state list-issues "$ISSUE_STATE" "$FILTER_LABEL" "$ISSUE_LIMIT")" \
+        || ! "$JQ_BIN" -e 'type == "array"' >/dev/null 2>&1 <<<"$issues_json"; then
+        poll_failed=1
+      fi
+
+      if (( poll_failed == 0 )); then
+        while IFS= read -r row; do
+          [[ -z "$row" ]] && continue
+          num="$("$JQ_BIN" -r '.number' <<<"$row")"
+          if (( USE_LOCAL_DEDUP == 0 )) || ! "$GREP_BIN" -qx "$num" "$STATE_FILE"; then
+            exec {issue_lock_fd}>"${ISSUE_LOCKS_DIR}/issue-${num}.lock"
+            if "$FLOCK_BIN" -n "$issue_lock_fd"; then
+              next_issue_json="$row"
+              break
+            fi
+            release_issue_lock
+          fi
+        done < <("$JQ_BIN" -c 'sort_by(.number) | .[]' <<<"$issues_json")
+      fi
     fi
   fi
 
+  exec {claim_lock_fd}>&-
+
   if (( poll_failed == 1 )); then
+    release_issue_lock
     consecutive_poll_errors=$((consecutive_poll_errors + 1))
     wait_sec="$(calc_backoff "$consecutive_poll_errors")"
     printf '[%s] 警告：拉取 issue 列表失败（连续第 %d 次），%ss 后重试...\n' \
@@ -1957,25 +2079,27 @@ while true; do
   fi
   consecutive_poll_errors=0
 
-  # 按编号升序（FIFO）找出第一条待处理的 issue
-  next_issue_json=""
-  while IFS= read -r row; do
-    num="$("$JQ_BIN" -r '.number' <<<"$row")"
-    if (( picked_from_changes_requested == 1 || USE_LOCAL_DEDUP == 0 )) || ! "$GREP_BIN" -qx "$num" "$STATE_FILE"; then
-      next_issue_json="$row"
-      break
-    fi
-  done < <("$JQ_BIN" -c 'sort_by(.number) | .[]' <<<"$issues_json")
-
   if [[ -z "$next_issue_json" ]]; then
-    if (( idle_announced == 0 )); then
-      printf '[%s] 空闲等待中：暂无待处理 issue（每 %ss 后台轮询一次）...\n' "$("$DATE_BIN" '+%F %T')" "$POLL_INTERVAL"
-      idle_announced=1
+    release_issue_lock
+    if (( backpressure_paused == 1 )); then
+      if (( backpressure_announced == 0 )); then
+        printf '[%s] 空闲等待中（下游背压：在途 PR %d >= 上限 %d，暂缓认领新 todo，仅优先响应 changes-requested）...\n' \
+          "$("$DATE_BIN" '+%F %T')" "$inflight_pr_count" "$MAX_INFLIGHT_PRS"
+        backpressure_announced=1
+      fi
+      idle_announced=0
+    else
+      backpressure_announced=0
+      if (( idle_announced == 0 )); then
+        printf '[%s] 空闲等待中：暂无待处理 issue（每 %ss 后台轮询一次）...\n' "$("$DATE_BIN" '+%F %T')" "$POLL_INTERVAL"
+        idle_announced=1
+      fi
     fi
     "$SLEEP_BIN" "$POLL_INTERVAL"
     continue
   fi
   idle_announced=0
+  backpressure_announced=0
   task_start_sec=$SECONDS
 
   # 提取 issue 字段
@@ -1995,11 +2119,11 @@ while true; do
   branch_name_file="${session_dir}/branch_name"
   branch="$(resolve_existing_issue_branch "$number" "$session_dir" "$wt_dir_expected")"
   if [[ -z "$branch" ]]; then
-    branch="_gongcao-wip/work-${run_ts}"
+    branch="_gongcao-wip/work-${run_ts}-w${DEV_WORKER_SLOT}"
     _wip_suffix=1
     while "$GIT_BIN" -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/${branch}"; do
       _wip_suffix=$((_wip_suffix + 1))
-      branch="_gongcao-wip/work-${run_ts}-${_wip_suffix}"
+      branch="_gongcao-wip/work-${run_ts}-w${DEV_WORKER_SLOT}-${_wip_suffix}"
     done
   fi
 
@@ -2039,6 +2163,7 @@ while true; do
 
   printf '[%s] 准备 Issue #%s 的独立 worktree (base=%s, branch=%s)...\n' "$("$DATE_BIN" '+%F %T')" "$number" "$base_ref" "$branch"
   if ! wt_dir="$(ensure_worktree "$number" "$branch" "$base_ref")"; then
+    release_issue_lock
     printf '[%s] 警告：为 Issue #%s 准备 worktree 失败，%ss 后重试...\n' \
       "$("$DATE_BIN" '+%F %T')" "$number" "$POLL_INTERVAL" >&2
     "$SLEEP_BIN" "$POLL_INTERVAL"
@@ -2075,6 +2200,7 @@ while true; do
       "$branch" "$wt_dir" "" "${existing_pr_url:-}" "blocked" "$finish_iso"
     printf '[%s] [%s-dev] Issue #%s -> %sblocked (%ds) %s\n' \
       "$("$DATE_BIN" '+%F %T')" "$DEV_ENGINE" "$number" "$LABEL_PREFIX" "$((SECONDS - task_start_sec))" "${existing_pr_url:-$branch}" >> "$ACTIVITY_LOG"
+    release_issue_lock
     "$SLEEP_BIN" 5
     continue
   fi
@@ -2084,6 +2210,7 @@ while true; do
   if [[ -s "$conflict_list_file" ]]; then
     remote_conflict_active=1
   elif ! prepare_base_merge "$wt_dir" "$base_ref" "$conflict_list_file"; then
+    release_issue_lock
     printf '[%s] 警告：为 Issue #%s 同步主干 %s 失败，%ss 后重试...\n' \
       "$("$DATE_BIN" '+%F %T')" "$number" "$base_ref" "$POLL_INTERVAL" >&2
     "$SLEEP_BIN" "$POLL_INTERVAL"
@@ -2117,6 +2244,7 @@ while true; do
   # 1. 认领 Issue：将远端状态切为 in-progress 并更新置顶评论
   if [[ "$GH_SYNC_ENABLED" == "1" ]]; then
     if ! gh_state set-state issue "$number" in-progress; then
+      release_issue_lock
       printf '[%s] 警告：认领 Issue #%s（切换 in-progress）失败，%ss 后重试...\n' \
         "$("$DATE_BIN" '+%F %T')" "$number" "$POLL_INTERVAL" >&2
       "$SLEEP_BIN" "$POLL_INTERVAL"
@@ -2313,7 +2441,7 @@ EOF
     missing_evidence=""
     issue_test_budget="$(parse_issue_test_budget "$body")"
     issue_prod_budget="$(parse_issue_prod_budget "$body")"
-    if "$run_attempt" {dev_lock_fd}>&- 2>"$attempt_stderr_file" | "$TEE_BIN" "$attempt_events_file" >> "$events_file"; then
+    if "$run_attempt" {dev_lock_fd}>&- {issue_lock_fd}>&- 2>"$attempt_stderr_file" | "$TEE_BIN" "$attempt_events_file" >> "$events_file"; then
       if [[ "$DEV_ENGINE" == "codex" ]] && ! validate_codex_result "$attempt_result_file"; then
         printf 'Codex 返回的开发结果缺失或无效：%s\n' "$attempt_result_file" >> "$attempt_stderr_file"
         is_schema_error=1
@@ -2490,7 +2618,15 @@ EOF
         quota_reset_epoch=$(( now_epoch + wait_sec ))
         quota_reset_human="$("$DATE_BIN" -d "@${quota_reset_epoch}" '+%F %T' 2>/dev/null || printf '%s' "$quota_reset_epoch")"
         if [[ "$DRY_RUN" != "1" ]]; then
-          printf '%s\n' "$quota_reset_epoch" > "$QUOTA_COOLDOWN_FILE"
+          _prev_q_epoch=0
+          if [[ -s "$QUOTA_COOLDOWN_FILE" ]]; then
+            IFS= read -r _prev_q_raw < "$QUOTA_COOLDOWN_FILE" || true
+            [[ "$_prev_q_raw" =~ ^[0-9]+$ ]] && _prev_q_epoch="$_prev_q_raw"
+          fi
+          (( _prev_q_epoch > quota_reset_epoch )) && quota_reset_epoch="$_prev_q_epoch"
+          _q_tmp="${QUOTA_COOLDOWN_FILE}.tmp.$$"
+          printf '%s\n' "$quota_reset_epoch" > "$_q_tmp"
+          "$MV_BIN" -f "$_q_tmp" "$QUOTA_COOLDOWN_FILE"
         fi
         printf '[%s] 警告：Issue #%s 触发配额限流（预计冷却 %ss -> 至 %s），已登记全局冷却并自动退回原队列等待到期续接。\n' \
           "$("$DATE_BIN" '+%F %T')" "$number" "$wait_sec" "$quota_reset_human" >&2
@@ -2781,5 +2917,6 @@ EOF
   printf '[%s] [%s-dev] Issue #%s -> %s%s (%ds) %s\n' \
     "$end_ts" "$DEV_ENGINE" "$number" "$LABEL_PREFIX" "$final_status" "$total_elapsed" "${pr_url:-$branch}" >> "$ACTIVITY_LOG"
 
+  release_issue_lock
   "$SLEEP_BIN" 5
 done
