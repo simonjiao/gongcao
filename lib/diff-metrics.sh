@@ -14,7 +14,16 @@ classify_diff_path() {
       ;;
   esac
 
-  # 自动化单元测试 / 模块测试（含 qa/ 下的测试文件，如 qa/test-browser-runtime.cjs、qa/test_environment.py）
+  # QA / E2E 维护入口、驱动脚本及其配套测试（如 qa/test-browser-runtime.cjs、qa/test_environment.py）
+  # 优先归入 qa 桶，避免 QA 脚本自身单测挤占 Issue 估算的产品内部测试（test）预算
+  case "$low" in
+    qa/*|*/qa/*|e2e/*|*/e2e/*|playwright/*|*/playwright/*)
+      printf 'qa'
+      return
+      ;;
+  esac
+
+  # 产品内部自动化单元测试 / 模块测试
   if [[ "$low" == */src/test/* || "$low" == src/test/* \
      || "$low" == tests/* || "$low" == */tests/* \
      || "$low" == test/* || "$low" == */test/* \
@@ -25,14 +34,6 @@ classify_diff_path() {
     printf 'test'
     return
   fi
-
-  # QA / E2E 维护入口与驱动脚本
-  case "$low" in
-    qa/*|*/qa/*|e2e/*|*/e2e/*|playwright/*|*/playwright/*)
-      printf 'qa'
-      return
-      ;;
-  esac
 
   printf 'prod'
 }

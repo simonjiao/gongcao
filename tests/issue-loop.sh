@@ -640,9 +640,11 @@ grep -Fq '内部测试（Issue 测试估算上限：75 行）' "$state_dir/sessi
 bash -euo pipefail -c '
   source "'"$fixture"'/workflow/lib/diff-metrics.sh"
   [[ "$(classify_diff_path "qa/README.md")" == "docs" ]]
-  [[ "$(classify_diff_path "qa/test-browser-runtime.cjs")" == "test" ]]
-  [[ "$(classify_diff_path "qa/test_environment.py")" == "test" ]]
+  [[ "$(classify_diff_path "qa/test-browser-runtime.cjs")" == "qa" ]]
+  [[ "$(classify_diff_path "qa/test_environment.py")" == "qa" ]]
   [[ "$(classify_diff_path "qa/metadata-evidence-browser.cjs")" == "qa" ]]
+  [[ "$(classify_diff_path "backend/src/test/java/FooTest.java")" == "test" ]]
+  [[ "$(classify_diff_path "frontend/src/utils/foo.test.ts")" == "test" ]]
   [[ "$(classify_diff_path "frontend/src/views/GraphView.vue")" == "prod" ]]
   is_qa_infra_path "qa/browser-runtime.cjs"
   ! is_qa_infra_path "qa/metadata-evidence-browser.cjs"
