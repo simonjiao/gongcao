@@ -1708,6 +1708,16 @@ EOF
     e2e_entry_mode_desc="${LABEL_PREFIX}e2e-skipped（未检测到匹配的评审免测元数据）"
   fi
 
+  ci_failed_section=""
+  if [[ -n "$ci_failed_list" ]]; then
+    ci_failed_section=$'\n'"⚠️ 失败的 CI Checks:"$'\n'"${ci_failed_list}"
+  fi
+
+  mt_base_commits_section=""
+  if [[ -n "$mt_base_commits" ]]; then
+    mt_base_commits_section=$'\n'"- 目标分支 \`origin/${base_branch}\` 自公共祖先以来的新提交（最多 15 条）:"$'\n''```text'$'\n'"${mt_base_commits}"$'\n''```'
+  fi
+
   "$CAT_BIN" > "$prompt_file" <<EOF
 你是本流水线的**终审合入门禁官（Final Gate / Release Reviewer）**。本 PR 通过 \`${e2e_entry_mode_desc}\` 进入终审，请你从发布合入角度，对 **原始 Issue、最终代码、远端 QA 证据/免测依据、CI 状态与 PR 信息** 做最后一次全面对账，决定是否满足合入要求，并生成最终规范化的 PR 标题、PR 正文与 Issue 收口说明。
 
@@ -1727,7 +1737,7 @@ ${pr_body:-"(empty)"}
 
 ## GitHub CI 状态汇总
 ${ci_summary_md}
-${ci_failed_list:+$'\n'"⚠️ 失败的 CI Checks:"$'\n'"${ci_failed_list}"}
+${ci_failed_section}
 
 ## Git 合并演练与分支拓扑分析
 - 默认首选合并方式: \`${MERGE_METHOD}\`（终审裁定开关: \`${FINAL_GATE_JUDGE_MERGE_METHOD}\`）
@@ -1742,7 +1752,7 @@ ${mt_overlap_files:-"(无重叠文件)"}
 \`\`\`text
 ${mt_pr_commits:-"(空)"}
 \`\`\`
-${mt_base_commits:+$'\n'"- 目标分支 \`origin/${base_branch}\` 自公共祖先以来的新提交（最多 15 条）:"$'\n''```text'$'\n'"${mt_base_commits}"$'\n''```'}
+${mt_base_commits_section}
 
 ## 关联 Issue 要求
 ${issue_section}

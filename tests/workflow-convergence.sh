@@ -1141,6 +1141,14 @@ grep -Fq '终审要求当前提交实测' "$fixture/review-comment" || fail '复
 
 # 当前 HEAD 已有有效评审签核时，保持直接复验。
 FINAL_ROOT="$review_route_final" run_loop final-gate
+if grep -Fq 'command not found' "$fixture/loop.log"; then
+  cat "$fixture/loop.log" >&2
+  fail '终审 prompt heredoc 存在未转义反引号导致 command not found'
+fi
+grep -Fq '目标分支 `origin/main` 自公共祖先以来的新提交' "$fixture/last-prompt" \
+  || fail '终审 prompt 未正确渲染目标分支新提交段落'
+grep -Fq 'merge-resolved-conflict' "$fixture/last-prompt" \
+  || fail '终审 prompt 缺少目标分支落后期间的新提交记录'
 assert_calls "$((before_final_approved + 2))" 'set-state pr 7 approved'
 assert_calls "$((before_final_review_pr + 1))" 'set-state pr 7 in-review'
 
