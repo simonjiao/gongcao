@@ -683,6 +683,31 @@ bash -euo pipefail -c '
   grep -Fq "生产代码（Issue 参考上限：200 行）" <<<"$md"
   grep -Fq "最大新增文件（Top 3，优先核查复用/去重）" <<<"$md"
   grep -Fq "\`new_large.py\` [新建]" <<<"$md"
+
+  # 未提交 MERGE_HEAD（合入前进后的主干并解决冲突）时，不得把主干其他 PR 的新增行误算进当前分支
+  merge_repo="'"$fixture"'/metrics-merge-head-repo"
+  git init -q -b main "$merge_repo"
+  git -C "$merge_repo" config user.name Test
+  git -C "$merge_repo" config user.email test@example.invalid
+  printf "base\n" > "$merge_repo/shared.py"
+  git -C "$merge_repo" add shared.py
+  git -C "$merge_repo" commit -qm init
+  git -C "$merge_repo" checkout -qb feat
+  printf "feat\n" > "$merge_repo/shared.py"
+  seq 1 5 | sed "s/^/t_/" > "$merge_repo/feature_test.py"
+  git -C "$merge_repo" add shared.py feature_test.py
+  git -C "$merge_repo" commit -qm feat
+  git -C "$merge_repo" checkout -q main
+  printf "main_change\n" > "$merge_repo/shared.py"
+  seq 1 300 | sed "s/^/other_/" > "$merge_repo/other_pr_test.py"
+  git -C "$merge_repo" add shared.py other_pr_test.py
+  git -C "$merge_repo" commit -qm other_pr
+  git -C "$merge_repo" checkout -q feat
+  git -C "$merge_repo" merge --no-commit main >/dev/null 2>&1 || true
+  git -C "$merge_repo" rev-parse -q --verify MERGE_HEAD >/dev/null
+  printf "main_change\nfeat\n" > "$merge_repo/shared.py"
+  merge_json="$(compute_diff_metrics git jq "$merge_repo" main WORKTREE)"
+  jq -e ".test.added == 5 and .prod.added == 1" <<<"$merge_json" >/dev/null
 '
 
 # 14. E2E 返工回归保护门禁：注入上轮 E2E 已通过子场景保护清单，改动 qa/ 缺少 e2e_regression_guard 时自动 resume 补齐

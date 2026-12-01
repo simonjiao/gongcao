@@ -116,6 +116,17 @@ compute_diff_metrics() {
   local mb=""
   if [[ "$target" == "WORKTREE" ]]; then
     mb="$("$git_bin" -C "$wt" merge-base "$base_ref" HEAD 2>/dev/null || true)"
+    # 若工作树正处于未提交的合并态（如 prepare_base_merge 合入最新主干后留下 MERGE_HEAD），
+    # 合并提交落地后的 merge-base 将推进到 merge-base(base_ref, MERGE_HEAD)，
+    # 避免把主干期间其他已合入 PR 的增量误计入当前分支。
+    local merge_head="" mb_merge=""
+    merge_head="$("$git_bin" -C "$wt" rev-parse -q --verify MERGE_HEAD 2>/dev/null || true)"
+    if [[ -n "$merge_head" ]]; then
+      mb_merge="$("$git_bin" -C "$wt" merge-base "$base_ref" "$merge_head" 2>/dev/null || true)"
+      if [[ -n "$mb_merge" ]] && { [[ -z "$mb" ]] || "$git_bin" -C "$wt" merge-base --is-ancestor "$mb" "$mb_merge" 2>/dev/null; }; then
+        mb="$mb_merge"
+      fi
+    fi
   else
     mb="$("$git_bin" -C "$wt" merge-base "$base_ref" "$target" 2>/dev/null || true)"
   fi
