@@ -16,14 +16,15 @@
 
 ## 清理要求与宿主机钩子（推荐配置）
 - 验收结束后必须按仓库规范 `stop`/`destroy` 本次拉起的临时测试实例与浏览器进程（严禁执行全局 `docker prune`）。
-- 原始截图、服务端日志和报告汇总按场景与尝试序号写入外层指定的 `${artifacts_dir}/runs/<scenario_id>/attempt-<N>/`（严禁复跑覆盖 `attempt-1` 首跑产物；注意脱敏，勿保存 `secrets.json` 或明文口令）。
+- 原始截图、服务端日志和报告汇总按场景与尝试序号写入外层指定的 `${artifacts_dir}/runs/<scenario_id>/attempt-<N>/`（严禁复跑覆盖 `attempt-1` 首跑产物；注意脱敏，勿保存 `secrets.json` 或明文口令）；从远端拉回多文件证据时使用单次打包或批量传输（如 `tar` 管道或单次 `scp -r`），禁止逐文件循环 `scp`。
 - 可通过环境变量或 `~/.gongcao/e2e/<owner>__<repo>.preflight.sh` / `~/.gongcao/e2e/<owner>__<repo>.cleanup.sh` 接入宿主机自动钩子：
   - `E2E_PREFLIGHT_CMD`（宿主机轻量预检，拉起 Codex 前执行）：
     - 接收环境变量：`PR_NUM`、`ISSUE_NUM`、`HEAD_SHA`、`E2E_INSTANCE_ID`、`E2E_WT`、`E2E_PLAN_FILE`、`PREFLIGHT_OUT`、`ARTIFACTS_DIR`。
     - 退出码契约：`0`=预检通过；`10`=仓库 QA 入口/脚本缺口（零 Token 直接 `return_to_dev`）；`11`=候选版本能力不支持（零 Token 直接 `return_to_review`）；其他非零=外部环境不可达（零 Token 直接 `blocked`）。
-  - `E2E_CLEANUP_CMD`（宿主机幂等资源清理，验收正常结束、超时崩溃、重启恢复与 `start-gongcao.sh stop` 时触发）：
-    - 接收环境变量：`PR_NUM`、`ISSUE_NUM`、`HEAD_SHA`、`E2E_INSTANCE_ID`、`E2E_WT`、`E2E_LEASE_FILE`、`CLEANUP_REASON`（`normal|crash|startup-recovery|shutdown`）。
+  - `E2E_CLEANUP_CMD`（宿主机幂等资源清理，验收正常结束、超时崩溃、启动前补偿、重启恢复与 `start-gongcao.sh stop` 时触发）：
+    - 接收环境变量：`PR_NUM`、`ISSUE_NUM`、`HEAD_SHA`、`E2E_INSTANCE_ID`、`E2E_WT`、`E2E_LEASE_FILE`、`CLEANUP_REASON`（`normal|crash|pre-run-recovery|startup-recovery|shutdown`）。
     - `E2E_INSTANCE_ID` 是主实例 ID。项目钩子按项目的归属记录回收本轮主实例和所有派生实例，核对资源终态后返回 `0`。
+    - **防旧提交残留死锁契约**：`normal` 清理继续严格执行空闲/活动操作检查，不掩盖当轮清理缺口；在 `crash`、`pre-run-recovery` 或 `startup-recovery` 阶段，若旧实例仅因活动操作/未收口探针记录被拦，且已满足任一作废/留证条件（旧实例提交已被新 `HEAD_SHA` 取代、旧提交证据已归档，或旧租约来自 `crash`），应先将残留活动明细写入清理日志留痕，再自动回收该作废实例并严格校验归属一致与资源归零（避免旧提交 bug 永久卡死新提交或自动重试）。
     - 返回非零时租约记为 `cleanup_failed`，阻止同一 PR 叠加启动。场景已通过但资源清理失败时，整轮记为 `blocked`，原场景证据继续归档。
 
 ## 快速 Blocked 条件（满足任一条即直接返回 verdict=blocked，不要长时间重试）
