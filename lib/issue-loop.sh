@@ -97,6 +97,8 @@ TEE_BIN="$(resolve_bin tee)"
 CAT_BIN="$(resolve_bin cat)"
 FLOCK_BIN="$(resolve_bin flock)"
 RM_BIN="$(resolve_bin rm)"
+MV_BIN="$(resolve_bin mv)"
+SORT_BIN="$(resolve_bin sort)"
 ENV_BIN="$(resolve_bin env)"
 
 # ===== 主工作目录与可调配置 =====
@@ -112,6 +114,9 @@ BRANCH_PREFIX="${BRANCH_PREFIX:-agy/issue-}" # 仅作历史遗留分支兼容识
 LABEL_PREFIX="${LABEL_PREFIX:-agy:}"
 GIT_FETCH="${GIT_FETCH:-1}"            # 创建或同步 worktree 前是否尝试 git fetch origin（1=是，0=否）
 AUTO_SYNC_BASE="${AUTO_SYNC_BASE:-1}"  # 启动/续跑前自动合并最新基准分支并交由开发 Agent 解决冲突
+REMOTE_CONFLICT_STRATEGY="${REMOTE_CONFLICT_STRATEGY:-merge}" # 远端同名分支分叉/冲突处理策略：merge（自动分类收敛+冲突交Dev）| block（直接保留现场转blocked）
+MAX_REMOTE_CONFLICT_RETRIES="${MAX_REMOTE_CONFLICT_RETRIES:-2}" # 推送期远端内容冲突自动回队列重试上限
+PUSH_NETWORK_RETRIES="${PUSH_NETWORK_RETRIES:-2}" # git push 网络瞬断退避重试次数
 GH_SYNC_ENABLED="${GH_SYNC_ENABLED:-1}" # 是否启用 GitHub 状态机与置顶评论（1=是，0=纯本地模式）
 INIT_LABELS="${INIT_LABELS:-1}"        # 启动时是否幂等初始化 agy:* 标签（1=是，0=否）
 AUTO_PUSH_PR="${AUTO_PUSH_PR:-1}"      # 有新 commit 时是否自动 push 分支并创建/更新 Draft PR（1=是，0=仅维护 Issue 状态）
@@ -563,50 +568,238 @@ ensure_worktree() {
   printf '%s' "$wt_dir"
 }
 
-# 复用已有开发 worktree 时，核对本地 HEAD 与远端同名分支/PR 最新提交是否一致：
-# - 若工作区干净且单纯落后，安全快进（ff-only）到远端最新提交，避免在陈旧树上打补丁；
-# - 若存在未提交脏修改、分支不匹配或历史分叉，保留现场不覆盖，输出诊断原因供外层转 blocked。
+read_remote_sync_field() {
+  local session_dir="$1"
+  local jq_expr="$2"
+  local sync_file="${session_dir}/remote-sync.json"
+  [[ -s "$sync_file" ]] || return 0
+  "$JQ_BIN" -r "$jq_expr" "$sync_file" 2>/dev/null || true
+}
+
+write_remote_sync_state() {
+  local session_dir="$1"
+  local branch="$2"
+  local remote_sha="$3"
+  local conflict_retries="${4:-0}"
+  local action="${5:-sync}"
+  local sync_file="${session_dir}/remote-sync.json"
+  local iso_now=""
+  iso_now="$("$DATE_BIN" --iso-8601=seconds)"
+  [[ "$conflict_retries" =~ ^[0-9]+$ ]] || conflict_retries=0
+  "$MKDIR_BIN" -p "$session_dir"
+  "$JQ_BIN" -n \
+    --arg branch "$branch" \
+    --arg sha "$remote_sha" \
+    --argjson retries "$conflict_retries" \
+    --arg action "$action" \
+    --arg updated_at "$iso_now" \
+    '{
+      branch: $branch,
+      last_synced_remote_sha: $sha,
+      remote_conflict_retries: $retries,
+      last_action: $action,
+      updated_at: $updated_at
+    }' > "${sync_file}.tmp"
+  "$MV_BIN" "${sync_file}.tmp" "$sync_file"
+}
+
+abort_in_progress_git_ops() {
+  local wt_dir="$1"
+  local git_dir=""
+  git_dir="$("$GIT_BIN" -C "$wt_dir" rev-parse --git-dir 2>/dev/null || true)"
+  if [[ -n "$git_dir" && "$git_dir" != /* ]]; then
+    git_dir="${wt_dir}/${git_dir}"
+  fi
+  if "$GIT_BIN" -C "$wt_dir" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+    "$GIT_BIN" -C "$wt_dir" merge --abort >/dev/null 2>&1 || true
+  fi
+  if "$GIT_BIN" -C "$wt_dir" rev-parse -q --verify CHERRY_PICK_HEAD >/dev/null 2>&1; then
+    "$GIT_BIN" -C "$wt_dir" cherry-pick --abort >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$git_dir" && ( -d "${git_dir}/rebase-merge" || -d "${git_dir}/rebase-apply" ) ]] \
+    || "$GIT_BIN" -C "$wt_dir" rev-parse -q --verify REBASE_HEAD >/dev/null 2>&1; then
+    "$GIT_BIN" -C "$wt_dir" rebase --abort >/dev/null 2>&1 || true
+  fi
+}
+
+collect_unmerged_files() {
+  local wt_dir="$1"
+  local conflict_list_file="$2"
+  local tmp_file="${conflict_list_file}.tmp"
+  {
+    [[ -s "$conflict_list_file" ]] && "$CAT_BIN" "$conflict_list_file"
+    "$GIT_BIN" -C "$wt_dir" diff --name-only --diff-filter=U 2>/dev/null || true
+  } | "$GREP_BIN" -v '^$' | "$SORT_BIN" -u > "$tmp_file" || true
+  "$MV_BIN" "$tmp_file" "$conflict_list_file"
+}
+
+backup_local_worktree_state() {
+  local wt_dir="$1"
+  local issue_num="$2"
+  local session_dir="$3"
+  local run_ts="$4"
+  local reason="$5"
+  local local_sha="" backup_ref="" dirty="" backup_dir="" stash_sha=""
+  local_sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD 2>/dev/null || true)"
+  backup_ref="refs/gongcao-backup/issue-${issue_num}/${run_ts}-${reason}"
+  if [[ -n "$local_sha" ]]; then
+    (
+      "$FLOCK_BIN" -x 9
+      "$GIT_BIN" -C "$REPO_ROOT" update-ref "$backup_ref" "$local_sha" >/dev/null 2>&1 || true
+    ) 9>"$REPO_GIT_LOCK"
+  fi
+  dirty="$("$GIT_BIN" -C "$wt_dir" status --porcelain 2>/dev/null || true)"
+  if [[ -n "$dirty" ]]; then
+    backup_dir="${session_dir}/git-backups/${run_ts}-${reason}"
+    "$MKDIR_BIN" -p "$backup_dir"
+    printf '%s\n' "$dirty" > "${backup_dir}/status.txt"
+    "$GIT_BIN" -C "$wt_dir" diff > "${backup_dir}/diff.patch" 2>/dev/null || true
+    "$GIT_BIN" -C "$wt_dir" diff --cached > "${backup_dir}/diff-cached.patch" 2>/dev/null || true
+    "$GIT_BIN" -C "$wt_dir" ls-files --others --exclude-standard > "${backup_dir}/untracked.txt" 2>/dev/null || true
+    stash_sha="$("$GIT_BIN" -C "$wt_dir" stash create "gongcao-backup-${issue_num}-${run_ts}-${reason}" 2>/dev/null || true)"
+    "$JQ_BIN" -n \
+      --arg head "$local_sha" \
+      --arg backup_ref "$backup_ref" \
+      --arg stash_sha "$stash_sha" \
+      --arg reason "$reason" \
+      '{head:$head, backup_ref:$backup_ref, stash_sha:$stash_sha, reason:$reason}' > "${backup_dir}/backup-meta.json"
+  fi
+  printf '%s' "$backup_ref"
+}
+
+# 判定本地是否包含尚未等价进入 remote_sha 的有效提交：返回 0 表示有未入远端的本地提交，返回 1 表示无
+has_unapplied_local_commits() {
+  local wt_dir="$1"
+  local remote_sha="$2"
+  local local_sha="$3"
+  local old_remote_sha="${4:-}"
+
+  if [[ -n "$old_remote_sha" ]]; then
+    if [[ "$local_sha" == "$old_remote_sha" ]] \
+      || "$GIT_BIN" -C "$wt_dir" merge-base --is-ancestor "$local_sha" "$old_remote_sha" 2>/dev/null; then
+      return 1
+    fi
+  fi
+
+  local cherry_out=""
+  cherry_out="$("$GIT_BIN" -C "$wt_dir" cherry "$remote_sha" "$local_sha" 2>/dev/null || true)"
+  if ! printf '%s\n' "$cherry_out" | "$GREP_BIN" -q '^+ '; then
+    return 1
+  fi
+  return 0
+}
+
+# 复用已有开发 worktree 时，核对本地 HEAD 与远端同名分支/PR 最新提交并按 2x2 拓扑规则收敛：
+# - 一致或本地严格领先：保持本地；
+# - 本地无未推送新提交：正常前进 -> ff-only；远端 force-push -> 备份 ref 后 reset --hard 对齐（脏改动 stash/pop）；
+# - 本地有未推送新提交 + 远端正常前进：merge --no-edit（有冲突保留标记交本轮 Dev 解决）；
+# - 本地有未推送新提交 + 远端 force-push：禁止 merge，尝试 rebase --onto；单提交冲突转 reset + cherry-pick --no-commit 交 Dev 解决；多提交冲突或无基线歧义转 blocked。
 sync_worktree_with_remote() {
   local wt_dir="$1"
   local expected_branch="$2"
-  local diag_file="$3"
+  local session_dir="$3"
+  local issue_num="$4"
+  local run_ts="$5"
+  local diag_file="$6"
+  local conflict_list_file="$7"
+  local sync_note_file="$8"
 
   : > "$diag_file"
+  : > "$sync_note_file"
+  abort_in_progress_git_ops "$wt_dir"
+
   local remote_ref="refs/remotes/origin/${expected_branch}"
   if ! "$GIT_BIN" -C "$wt_dir" show-ref --verify --quiet "$remote_ref"; then
     return 0
   fi
 
   local local_sha="" remote_sha="" cur_branch="" dirty=""
+  local old_remote_sha="" prev_retries=0
   local_sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD 2>/dev/null || true)"
   remote_sha="$("$GIT_BIN" -C "$wt_dir" rev-parse "$remote_ref" 2>/dev/null || true)"
   cur_branch="$("$GIT_BIN" -C "$wt_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
   dirty="$("$GIT_BIN" -C "$wt_dir" status --porcelain 2>/dev/null || true)"
+  old_remote_sha="$(read_remote_sync_field "$session_dir" '.last_synced_remote_sha // ""')"
+  prev_retries="$(read_remote_sync_field "$session_dir" '.remote_conflict_retries // 0')"
+  [[ "$prev_retries" =~ ^[0-9]+$ ]] || prev_retries=0
+  if [[ -n "$old_remote_sha" ]] && ! "$GIT_BIN" -C "$wt_dir" cat-file -e "${old_remote_sha}^{commit}" 2>/dev/null; then
+    old_remote_sha=""
+  fi
 
-  if [[ -z "$local_sha" || -z "$remote_sha" || "$local_sha" == "$remote_sha" ]]; then
+  if [[ -z "$local_sha" || -z "$remote_sha" ]]; then
     return 0
   fi
 
-  # 若本地严格领先远端（上次已有未推送提交），保持本地进度不回退
-  if "$GIT_BIN" -C "$wt_dir" merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
-    return 0
-  fi
-
-  # 若存在未完成 merge，交由后续 prepare_base_merge 判定；仅处理明确落后/分叉场景
+  # 若当前停留在错误分支/detached HEAD：干净工作区自动切回预期分支，否则保留现场转 blocked
   if [[ "$cur_branch" != "$expected_branch" ]]; then
-    printf '开发 worktree 当前位于分支 `%s`（预期 `%s`），且与远端 `%s`（`%s`）不一致，已保留现场暂停自动推进。' \
-      "$cur_branch" "$expected_branch" "$expected_branch" "${remote_sha:0:10}" > "$diag_file"
-    return 1
+    if [[ "$REMOTE_CONFLICT_STRATEGY" != "block" && -z "$dirty" ]] \
+      && "$GIT_BIN" -C "$wt_dir" show-ref --verify --quiet "refs/heads/${expected_branch}"; then
+      backup_local_worktree_state "$wt_dir" "$issue_num" "$session_dir" "$run_ts" "branch-switch" >/dev/null
+      if "$GIT_BIN" -C "$wt_dir" checkout "$expected_branch" >&2; then
+        cur_branch="$expected_branch"
+        local_sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD 2>/dev/null || true)"
+      fi
+    fi
+    if [[ "$cur_branch" != "$expected_branch" ]]; then
+      printf '开发 worktree 当前位于分支 `%s`（预期 `%s`），且与远端 `%s`（`%s`）不一致，已保留现场暂停自动推进。' \
+        "$cur_branch" "$expected_branch" "$expected_branch" "${remote_sha:0:10}" > "$diag_file"
+      return 1
+    fi
   fi
 
+  if [[ "$local_sha" == "$remote_sha" ]]; then
+    write_remote_sync_state "$session_dir" "$expected_branch" "$remote_sha" "$prev_retries" "aligned"
+    return 0
+  fi
+
+  # 本地严格领先远端（上次已有未推送提交）：保持本地进度不回退，并记录远端基线
+  if "$GIT_BIN" -C "$wt_dir" merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+    write_remote_sync_state "$session_dir" "$expected_branch" "$remote_sha" "$prev_retries" "local-ahead"
+    return 0
+  fi
+
+  # 情况 2：严格落后于远端（正常前进）
   if "$GIT_BIN" -C "$wt_dir" merge-base --is-ancestor "$local_sha" "$remote_sha" 2>/dev/null; then
     local behind_cnt=""
     behind_cnt="$("$GIT_BIN" -C "$wt_dir" rev-list --count "${local_sha}..${remote_sha}" 2>/dev/null || printf '?')"
     if [[ -n "$dirty" ]]; then
-      printf '开发 worktree（`%s`）落后远端 `origin/%s` 共 %s 个提交（本地 `%s` < 远端 `%s`），但工作区存在未提交改动，拒绝覆盖现场。请人工处理后重试。' \
-        "$wt_dir" "$expected_branch" "$behind_cnt" "${local_sha:0:10}" "${remote_sha:0:10}" > "$diag_file"
+      if [[ "$REMOTE_CONFLICT_STRATEGY" == "block" ]]; then
+        printf '开发 worktree（`%s`）落后远端 `origin/%s` 共 %s 个提交（本地 `%s` < 远端 `%s`），但工作区存在未提交改动，拒绝覆盖现场。请人工处理后重试。' \
+          "$wt_dir" "$expected_branch" "$behind_cnt" "${local_sha:0:10}" "${remote_sha:0:10}" > "$diag_file"
+        return 1
+      fi
+      local backup_ref=""
+      backup_ref="$(backup_local_worktree_state "$wt_dir" "$issue_num" "$session_dir" "$run_ts" "ff-dirty")"
+      printf '[%s] 检测到开发 worktree 落后远端 origin/%s 共 %s 个提交且存在未提交改动，已备份至 %s，执行 stash -> ff-only -> pop...\n' \
+        "$("$DATE_BIN" '+%F %T')" "$expected_branch" "$behind_cnt" "$backup_ref" >&2
+      if ! "$GIT_BIN" -C "$wt_dir" stash push -u -m "gongcao-sync-${issue_num}-${run_ts}" >&2; then
+        printf '开发 worktree 暂存未提交改动失败（备份 `%s`），已保留现场暂停推进。' "$backup_ref" > "$diag_file"
+        return 1
+      fi
+      if ! "$GIT_BIN" -C "$wt_dir" merge --ff-only "$remote_sha" >&2; then
+        "$GIT_BIN" -C "$wt_dir" stash pop >/dev/null 2>&1 || true
+        printf '开发 worktree 快进到远端 `origin/%s`（`%s`）失败，已恢复现场暂停推进。' \
+          "$expected_branch" "${remote_sha:0:10}" > "$diag_file"
+        return 1
+      fi
+      write_remote_sync_state "$session_dir" "$expected_branch" "$remote_sha" "$prev_retries" "ff-with-stash"
+      if "$GIT_BIN" -C "$wt_dir" stash pop >&2; then
+        printf '已将分支快进至最新远端 `origin/%s`（`%s`，共 %s 个新提交）并无冲突恢复本地未提交改动（备份 `%s`）。' \
+          "$expected_branch" "${remote_sha:0:10}" "$behind_cnt" "$backup_ref" > "$sync_note_file"
+        return 0
+      fi
+      collect_unmerged_files "$wt_dir" "$conflict_list_file"
+      if [[ -s "$conflict_list_file" ]]; then
+        "$GIT_BIN" -C "$wt_dir" stash drop -q >/dev/null 2>&1 || true
+        printf '已快进至最新远端 `origin/%s`（`%s`），恢复本地未提交改动时产生冲突（已备份至 `%s`），请先完整解决以下冲突标记再继续开发与验证。' \
+          "$expected_branch" "${remote_sha:0:10}" "$backup_ref" > "$sync_note_file"
+        return 0
+      fi
+      printf '开发 worktree 快进至 `origin/%s`（`%s`）后恢复本地未提交改动失败（已备份至 `%s`），请人工处理。' \
+        "$expected_branch" "${remote_sha:0:10}" "$backup_ref" > "$diag_file"
       return 1
     fi
+
     printf '[%s] 检测到开发 worktree 落后远端 origin/%s 共 %s 个提交（%s -> %s），执行安全快进...\n' \
       "$("$DATE_BIN" '+%F %T')" "$expected_branch" "$behind_cnt" "${local_sha:0:10}" "${remote_sha:0:10}" >&2
     if ! "$GIT_BIN" -C "$wt_dir" merge --ff-only "$remote_sha" >&2; then
@@ -621,12 +814,381 @@ sync_worktree_with_remote() {
         "${after_sha:0:10}" "${remote_sha:0:10}" > "$diag_file"
       return 1
     fi
+    write_remote_sync_state "$session_dir" "$expected_branch" "$remote_sha" "$prev_retries" "ff-only"
     return 0
   fi
 
-  # 既非祖先也非后代：本地与远端历史分叉
-  printf '开发 worktree（`%s`）本地提交 `%s` 与远端 `origin/%s`（`%s`）历史已分叉，已保留现场拒绝覆盖。请人工对账后再恢复自动开发。' \
-    "$wt_dir" "${local_sha:0:10}" "$expected_branch" "${remote_sha:0:10}" > "$diag_file"
+  # 情况 3：历史分叉（既非祖先也非后代）
+  if [[ "$REMOTE_CONFLICT_STRATEGY" == "block" ]]; then
+    printf '开发 worktree（`%s`）本地提交 `%s` 与远端 `origin/%s`（`%s`）历史已分叉，已保留现场拒绝覆盖。请人工对账后再恢复自动开发。' \
+      "$wt_dir" "${local_sha:0:10}" "$expected_branch" "${remote_sha:0:10}" > "$diag_file"
+    return 1
+  fi
+
+  local remote_rewritten="unknown"
+  if [[ -n "$old_remote_sha" ]]; then
+    if "$GIT_BIN" -C "$wt_dir" merge-base --is-ancestor "$old_remote_sha" "$remote_sha" 2>/dev/null; then
+      remote_rewritten="0"
+    else
+      remote_rewritten="1"
+    fi
+  fi
+
+  local has_local_commits=0
+  if has_unapplied_local_commits "$wt_dir" "$remote_sha" "$local_sha" "$old_remote_sha"; then
+    has_local_commits=1
+  fi
+
+  local backup_ref=""
+  backup_ref="$(backup_local_worktree_state "$wt_dir" "$issue_num" "$session_dir" "$run_ts" "diverge")"
+
+  # 3a. 本地无尚未进入远端的新提交（包括远端 force-push/rebase 等价改写或本地停留在旧远端提交）-> 安全对齐到远端
+  if (( has_local_commits == 0 )); then
+    local did_stash=0
+    if [[ -n "$dirty" ]]; then
+      if ! "$GIT_BIN" -C "$wt_dir" stash push -u -m "gongcao-reset-${issue_num}-${run_ts}" >&2; then
+        printf '远端 `origin/%s`（`%s`）已更新且本地存在未提交改动，暂存失败（备份 `%s`），已保留现场。' \
+          "$expected_branch" "${remote_sha:0:10}" "$backup_ref" > "$diag_file"
+        return 1
+      fi
+      did_stash=1
+    fi
+    printf '[%s] 检测到远端 origin/%s 历史已更新（%s -> %s）且本地无未入远端新提交，已备份至 %s 并对齐远端...\n' \
+      "$("$DATE_BIN" '+%F %T')" "$expected_branch" "${local_sha:0:10}" "${remote_sha:0:10}" "$backup_ref" >&2
+    if ! "$GIT_BIN" -C "$wt_dir" reset --hard "$remote_sha" >&2; then
+      (( did_stash == 1 )) && "$GIT_BIN" -C "$wt_dir" stash pop >/dev/null 2>&1 || true
+      printf '对齐本地分支到远端 `origin/%s`（`%s`）失败（备份 `%s`），已暂停推进。' \
+        "$expected_branch" "${remote_sha:0:10}" "$backup_ref" > "$diag_file"
+      return 1
+    fi
+    write_remote_sync_state "$session_dir" "$expected_branch" "$remote_sha" "$prev_retries" "reset-to-remote"
+    if (( did_stash == 1 )); then
+      if "$GIT_BIN" -C "$wt_dir" stash pop >&2; then
+        printf '远端 `origin/%s` 已改写历史（`%s`），本地无未入远端提交，已备份原 HEAD 至 `%s`、对齐远端并无冲突恢复未提交改动。' \
+          "$expected_branch" "${remote_sha:0:10}" "$backup_ref" > "$sync_note_file"
+        return 0
+      fi
+      collect_unmerged_files "$wt_dir" "$conflict_list_file"
+      if [[ -s "$conflict_list_file" ]]; then
+        "$GIT_BIN" -C "$wt_dir" stash drop -q >/dev/null 2>&1 || true
+        printf '远端 `origin/%s` 已改写历史（`%s`），对齐远端后恢复本地未提交改动产生冲突（备份 `%s`），请先解决冲突标记。' \
+          "$expected_branch" "${remote_sha:0:10}" "$backup_ref" > "$sync_note_file"
+        return 0
+      fi
+      printf '对齐远端 `origin/%s`（`%s`）后恢复未提交改动失败（备份 `%s`），请人工处理。' \
+        "$expected_branch" "${remote_sha:0:10}" "$backup_ref" > "$diag_file"
+      return 1
+    fi
+    return 0
+  fi
+
+  # 3b. 老 worktree 无历史基线且本地存在未等价提交 -> 无法区分本地新提交与远端删提交，保守转 blocked
+  if [[ "$remote_rewritten" == "unknown" ]]; then
+    local local_only_log=""
+    local_only_log="$("$GIT_BIN" -C "$wt_dir" log --oneline -n 10 "${remote_sha}..${local_sha}" 2>/dev/null || true)"
+    printf '开发 worktree（`%s`）本地提交 `%s` 与远端 `origin/%s`（`%s`）历史分叉，且缺少上次同步基线（`remote-sync.json`），无法安全区分本地新提交与远端刻意删除的提交；已备份至 `%s` 并保留现场，请人工对账后再恢复。%s' \
+      "$wt_dir" "${local_sha:0:10}" "$expected_branch" "${remote_sha:0:10}" "$backup_ref" \
+      "${local_only_log:+$'\n\n本地独有提交：'$'\n'"${local_only_log}"}" > "$diag_file"
+    return 1
+  fi
+
+  # 3c. 远端正常前进 + 本地有新提交 -> 正常 merge origin/<branch>
+  if [[ "$remote_rewritten" == "0" ]]; then
+    local did_stash=0
+    if [[ -n "$dirty" ]]; then
+      if ! "$GIT_BIN" -C "$wt_dir" stash push -u -m "gongcao-merge-${issue_num}-${run_ts}" >&2; then
+        printf '合并远端 `origin/%s` 前暂存本地未提交改动失败（备份 `%s`），已保留现场。' \
+          "$expected_branch" "$backup_ref" > "$diag_file"
+        return 1
+      fi
+      did_stash=1
+    fi
+    printf '[%s] 检测到本地与远端 origin/%s 正常双边分叉（%s vs %s），已备份至 %s，尝试自动 merge...\n' \
+      "$("$DATE_BIN" '+%F %T')" "$expected_branch" "${local_sha:0:10}" "${remote_sha:0:10}" "$backup_ref" >&2
+    if "$GIT_BIN" -C "$wt_dir" merge --no-edit "$remote_sha" >&2; then
+      write_remote_sync_state "$session_dir" "$expected_branch" "$remote_sha" "$prev_retries" "merged-remote"
+      if (( did_stash == 1 )); then
+        if "$GIT_BIN" -C "$wt_dir" stash pop >&2; then
+          printf '已自动合并远端 `origin/%s`（`%s`）并无冲突恢复未提交改动（备份 `%s`）。' \
+            "$expected_branch" "${remote_sha:0:10}" "$backup_ref" > "$sync_note_file"
+          return 0
+        fi
+        collect_unmerged_files "$wt_dir" "$conflict_list_file"
+        if [[ -s "$conflict_list_file" ]]; then
+          "$GIT_BIN" -C "$wt_dir" stash drop -q >/dev/null 2>&1 || true
+          printf '已自动合并远端 `origin/%s`（`%s`），恢复本地未提交改动时产生冲突（备份 `%s`），请先解决冲突标记。' \
+            "$expected_branch" "${remote_sha:0:10}" "$backup_ref" > "$sync_note_file"
+          return 0
+        fi
+        printf '合并远端 `origin/%s` 后恢复本地未提交改动失败（备份 `%s`），请人工处理。' \
+          "$expected_branch" "$backup_ref" > "$diag_file"
+        return 1
+      fi
+      return 0
+    fi
+
+    collect_unmerged_files "$wt_dir" "$conflict_list_file"
+    if (( did_stash == 1 )); then
+      "$GIT_BIN" -C "$wt_dir" merge --abort >/dev/null 2>&1 || true
+      : > "$conflict_list_file"
+      "$GIT_BIN" -C "$wt_dir" stash pop >/dev/null 2>&1 || true
+      printf '本地既有未推送提交（`%s`）又有未提交改动，合并远端 `origin/%s`（`%s`）产生冲突，已中止并恢复原现场（备份 `%s`），请人工处理。' \
+        "${local_sha:0:10}" "$expected_branch" "${remote_sha:0:10}" "$backup_ref" > "$diag_file"
+      return 1
+    fi
+    if [[ -s "$conflict_list_file" ]]; then
+      printf '当前分支与远端同名分支 `origin/%s`（`%s`）存在双边新提交并产生合并冲突（备份 `%s`），请保留双方有效变更、完整解决全部冲突标记后再继续开发与内部验证。' \
+        "$expected_branch" "${remote_sha:0:10}" "$backup_ref" > "$sync_note_file"
+      return 0
+    fi
+    "$GIT_BIN" -C "$wt_dir" merge --abort >/dev/null 2>&1 || true
+    printf '合并远端 `origin/%s`（`%s`）失败且未产生可识别冲突清单（备份 `%s`），已中止并暂停推进。' \
+      "$expected_branch" "${remote_sha:0:10}" "$backup_ref" > "$diag_file"
+    return 1
+  fi
+
+  # 3d. 远端发生 force-push 改写 + 本地有未推送新提交 -> 严禁 merge，精准移植 old_remote..local
+  local did_stash=0
+  if [[ -n "$dirty" ]]; then
+    if ! "$GIT_BIN" -C "$wt_dir" stash push -u -m "gongcao-fp-${issue_num}-${run_ts}" >&2; then
+      printf '远端 `origin/%s` 已被 force-push 改写且本地存在未提交改动，暂存失败（备份 `%s`），已保留现场。' \
+        "$expected_branch" "$backup_ref" > "$diag_file"
+      return 1
+    fi
+    did_stash=1
+  fi
+
+  local local_only_cnt=0
+  local_only_cnt="$("$GIT_BIN" -C "$wt_dir" rev-list --count "${old_remote_sha}..${local_sha}" 2>/dev/null || printf '0')"
+  printf '[%s] 检测到远端 origin/%s 发生 force-push（旧基线 %s -> 新远端 %s），本地有 %s 个新提交，已备份至 %s，尝试 rebase --onto 精准移植...\n' \
+    "$("$DATE_BIN" '+%F %T')" "$expected_branch" "${old_remote_sha:0:10}" "${remote_sha:0:10}" "$local_only_cnt" "$backup_ref" >&2
+
+  if "$GIT_BIN" -C "$wt_dir" rebase --onto "$remote_sha" "$old_remote_sha" >&2; then
+    write_remote_sync_state "$session_dir" "$expected_branch" "$remote_sha" "$prev_retries" "rebased-onto-force-push"
+    if (( did_stash == 1 )); then
+      if "$GIT_BIN" -C "$wt_dir" stash pop >&2; then
+        printf '检测到远端 `origin/%s` 发生 force-push，已将本地 %s 个增量提交无损移植到 `%s` 并恢复未提交改动（备份 `%s`）。' \
+          "$expected_branch" "$local_only_cnt" "${remote_sha:0:10}" "$backup_ref" > "$sync_note_file"
+        return 0
+      fi
+      collect_unmerged_files "$wt_dir" "$conflict_list_file"
+      if [[ -s "$conflict_list_file" ]]; then
+        "$GIT_BIN" -C "$wt_dir" stash drop -q >/dev/null 2>&1 || true
+        printf '远端 `origin/%s` 发生 force-push，已移植本地增量至 `%s`，恢复未提交改动时产生冲突（备份 `%s`），请先解决冲突标记。' \
+          "$expected_branch" "${remote_sha:0:10}" "$backup_ref" > "$sync_note_file"
+        return 0
+      fi
+      printf '远端 force-push 移植本地提交后恢复未提交改动失败（备份 `%s`），请人工处理。' "$backup_ref" > "$diag_file"
+      return 1
+    fi
+    return 0
+  fi
+
+  # rebase --onto 产生冲突：中止 rebase；单提交且工作区干净时，改用 reset + cherry-pick --no-commit 交 Dev 在只读 .git 下解决
+  "$GIT_BIN" -C "$wt_dir" rebase --abort >/dev/null 2>&1 || true
+  if (( did_stash == 0 )) && [[ "$local_only_cnt" == "1" ]]; then
+    if "$GIT_BIN" -C "$wt_dir" reset --hard "$remote_sha" >&2; then
+      write_remote_sync_state "$session_dir" "$expected_branch" "$remote_sha" "$prev_retries" "force-push-cherry-pick-conflict"
+      if "$GIT_BIN" -C "$wt_dir" cherry-pick --no-commit "$local_sha" >&2; then
+        return 0
+      fi
+      collect_unmerged_files "$wt_dir" "$conflict_list_file"
+      if [[ -s "$conflict_list_file" ]]; then
+        printf '远端 `origin/%s` 发生了 force-push（新提交 `%s`），移植本地单条新提交 `%s` 时产生冲突（已备份至 `%s`）；工作区已对齐到最新远端并保留冲突标记，请同时保留远端最新修改与本轮有效改动，完整解决全部冲突标记后再运行内部验证。' \
+          "$expected_branch" "${remote_sha:0:10}" "${local_sha:0:10}" "$backup_ref" > "$sync_note_file"
+        return 0
+      fi
+      "$GIT_BIN" -C "$wt_dir" cherry-pick --abort >/dev/null 2>&1 || true
+    fi
+  fi
+
+  (( did_stash == 1 )) && "$GIT_BIN" -C "$wt_dir" stash pop >/dev/null 2>&1 || true
+  local fp_commits=""
+  fp_commits="$("$GIT_BIN" -C "$wt_dir" log --oneline -n 10 "${old_remote_sha}..${local_sha}" 2>/dev/null || true)"
+  printf '远端 `origin/%s` 发生了 force-push（旧基线 `%s` -> 新远端 `%s`），移植本地 %s 个未推送提交时产生冲突（已备份至 `%s`，未执行破坏性覆盖）。请人工处理后恢复。%s' \
+    "$expected_branch" "${old_remote_sha:0:10}" "${remote_sha:0:10}" "$local_only_cnt" "$backup_ref" \
+    "${fp_commits:+$'\n\n待移植的本地提交：'$'\n'"${fp_commits}"}" > "$diag_file"
+  return 1
+}
+
+# 推送分支并在遭遇 non-fast-forward 时按 2x2 拓扑规则自动收敛：
+# 返回码：0=推送成功；2=远端内容冲突且未超上限（应自动回队列 changes-requested 续跑原 Dev 解冲突）；1=阻塞（权限/保护分支/网络耗尽/多提交 force-push 冲突/超上限）
+push_branch_with_conflict_handling() {
+  local wt_dir="$1"
+  local branch="$2"
+  local session_dir="$3"
+  local issue_num="$4"
+  local run_ts="$5"
+  local diag_file="$6"
+  local conflict_files_out="$7"
+
+  : > "$diag_file"
+  : > "$conflict_files_out"
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '[DRY_RUN] %s -C %q push -u origin %q\n' "$GIT_BIN" "$wt_dir" "$branch" >&2
+    return 0
+  fi
+
+  local push_err_file="${session_dir}/git-push-err-${run_ts}.log"
+  local max_net=0
+  [[ "$PUSH_NETWORK_RETRIES" =~ ^[0-9]+$ ]] && max_net="$PUSH_NETWORK_RETRIES"
+  local net_attempt=0
+  local push_err=""
+  while true; do
+    : > "$push_err_file"
+    if "$GIT_BIN" -C "$wt_dir" push -u origin "$branch" 2>"$push_err_file"; then
+      local pushed_sha=""
+      pushed_sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD 2>/dev/null || true)"
+      [[ -n "$pushed_sha" ]] && write_remote_sync_state "$session_dir" "$branch" "$pushed_sha" 0 "pushed"
+      return 0
+    fi
+    push_err="$("$CAT_BIN" "$push_err_file" 2>/dev/null || true)"
+    printf '%s\n' "$push_err" >&2
+
+    # 1. 权限 / 分支保护 / 仓库错误：立即阻断，不做无效合并重试
+    if printf '%s' "$push_err" | "$GREP_BIN" -qiE 'permission denied|authentication failed|could not read username|repository not found|protected branch|pre-receive hook declined|denied to|403|401'; then
+      printf '推送分支 `%s` 被远端拒绝（权限/认证/保护分支限制）：\n```\n%s\n```' "$branch" "${push_err:0:800}" > "$diag_file"
+      return 1
+    fi
+
+    # 2. 非快进冲突：跳出网络重试循环进入远端冲突收敛
+    if printf '%s' "$push_err" | "$GREP_BIN" -qiE 'non-fast-forward|fetch first|\[rejected\]|updates were rejected'; then
+      break
+    fi
+
+    # 3. 网络瞬断退避重试
+    net_attempt=$((net_attempt + 1))
+    if (( net_attempt <= max_net )); then
+      local backoff=$((net_attempt * 2))
+      printf '[%s] 警告：git push origin %s 失败（网络/瞬断第 %d/%d 次），%ss 后重试...\n' \
+        "$("$DATE_BIN" '+%F %T')" "$branch" "$net_attempt" "$max_net" "$backoff" >&2
+      "$SLEEP_BIN" "$backoff"
+      continue
+    fi
+    printf '本地已生成提交，但 `git push origin %s` 在重试 %d 次后仍失败：\n```\n%s\n```' \
+      "$branch" "$max_net" "${push_err:0:800}" > "$diag_file"
+    return 1
+  done
+
+  # 处理 non-fast-forward：若关闭自动收敛则直接 blocked
+  if [[ "$REMOTE_CONFLICT_STRATEGY" == "block" ]]; then
+    printf '本地已生成提交，但 `git push origin %s` 遇到远端分支更新（non-fast-forward），当前策略 `REMOTE_CONFLICT_STRATEGY=block` 已暂停推送，请人工处理。' "$branch" > "$diag_file"
+    return 1
+  fi
+
+  (
+    "$FLOCK_BIN" -x 9
+    "$GIT_BIN" -C "$REPO_ROOT" fetch --prune origin "$branch" >&2 || "$GIT_BIN" -C "$REPO_ROOT" fetch --prune origin >&2 || true
+  ) 9>"$REPO_GIT_LOCK"
+
+  local remote_ref="refs/remotes/origin/${branch}"
+  local local_sha="" remote_sha="" old_remote_sha="" prev_retries=0
+  local_sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD 2>/dev/null || true)"
+  remote_sha="$("$GIT_BIN" -C "$wt_dir" rev-parse "$remote_ref" 2>/dev/null || true)"
+  old_remote_sha="$(read_remote_sync_field "$session_dir" '.last_synced_remote_sha // ""')"
+  prev_retries="$(read_remote_sync_field "$session_dir" '.remote_conflict_retries // 0')"
+  [[ "$prev_retries" =~ ^[0-9]+$ ]] || prev_retries=0
+  if [[ -n "$old_remote_sha" ]] && ! "$GIT_BIN" -C "$wt_dir" cat-file -e "${old_remote_sha}^{commit}" 2>/dev/null; then
+    old_remote_sha=""
+  fi
+
+  if [[ -z "$remote_sha" ]]; then
+    printf '推送被拒为 non-fast-forward，但拉取后仍未发现 `origin/%s`，请人工排查。' "$branch" > "$diag_file"
+    return 1
+  fi
+
+  local backup_ref=""
+  backup_ref="$(backup_local_worktree_state "$wt_dir" "$issue_num" "$session_dir" "$run_ts" "push-nff")"
+
+  local remote_rewritten="unknown"
+  if [[ -n "$old_remote_sha" ]]; then
+    if "$GIT_BIN" -C "$wt_dir" merge-base --is-ancestor "$old_remote_sha" "$remote_sha" 2>/dev/null; then
+      remote_rewritten="0"
+    else
+      remote_rewritten="1"
+    fi
+  else
+    # 首次推送即撞上远端已有同名分支且非快进：无历史基线，不能猜
+    remote_rewritten="unknown"
+  fi
+
+  local local_only_cnt=0
+  if [[ -n "$old_remote_sha" ]]; then
+    local_only_cnt="$("$GIT_BIN" -C "$wt_dir" rev-list --count "${old_remote_sha}..${local_sha}" 2>/dev/null || printf '0')"
+  fi
+
+  local converged=0
+  local conflict_mode="merge"
+  if [[ "$remote_rewritten" == "0" ]]; then
+    printf '[%s] 推送遇 non-fast-forward（远端正常前进至 %s），尝试本地干净 merge 后重推...\n' \
+      "$("$DATE_BIN" '+%F %T')" "${remote_sha:0:10}" >&2
+    if "$GIT_BIN" -C "$wt_dir" merge --no-edit "$remote_sha" >&2; then
+      converged=1
+    else
+      collect_unmerged_files "$wt_dir" "$conflict_files_out"
+      "$GIT_BIN" -C "$wt_dir" merge --abort >/dev/null 2>&1 || true
+    fi
+  elif [[ "$remote_rewritten" == "1" ]]; then
+    conflict_mode="force-push"
+    printf '[%s] 推送遇 non-fast-forward（远端发生 force-push 至 %s），尝试 rebase --onto 精准移植本地 %s 个提交后重推...\n' \
+      "$("$DATE_BIN" '+%F %T')" "${remote_sha:0:10}" "$local_only_cnt" >&2
+    if "$GIT_BIN" -C "$wt_dir" rebase --onto "$remote_sha" "$old_remote_sha" >&2; then
+      converged=1
+    else
+      collect_unmerged_files "$wt_dir" "$conflict_files_out"
+      "$GIT_BIN" -C "$wt_dir" rebase --abort >/dev/null 2>&1 || true
+    fi
+  else
+    printf '推送 `origin/%s`（远端 `%s`）遇到 non-fast-forward，且缺少上次同步基线（备份 `%s`），为避免覆盖远端历史已转人工处理。' \
+      "$branch" "${remote_sha:0:10}" "$backup_ref" > "$diag_file"
+    return 1
+  fi
+
+  if (( converged == 1 )); then
+    if "$GIT_BIN" -C "$wt_dir" push -u origin "$branch" 2>"$push_err_file"; then
+      local new_pushed_sha=""
+      new_pushed_sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD 2>/dev/null || true)"
+      [[ -n "$new_pushed_sha" ]] && write_remote_sync_state "$session_dir" "$branch" "$new_pushed_sha" 0 "pushed-after-${conflict_mode}"
+      printf '[%s] 已自动收敛远端分支并成功重推 origin/%s (%s)\n' "$("$DATE_BIN" '+%F %T')" "$branch" "${new_pushed_sha:0:10}" >&2
+      return 0
+    fi
+    push_err="$("$CAT_BIN" "$push_err_file" 2>/dev/null || true)"
+    printf '本地已无冲突收敛远端 `origin/%s`（备份 `%s`），但重试 `git push` 仍失败：\n```\n%s\n```' \
+      "$branch" "$backup_ref" "${push_err:0:800}" > "$diag_file"
+    return 1
+  fi
+
+  # force-push 且本地超过 1 个提交冲突：不自动拆解多提交冲突，保留备份转 blocked
+  if [[ "$conflict_mode" == "force-push" && "$local_only_cnt" != "1" ]]; then
+    printf '推送期间远端 `origin/%s` 发生了 force-push（新提交 `%s`），移植本地 %s 个提交产生冲突（备份 `%s`），已保留现场交人工处理。' \
+      "$branch" "${remote_sha:0:10}" "$local_only_cnt" "$backup_ref" > "$diag_file"
+    return 1
+  fi
+
+  local max_conf=0
+  [[ "$MAX_REMOTE_CONFLICT_RETRIES" =~ ^[0-9]+$ ]] && max_conf="$MAX_REMOTE_CONFLICT_RETRIES"
+  local next_retries=$((prev_retries + 1))
+  write_remote_sync_state "$session_dir" "$branch" "$old_remote_sha" "$next_retries" "push-conflict-requeue"
+
+  local cf_md=""
+  if [[ -s "$conflict_files_out" ]]; then
+    while IFS= read -r _cf; do
+      [[ -z "$_cf" ]] && continue
+      cf_md+="- \`${_cf}\`"$'\n'
+    done < "$conflict_files_out"
+  fi
+
+  if (( next_retries <= max_conf )); then
+    printf '推送分支 `%s` 时检测到远端新增/改写提交（`%s`，类型：`%s`）并与本地改动产生内容冲突（第 %d/%d 次自动回队列；备份 `%s`）。已自动退回队列，下一轮将续接原开发会话解决冲突并重新验证后推送。%s' \
+      "$branch" "${remote_sha:0:10}" "$conflict_mode" "$next_retries" "$max_conf" "$backup_ref" \
+      "${cf_md:+$'\n\n#### 冲突文件\n'"${cf_md}"}" > "$diag_file"
+    return 2
+  fi
+
+  printf '推送分支 `%s` 连续遇到远端分支内容冲突且已达到自动重试上限（%d/%d 次，远端 `%s`，备份 `%s`），已保留现场转人工处理。%s' \
+    "$branch" "$next_retries" "$max_conf" "${remote_sha:0:10}" "$backup_ref" \
+    "${cf_md:+$'\n\n#### 冲突文件\n'"${cf_md}"}" > "$diag_file"
   return 1
 }
 
@@ -1486,9 +2048,13 @@ while true; do
     printf '%s\n' "$branch" > "$branch_name_file"
   fi
 
-  # 复用已有开发 worktree 时先与远端同名分支对账（干净且落后则 ff-only；脏树或分叉则保留现场转 blocked）
+  # 复用已有开发 worktree 时先与远端同名分支按 2x2 拓扑对账（自动快进/merge/force-push移植，冲突留给本轮 Dev）
   wt_sync_diag_file="${session_dir}/worktree-sync-diag-${run_ts}.txt"
-  if ! sync_worktree_with_remote "$wt_dir" "$branch" "$wt_sync_diag_file"; then
+  conflict_list_file="${session_dir}/merge-conflicts-${run_ts}.txt"
+  remote_sync_note_file="${session_dir}/remote-sync-note-${run_ts}.txt"
+  : > "$conflict_list_file"
+  : > "$remote_sync_note_file"
+  if ! sync_worktree_with_remote "$wt_dir" "$branch" "$session_dir" "$number" "$run_ts" "$wt_sync_diag_file" "$conflict_list_file" "$remote_sync_note_file"; then
     wt_sync_reason="$("$CAT_BIN" "$wt_sync_diag_file" 2>/dev/null || printf '工作树与远端提交不一致')"
     printf '[%s] 错误：Issue #%s 工作树对账失败：%s\n' "$("$DATE_BIN" '+%F %T')" "$number" "$wt_sync_reason" >&2
     if [[ "$GH_SYNC_ENABLED" == "1" ]]; then
@@ -1513,9 +2079,11 @@ while true; do
     continue
   fi
 
-  # 同步最新基准分支到当前 worktree，将冲突现场交给开发 Agent 处理。
-  conflict_list_file="${session_dir}/merge-conflicts-${run_ts}.txt"
-  if ! prepare_base_merge "$wt_dir" "$base_ref" "$conflict_list_file"; then
+  # 若远端同名分支对账未留下待解冲突，再同步最新基准分支到当前 worktree，避免覆盖正在进行的同名分支冲突现场。
+  remote_conflict_active=0
+  if [[ -s "$conflict_list_file" ]]; then
+    remote_conflict_active=1
+  elif ! prepare_base_merge "$wt_dir" "$base_ref" "$conflict_list_file"; then
     printf '[%s] 警告：为 Issue #%s 同步主干 %s 失败，%ss 后重试...\n' \
       "$("$DATE_BIN" '+%F %T')" "$number" "$base_ref" "$POLL_INTERVAL" >&2
     "$SLEEP_BIN" "$POLL_INTERVAL"
@@ -1529,7 +2097,15 @@ while true; do
       [[ -z "$cf" ]] && continue
       conflict_files_md+="- \`${cf}\`"$'\n'
     done < "$conflict_list_file"
-    merge_conflict_section=$'\n\n'"### 必须先解决的 Git 合并冲突（合入 ${base_ref} 产生）"$'\n'"当前 worktree 正在合并最新基准分支 \`${base_ref}\`，以下文件存在冲突标记（\`<<<<<<<\` / \`=======\` / \`>>>>>>>\`）："$'\n'"${conflict_files_md}请完整解决全部冲突标记（同时保留主干 \`${base_ref}\` 的新变更与本 Issue 的有效修复），完成后再继续处理反馈并运行内部验证；不要执行 \`git commit\`，外层宿主机脚本会在你解决完毕后自动完成合并提交。"
+    if (( remote_conflict_active == 1 )); then
+      remote_sync_note="$("$CAT_BIN" "$remote_sync_note_file" 2>/dev/null || true)"
+      merge_conflict_section=$'\n\n'"### 必须先解决的 Git 远端分支同步冲突（origin/${branch}）"$'\n'"${remote_sync_note:-当前 worktree 同步远端同名分支时产生冲突。}"$'\n'"以下文件存在冲突标记（\`<<<<<<<\` / \`=======\` / \`>>>>>>>\`）："$'\n'"${conflict_files_md}请完整解决全部冲突标记（同时保留远端 \`origin/${branch}\` 的最新变更与本地有效修复，禁止粗暴覆盖），完成后再继续处理反馈并运行内部验证；不要执行 \`git commit\`，外层宿主机脚本会在你解决完毕后自动校验零冲突标记并完成提交。"
+    else
+      merge_conflict_section=$'\n\n'"### 必须先解决的 Git 合并冲突（合入 ${base_ref} 产生）"$'\n'"当前 worktree 正在合并最新基准分支 \`${base_ref}\`，以下文件存在冲突标记（\`<<<<<<<\` / \`=======\` / \`>>>>>>>\`）："$'\n'"${conflict_files_md}请完整解决全部冲突标记（同时保留主干 \`${base_ref}\` 的新变更与本 Issue 的有效修复），完成后再继续处理反馈并运行内部验证；不要执行 \`git commit\`，外层宿主机脚本会在你解决完毕后自动完成合并提交。"
+    fi
+  elif [[ -s "$remote_sync_note_file" ]]; then
+    remote_sync_note="$("$CAT_BIN" "$remote_sync_note_file" 2>/dev/null || true)"
+    merge_conflict_section=$'\n\n'"### 宿主机远端分支对账说明"$'\n'"- ${remote_sync_note}"
   fi
 
   # 读取已有会话 ID（若存在则自动续接）
@@ -2024,9 +2600,14 @@ EOF
   if "$GIT_BIN" -C "$wt_dir" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
     merge_in_progress=1
   fi
+  cherry_pick_in_progress=0
+  if "$GIT_BIN" -C "$wt_dir" rev-parse -q --verify CHERRY_PICK_HEAD >/dev/null 2>&1; then
+    cherry_pick_in_progress=1
+  fi
 
   if (( run_ok == 0 )); then
     (( merge_in_progress == 1 )) && "$GIT_BIN" -C "$wt_dir" merge --abort >/dev/null 2>&1 || true
+    (( cherry_pick_in_progress == 1 )) && "$GIT_BIN" -C "$wt_dir" cherry-pick --abort >/dev/null 2>&1 || true
     final_status="blocked"
     if (( quota_deferred == 1 )); then
       if (( picked_from_changes_requested == 1 )); then
@@ -2046,12 +2627,13 @@ EOF
     fi
   elif [[ -n "$blocked_reason" ]]; then
     (( merge_in_progress == 1 )) && "$GIT_BIN" -C "$wt_dir" merge --abort >/dev/null 2>&1 || true
+    (( cherry_pick_in_progress == 1 )) && "$GIT_BIN" -C "$wt_dir" cherry-pick --abort >/dev/null 2>&1 || true
     final_status="blocked"
     status_detail="Agent 报告工作阻塞并已主动停止，未自动提交或推送。补充信息后将标签改回 \`${LABEL_PREFIX}todo\` 可自动续接原会话。"$'\n\n'"### 阻塞原因"$'\n'"${blocked_reason}${summary_text:+$'\n\n'"### 摘要"$'\n'"${summary_text}"}"
   else
-    # 若存在正在进行的合并，先校验所有冲突文件中不再残留冲突标记
+    # 校验本轮登记的所有冲突文件（涵盖主干合并、同名远端分支合并、stash pop 与 force-push cherry-pick）不再残留冲突标记
     unresolved_conflicts=""
-    if (( merge_in_progress == 1 )) && [[ -s "$conflict_list_file" ]]; then
+    if [[ -s "$conflict_list_file" ]]; then
       while IFS= read -r cf; do
         [[ -z "$cf" ]] && continue
         if [[ -f "${wt_dir}/${cf}" ]] && "$GREP_BIN" -qE '^(<<<<<<< |=======$|>>>>>>> )' "${wt_dir}/${cf}"; then
@@ -2061,9 +2643,10 @@ EOF
     fi
 
     if [[ -n "$unresolved_conflicts" ]]; then
-      "$GIT_BIN" -C "$wt_dir" merge --abort >/dev/null 2>&1 || true
+      (( merge_in_progress == 1 )) && "$GIT_BIN" -C "$wt_dir" merge --abort >/dev/null 2>&1 || true
+      (( cherry_pick_in_progress == 1 )) && "$GIT_BIN" -C "$wt_dir" cherry-pick --abort >/dev/null 2>&1 || true
       final_status="blocked"
-      status_detail="合并 \`${base_ref}\` 后仍存在未解决的冲突标记，已自动中止合并并停止推送："$'\n'"${unresolved_conflicts}${summary_text:+$'\n\n'"### 摘要"$'\n'"${summary_text}"}"
+      status_detail="解决合并/同步冲突后仍存在未清理的冲突标记，已自动中止并停止推送："$'\n'"${unresolved_conflicts}${summary_text:+$'\n\n'"### 摘要"$'\n'"${summary_text}"}"
     else
       # 正常完成：若处于合并状态或有文件改动，由宿主机自动暂存并提交到当前分支
       dirty_files="$("$GIT_BIN" -C "$wt_dir" status --porcelain 2>/dev/null || true)"
@@ -2075,6 +2658,7 @@ EOF
         fi
       elif [[ -n "$dirty_files" ]]; then
         if ! "$GIT_BIN" -C "$wt_dir" add -A >&2 || ! "$GIT_BIN" -C "$wt_dir" commit -m "$commit_msg" >&2; then
+          (( cherry_pick_in_progress == 1 )) && "$GIT_BIN" -C "$wt_dir" cherry-pick --abort >/dev/null 2>&1 || true
           commit_ok=0
         fi
       fi
@@ -2106,15 +2690,12 @@ EOF
           fi
 
           if [[ "$GH_SYNC_ENABLED" == "1" && "$AUTO_PUSH_PR" == "1" ]]; then
-            push_ok=0
-            if [[ "$DRY_RUN" == "1" ]]; then
-              printf '[DRY_RUN] %s -C %q push -u origin %q\n' "$GIT_BIN" "$wt_dir" "$branch" >&2
-              push_ok=1
-            elif "$GIT_BIN" -C "$wt_dir" push -u origin "$branch" >&2; then
-              push_ok=1
-            fi
+            push_diag_file="${session_dir}/push-diag-${run_ts}.txt"
+            push_conflicts_file="${session_dir}/push-conflicts-${run_ts}.txt"
+            push_rc=0
+            push_branch_with_conflict_handling "$wt_dir" "$branch" "$session_dir" "$number" "$run_ts" "$push_diag_file" "$push_conflicts_file" || push_rc=$?
 
-            if (( push_ok == 1 )); then
+            if (( push_rc == 0 )); then
               issue_reference="Closes #${number}"
               if is_release_issue "$body"; then
                 issue_reference="$(release_pr_reference "$number")"
@@ -2145,9 +2726,12 @@ EOF
                 final_status="blocked"
                 status_detail="分支 \`${branch}\` 已推送，但创建/更新 Draft PR 失败，请人工检查。"
               fi
+            elif (( push_rc == 2 )); then
+              final_status="changes-requested"
+              status_detail="$("$CAT_BIN" "$push_diag_file" 2>/dev/null || printf '推送分支 `%s` 遇到远端内容冲突，已自动回队列等待下轮解冲突。' "$branch")"
             else
               final_status="blocked"
-              status_detail="本地已自动生成 ${commits_ahead} 个提交，但 \`git push origin ${branch}\` 失败，请人工检查权限或远端冲突。"
+              status_detail="$("$CAT_BIN" "$push_diag_file" 2>/dev/null || printf '本地已自动生成 %s 个提交，但 `git push origin %s` 失败，请人工检查权限或远端冲突。' "$commits_ahead" "$branch")"
             fi
           else
             final_status="in-review"
@@ -2165,10 +2749,10 @@ EOF
   if [[ "$GH_SYNC_ENABLED" == "1" ]]; then
     post_status_comment issue "$number" "$final_status" "$branch" "$final_session_id" "$pr_url" "$status_detail"
     gh_state set-state issue "$number" "$final_status" || true
-    # 若阻塞且该分支已有对应 open PR，同步将 PR 标记为 blocked 并更新 PR 评论
-    if [[ "$final_status" == "blocked" && -n "$existing_pr_num" ]]; then
-      post_status_comment pr "$existing_pr_num" blocked "$branch" "$final_session_id" "$existing_pr_url" "$status_detail"
-      gh_state set-state pr "$existing_pr_num" blocked || true
+    # 若阻塞或因推送冲突自动回队列，且该分支已有对应 open PR，同步更新 PR 评论与状态
+    if [[ ( "$final_status" == "blocked" || "$final_status" == "changes-requested" ) && -n "$existing_pr_num" ]]; then
+      post_status_comment pr "$existing_pr_num" "$final_status" "$branch" "$final_session_id" "$existing_pr_url" "$status_detail"
+      gh_state set-state pr "$existing_pr_num" "$final_status" || true
     fi
   fi
 

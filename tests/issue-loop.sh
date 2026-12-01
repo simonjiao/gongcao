@@ -194,6 +194,30 @@ case "$mode" in
       printf '{"status":"completed","summary":"已复用既有模块并精简重复逻辑","blocked_reason":"","commit_message":"feat: reuse existing helper","branch_name":"feat/prod-shrink-pass","blocker_resolutions":[],"verification_matrix":[],"size_justification":"","e2e_regression_guard":""}\n' > "$out_file"
     fi
     ;;
+  resolve-conflict)
+    for f in *.txt; do
+      [[ -f "$f" ]] || continue
+      if grep -qE '^(<<<<<<< |=======$|>>>>>>> )' "$f"; then
+        grep -vE '^(<<<<<<< |=======$|>>>>>>> )' "$f" > "${f}.resolved"
+        mv "${f}.resolved" "$f"
+      fi
+    done
+    printf '{"status":"completed","summary":"已按双边语义完整解决全部冲突标记并验证通过","blocked_reason":"","commit_message":"fix: resolve remote branch conflict","branch_name":"feat/resolve-conflict"}\n' > "$out_file"
+    ;;
+  push-race-clean)
+    printf 'local-race-change\n' > local-race.txt
+    if [[ -f "$MOCK_DIR/race-hook.sh" ]]; then
+      bash "$MOCK_DIR/race-hook.sh" "$count"
+    fi
+    printf '{"status":"completed","summary":"完成本地开发（期间远端有并发推送）","blocked_reason":"","commit_message":"feat: local race work","branch_name":"feat/push-race"}\n' > "$out_file"
+    ;;
+  push-race-conflict)
+    printf 'local-version-%s\n' "$count" > race-conflict.txt
+    if [[ -f "$MOCK_DIR/race-hook.sh" ]]; then
+      bash "$MOCK_DIR/race-hook.sh" "$count"
+    fi
+    printf '{"status":"completed","summary":"完成本地修改（期间远端修改同一文件）","blocked_reason":"","commit_message":"feat: local conflict work","branch_name":"feat/push-conflict"}\n' > "$out_file"
+    ;;
   *)
     printf 'Unknown mode: %s\n' "$mode" >&2
     exit 99
@@ -377,7 +401,7 @@ assert_calls 1 'set-state issue 15 in-review'
 git -C "$state_dir/worktrees/issue-15" merge-base --is-ancestor "$expected_ff_parent" HEAD \
   || fail '干净落后的开发 worktree 未快进到远端最新提交'
 
-# 9b. 落后远端且工作区存在脏改动 -> 保留脏改动不覆盖，不调用 Codex，直接转 blocked
+# 9b. REMOTE_CONFLICT_STRATEGY=block 时，落后远端且工作区存在脏改动 -> 保留脏改动不覆盖，不调用 Codex，直接转 blocked
 git -C "$fixture/peer" checkout -q -b feat/sync-dirty main
 printf 'd0\n' > "$fixture/peer/dirty.txt"
 git -C "$fixture/peer" add dirty.txt && git -C "$fixture/peer" commit -qm 'dirty-base'
@@ -392,9 +416,9 @@ git -C "$fixture/peer" push -q origin feat/sync-dirty
 
 printf '0\n' > "$fixture/codex-count"
 set_issue 16 "测试脏树保护" "需求-16"
-run_dev_loop codex 1
+REMOTE_CONFLICT_STRATEGY=block run_dev_loop codex 1
 assert_calls 1 'set-state issue 16 blocked'
-[[ "$(<"$fixture/codex-count")" == "0" ]] || fail '脏树落后场景不应启动 Codex'
+[[ "$(<"$fixture/codex-count")" == "0" ]] || fail 'REMOTE_CONFLICT_STRATEGY=block 脏树落后场景不应启动 Codex'
 grep -Fq 'local-unsaved' "$state_dir/worktrees/issue-16/dirty.txt" || fail '脏树本地改动被破坏'
 
 # 9c. 与远端历史分叉 -> 保留现场，不调用 Codex，直接转 blocked
@@ -677,5 +701,325 @@ grep -Fq '生产代码（Issue 参考上限：200 行）' "$state_dir/sessions/i
 if grep -Fq '超出 Issue 参考上限 200 行' "$state_dir/sessions/issue-23/pr-body.md"; then
   fail '精简回预算内后 PR 正文不应仍报生产代码超限'
 fi
+
+# 17. 本地与远端分支冲突自动处理全场景回归（2x2 决策表 + 备份 ref + force-push + 推送期 non-fast-forward 闭环）
+write_sync_baseline() {
+  local inum="$1" br="$2" sha="$3" retries="${4:-0}"
+  mkdir -p "$state_dir/sessions/issue-${inum}"
+  printf '%s\n' "$br" > "$state_dir/sessions/issue-${inum}/branch_name"
+  jq -n --arg b "$br" --arg s "$sha" --argjson r "$retries" \
+    '{branch:$b, last_synced_remote_sha:$s, remote_conflict_retries:$r, last_action:"init", updated_at:"2026-12-01T00:00:00+08:00"}' \
+    > "$state_dir/sessions/issue-${inum}/remote-sync.json"
+}
+
+# 17a. 落后远端 + 脏工作区（不冲突文件）-> 备份 + stash -> ff-only -> pop 自动恢复并完成推送
+git -C "$fixture/peer" checkout -q -b feat/rc-dirty-clean main
+printf 'remote-init\n' > "$fixture/peer/remote-only.txt"
+git -C "$fixture/peer" add remote-only.txt && git -C "$fixture/peer" commit -qm 'rc-dirty-base'
+git -C "$fixture/peer" push -q origin feat/rc-dirty-clean
+base_17a="$(git -C "$fixture/peer" rev-parse HEAD)"
+git -C "$fixture/repo" fetch -q origin
+git -C "$fixture/repo" worktree add -q -b feat/rc-dirty-clean "$state_dir/worktrees/issue-34" origin/feat/rc-dirty-clean
+write_sync_baseline 34 feat/rc-dirty-clean "$base_17a"
+printf 'unsaved-local-work\n' > "$state_dir/worktrees/issue-34/local-unsaved.txt"
+printf 'remote-advance\n' >> "$fixture/peer/remote-only.txt"
+git -C "$fixture/peer" commit -qam 'rc-dirty-remote-1'
+git -C "$fixture/peer" push -q origin feat/rc-dirty-clean
+remote_17a="$(git -C "$fixture/peer" rev-parse HEAD)"
+
+printf 'complete' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+set_issue 34 "落后脏树无冲突恢复" "需求-34"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 34 in-review'
+git -C "$state_dir/worktrees/issue-34" merge-base --is-ancestor "$remote_17a" HEAD \
+  || fail '17a 未快进到最新远端提交'
+grep -Fq 'unsaved-local-work' "$state_dir/worktrees/issue-34/local-unsaved.txt" \
+  || fail '17a 本地未提交改动丢失'
+git -C "$fixture/repo" for-each-ref 'refs/gongcao-backup/issue-34/' | grep -q . \
+  || fail '17a 未创建本地备份 ref'
+
+# 16b. 落后远端 + 脏工作区（同文件冲突）-> stash pop 冲突交 Dev 解决并通过零标记门禁提交推送
+git -C "$fixture/peer" checkout -q -b feat/rc-dirty-conf main
+printf 'line-0\n' > "$fixture/peer/shared.txt"
+git -C "$fixture/peer" add shared.txt && git -C "$fixture/peer" commit -qm 'rc-dc-base'
+git -C "$fixture/peer" push -q origin feat/rc-dirty-conf
+base_16b="$(git -C "$fixture/peer" rev-parse HEAD)"
+git -C "$fixture/repo" fetch -q origin
+git -C "$fixture/repo" worktree add -q -b feat/rc-dirty-conf "$state_dir/worktrees/issue-24" origin/feat/rc-dirty-conf
+write_sync_baseline 24 feat/rc-dirty-conf "$base_16b"
+printf 'local-dirty-edit\n' > "$state_dir/worktrees/issue-24/shared.txt"
+printf 'remote-new-edit\n' > "$fixture/peer/shared.txt"
+git -C "$fixture/peer" commit -qam 'rc-dc-remote'
+git -C "$fixture/peer" push -q origin feat/rc-dirty-conf
+
+printf 'resolve-conflict' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+set_issue 24 "落后脏树冲突交Dev" "需求-24"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 24 in-review'
+grep -Fq '必须先解决的 Git 远端分支同步冲突' "$fixture/prompt-1.txt" || fail '16b 未注入远端同步冲突提示'
+grep -Fq 'shared.txt' "$fixture/prompt-1.txt" || fail '16b 提示词未列出冲突文件 shared.txt'
+grep -Fq 'remote-new-edit' "$state_dir/worktrees/issue-24/shared.txt" || fail '16b 丢失远端修改'
+grep -Fq 'local-dirty-edit' "$state_dir/worktrees/issue-24/shared.txt" || fail '16b 丢失本地修改'
+
+# 16c. 正常双边分叉（无冲突）-> 有 old_remote 基线 -> 自动 merge origin/<branch> 并推进
+git -C "$fixture/peer" checkout -q -b feat/rc-merge-clean main
+printf 'm0\n' > "$fixture/peer/m-base.txt"
+git -C "$fixture/peer" add m-base.txt && git -C "$fixture/peer" commit -qm 'm-base'
+git -C "$fixture/peer" push -q origin feat/rc-merge-clean
+base_16c="$(git -C "$fixture/peer" rev-parse HEAD)"
+git -C "$fixture/repo" fetch -q origin
+git -C "$fixture/repo" worktree add -q -b feat/rc-merge-clean "$state_dir/worktrees/issue-25" origin/feat/rc-merge-clean
+write_sync_baseline 25 feat/rc-merge-clean "$base_16c"
+printf 'local-side\n' > "$state_dir/worktrees/issue-25/local-only.txt"
+git -C "$state_dir/worktrees/issue-25" add local-only.txt && git -C "$state_dir/worktrees/issue-25" commit -qm 'local-side'
+printf 'remote-side\n' > "$fixture/peer/remote-side.txt"
+git -C "$fixture/peer" add remote-side.txt && git -C "$fixture/peer" commit -qm 'remote-side'
+git -C "$fixture/peer" push -q origin feat/rc-merge-clean
+remote_16c="$(git -C "$fixture/peer" rev-parse HEAD)"
+
+printf 'complete' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+set_issue 25 "正常双边分叉无冲突合并" "需求-25"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 25 in-review'
+git -C "$state_dir/worktrees/issue-25" merge-base --is-ancestor "$remote_16c" HEAD \
+  || fail '16c 未合并远端新提交'
+[[ -f "$state_dir/worktrees/issue-25/local-only.txt" && -f "$state_dir/worktrees/issue-25/remote-side.txt" ]] \
+  || fail '16c 合并后缺少双边文件'
+
+# 16d. 正常双边分叉（内容冲突）-> 保留冲突标记交 Dev 解决并生成 merge commit 推送
+git -C "$fixture/peer" checkout -q -b feat/rc-merge-conf main
+printf 'init\n' > "$fixture/peer/conflict.txt"
+git -C "$fixture/peer" add conflict.txt && git -C "$fixture/peer" commit -qm 'mc-base'
+git -C "$fixture/peer" push -q origin feat/rc-merge-conf
+base_16d="$(git -C "$fixture/peer" rev-parse HEAD)"
+git -C "$fixture/repo" fetch -q origin
+git -C "$fixture/repo" worktree add -q -b feat/rc-merge-conf "$state_dir/worktrees/issue-26" origin/feat/rc-merge-conf
+write_sync_baseline 26 feat/rc-merge-conf "$base_16d"
+printf 'local-branch-line\n' > "$state_dir/worktrees/issue-26/conflict.txt"
+git -C "$state_dir/worktrees/issue-26" commit -qam 'mc-local'
+printf 'remote-branch-line\n' > "$fixture/peer/conflict.txt"
+git -C "$fixture/peer" commit -qam 'mc-remote'
+git -C "$fixture/peer" push -q origin feat/rc-merge-conf
+remote_16d="$(git -C "$fixture/peer" rev-parse HEAD)"
+
+printf 'resolve-conflict' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+set_issue 26 "正常双边分叉冲突交Dev" "需求-26"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 26 in-review'
+grep -Fq 'conflict.txt' "$fixture/prompt-1.txt" || fail '16d 提示词未列出冲突文件 conflict.txt'
+git -C "$state_dir/worktrees/issue-26" merge-base --is-ancestor "$remote_16d" HEAD \
+  || fail '16d 解决冲突后未包含远端提交作为父提交'
+grep -Fq 'local-branch-line' "$state_dir/worktrees/issue-26/conflict.txt" || fail '16d 丢失本地修改'
+grep -Fq 'remote-branch-line' "$state_dir/worktrees/issue-26/conflict.txt" || fail '16d 丢失远端修改'
+
+# 16e. 远端 force-push（删掉/改写旧提交）且本地无新提交 -> 备份 ref + reset --hard 完全使用远端，绝不复活已删提交
+git -C "$fixture/peer" checkout -q -b feat/rc-fp-align main
+printf 'keep-1\n' > "$fixture/peer/fp.txt"
+git -C "$fixture/peer" add fp.txt && git -C "$fixture/peer" commit -qm 'fp-keep'
+printf 'dropped-by-human\n' > "$fixture/peer/dropped.txt"
+git -C "$fixture/peer" add dropped.txt && git -C "$fixture/peer" commit -qm 'fp-drop-me'
+git -C "$fixture/peer" push -q origin feat/rc-fp-align
+old_16e="$(git -C "$fixture/peer" rev-parse HEAD)"
+git -C "$fixture/repo" fetch -q origin
+git -C "$fixture/repo" worktree add -q -b feat/rc-fp-align "$state_dir/worktrees/issue-27" origin/feat/rc-fp-align
+write_sync_baseline 27 feat/rc-fp-align "$old_16e"
+# 人工在远端删掉 fp-drop-me 并追加新提交后 force-push
+git -C "$fixture/peer" reset -q --hard HEAD~1
+printf 'rewritten-by-human\n' > "$fixture/peer/rewritten.txt"
+git -C "$fixture/peer" add rewritten.txt && git -C "$fixture/peer" commit -qm 'fp-rewritten'
+git -C "$fixture/peer" push -q --force origin feat/rc-fp-align
+new_16e="$(git -C "$fixture/peer" rev-parse HEAD)"
+
+printf 'complete' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+set_issue 27 "远端force-push无本地增量对齐" "需求-27"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 27 in-review'
+[[ ! -f "$state_dir/worktrees/issue-27/dropped.txt" ]] || fail '16e 错误复活了远端 force-push 删除的 dropped.txt'
+[[ -f "$state_dir/worktrees/issue-27/rewritten.txt" ]] || fail '16e 未对齐到远端新提交'
+git -C "$state_dir/worktrees/issue-27" merge-base --is-ancestor "$new_16e" HEAD || fail '16e HEAD 未建立在 force-push 后的新远端之上'
+git -C "$fixture/repo" for-each-ref 'refs/gongcao-backup/issue-27/' | grep -q . || fail '16e 未保留备份 ref'
+
+# 16f-1. 远端 force-push + 本地有 1 条不冲突新提交 -> rebase --onto 精准移植，不复活旧提交
+git -C "$fixture/peer" checkout -q -b feat/rc-fp-rebase main
+printf 'fp-base\n' > "$fixture/peer/fp-base.txt"
+git -C "$fixture/peer" add fp-base.txt && git -C "$fixture/peer" commit -qm 'fp-r-base'
+printf 'to-drop\n' > "$fixture/peer/drop2.txt"
+git -C "$fixture/peer" add drop2.txt && git -C "$fixture/peer" commit -qm 'fp-r-drop'
+git -C "$fixture/peer" push -q origin feat/rc-fp-rebase
+old_16f1="$(git -C "$fixture/peer" rev-parse HEAD)"
+git -C "$fixture/repo" fetch -q origin
+git -C "$fixture/repo" worktree add -q -b feat/rc-fp-rebase "$state_dir/worktrees/issue-28" origin/feat/rc-fp-rebase
+write_sync_baseline 28 feat/rc-fp-rebase "$old_16f1"
+printf 'local-delta-1\n' > "$state_dir/worktrees/issue-28/local-delta.txt"
+git -C "$state_dir/worktrees/issue-28" add local-delta.txt && git -C "$state_dir/worktrees/issue-28" commit -qm 'local-delta'
+git -C "$fixture/peer" reset -q --hard HEAD~1
+printf 'human-v2\n' > "$fixture/peer/human-v2.txt"
+git -C "$fixture/peer" add human-v2.txt && git -C "$fixture/peer" commit -qm 'human-v2'
+git -C "$fixture/peer" push -q --force origin feat/rc-fp-rebase
+new_16f1="$(git -C "$fixture/peer" rev-parse HEAD)"
+
+printf 'complete' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+set_issue 28 "远端force-push精准移植单提交" "需求-28"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 28 in-review'
+[[ ! -f "$state_dir/worktrees/issue-28/drop2.txt" ]] || fail '16f-1 错误复活了远端删除的 drop2.txt'
+[[ -f "$state_dir/worktrees/issue-28/local-delta.txt" && -f "$state_dir/worktrees/issue-28/human-v2.txt" ]] \
+  || fail '16f-1 未同时保留远端新提交与本地增量提交'
+git -C "$state_dir/worktrees/issue-28" merge-base --is-ancestor "$new_16f1" HEAD || fail '16f-1 未移植到新远端之上'
+
+# 16f-2. 远端 force-push + 本地有 1 条冲突新提交 -> reset + cherry-pick --no-commit 交 Dev 解冲突并正常快进推送
+git -C "$fixture/peer" checkout -q -b feat/rc-fp-cp main
+printf 'v1\n' > "$fixture/peer/fp-conf.txt"
+git -C "$fixture/peer" add fp-conf.txt && git -C "$fixture/peer" commit -qm 'fp-cp-1'
+git -C "$fixture/peer" push -q origin feat/rc-fp-cp
+old_16f2="$(git -C "$fixture/peer" rev-parse HEAD)"
+git -C "$fixture/repo" fetch -q origin
+git -C "$fixture/repo" worktree add -q -b feat/rc-fp-cp "$state_dir/worktrees/issue-29" origin/feat/rc-fp-cp
+write_sync_baseline 29 feat/rc-fp-cp "$old_16f2"
+printf 'local-fp-edit\n' > "$state_dir/worktrees/issue-29/fp-conf.txt"
+git -C "$state_dir/worktrees/issue-29" commit -qam 'local-fp-edit'
+printf 'remote-fp-amend\n' > "$fixture/peer/fp-conf.txt"
+git -C "$fixture/peer" commit -q --amend -am 'fp-cp-amended'
+git -C "$fixture/peer" push -q --force origin feat/rc-fp-cp
+new_16f2="$(git -C "$fixture/peer" rev-parse HEAD)"
+
+printf 'resolve-conflict' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+set_issue 29 "远端force-push单提交冲突交Dev" "需求-29"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 29 in-review'
+grep -Fq 'fp-conf.txt' "$fixture/prompt-1.txt" || fail '16f-2 未把 force-push 冲突文件注入 Dev 提示词'
+git -C "$state_dir/worktrees/issue-29" merge-base --is-ancestor "$new_16f2" HEAD || fail '16f-2 未基于新远端提交推进'
+grep -Fq 'local-fp-edit' "$state_dir/worktrees/issue-29/fp-conf.txt" || fail '16f-2 丢失本地增量'
+grep -Fq 'remote-fp-amend' "$state_dir/worktrees/issue-29/fp-conf.txt" || fail '16f-2 丢失远端改动'
+
+# 16g. 远端 force-push + 本地多条冲突提交 -> 不强拆，保留备份 ref 转 blocked
+git -C "$fixture/peer" checkout -q -b feat/rc-fp-multi main
+printf 'm1\n' > "$fixture/peer/multi.txt"
+git -C "$fixture/peer" add multi.txt && git -C "$fixture/peer" commit -qm 'fp-multi-base'
+git -C "$fixture/peer" push -q origin feat/rc-fp-multi
+old_16g="$(git -C "$fixture/peer" rev-parse HEAD)"
+git -C "$fixture/repo" fetch -q origin
+git -C "$fixture/repo" worktree add -q -b feat/rc-fp-multi "$state_dir/worktrees/issue-30" origin/feat/rc-fp-multi
+write_sync_baseline 30 feat/rc-fp-multi "$old_16g"
+printf 'local-c1\n' > "$state_dir/worktrees/issue-30/multi.txt"
+git -C "$state_dir/worktrees/issue-30" commit -qam 'local-c1'
+printf 'local-c2\n' >> "$state_dir/worktrees/issue-30/multi.txt"
+git -C "$state_dir/worktrees/issue-30" commit -qam 'local-c2'
+printf 'remote-amend\n' > "$fixture/peer/multi.txt"
+git -C "$fixture/peer" commit -q --amend -am 'fp-multi-amended'
+git -C "$fixture/peer" push -q --force origin feat/rc-fp-multi
+
+printf '0\n' > "$fixture/codex-count"
+set_issue 30 "远端force-push多提交冲突阻断" "需求-30"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 30 blocked'
+[[ "$(<"$fixture/codex-count")" == "0" ]] || fail '16g 多提交 force-push 冲突不应盲目启动 Codex'
+git -C "$fixture/repo" for-each-ref 'refs/gongcao-backup/issue-30/' | grep -q . || fail '16g 未保留备份 ref'
+
+# 16h-1. 推送期 non-fast-forward（远端并发正常提交无关文件）-> 自动 fetch + merge + 重推一次成功
+git -C "$fixture/peer" checkout -q -b feat/rc-push-clean main
+printf 'p0\n' > "$fixture/peer/p0.txt"
+git -C "$fixture/peer" add p0.txt && git -C "$fixture/peer" commit -qm 'push-race-base'
+git -C "$fixture/peer" push -q origin feat/rc-push-clean
+old_16h1="$(git -C "$fixture/peer" rev-parse HEAD)"
+git -C "$fixture/repo" fetch -q origin
+git -C "$fixture/repo" worktree add -q -b feat/rc-push-clean "$state_dir/worktrees/issue-31" origin/feat/rc-push-clean
+write_sync_baseline 31 feat/rc-push-clean "$old_16h1"
+cat > "$fixture/race-hook.sh" <<EOF
+#!/usr/bin/bash
+set -euo pipefail
+if [[ "\$1" == "1" ]]; then
+  git -C "$fixture/peer" checkout -q feat/rc-push-clean
+  printf 'remote-concurrent\n' > "$fixture/peer/remote-race.txt"
+  git -C "$fixture/peer" add remote-race.txt
+  git -C "$fixture/peer" commit -qm 'remote-concurrent'
+  git -C "$fixture/peer" push -q origin feat/rc-push-clean
+fi
+EOF
+chmod +x "$fixture/race-hook.sh"
+
+printf 'push-race-clean' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+set_issue 31 "推送期无冲突自动合并重推" "需求-31"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 31 in-review'
+[[ -f "$state_dir/worktrees/issue-31/remote-race.txt" && -f "$state_dir/worktrees/issue-31/local-race.txt" ]] \
+  || fail '16h-1 推送期自动合并后缺少双边文件'
+
+# 16h-2. 推送期 non-fast-forward（远端并发 force-push 无关文件）-> 自动 rebase --onto + 重推一次成功
+git -C "$fixture/peer" checkout -q -b feat/rc-push-fp main
+printf 'pf0\n' > "$fixture/peer/pf0.txt"
+git -C "$fixture/peer" add pf0.txt && git -C "$fixture/peer" commit -qm 'push-fp-base'
+printf 'pf-drop\n' > "$fixture/peer/pf-drop.txt"
+git -C "$fixture/peer" add pf-drop.txt && git -C "$fixture/peer" commit -qm 'push-fp-drop'
+git -C "$fixture/peer" push -q origin feat/rc-push-fp
+old_16h2="$(git -C "$fixture/peer" rev-parse HEAD)"
+git -C "$fixture/repo" fetch -q origin
+git -C "$fixture/repo" worktree add -q -b feat/rc-push-fp "$state_dir/worktrees/issue-32" origin/feat/rc-push-fp
+write_sync_baseline 32 feat/rc-push-fp "$old_16h2"
+cat > "$fixture/race-hook.sh" <<EOF
+#!/usr/bin/bash
+set -euo pipefail
+if [[ "\$1" == "1" ]]; then
+  git -C "$fixture/peer" checkout -q feat/rc-push-fp
+  git -C "$fixture/peer" reset -q --hard HEAD~1
+  printf 'remote-fp-new\n' > "$fixture/peer/remote-fp-new.txt"
+  git -C "$fixture/peer" add remote-fp-new.txt
+  git -C "$fixture/peer" commit -qm 'remote-fp-new'
+  git -C "$fixture/peer" push -q --force origin feat/rc-push-fp
+fi
+EOF
+chmod +x "$fixture/race-hook.sh"
+
+printf 'push-race-clean' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+set_issue 32 "推送期远端force-push自动移植重推" "需求-32"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 32 in-review'
+[[ ! -f "$state_dir/worktrees/issue-32/pf-drop.txt" ]] || fail '16h-2 推送期 force-push 移植错误复活了 pf-drop.txt'
+[[ -f "$state_dir/worktrees/issue-32/remote-fp-new.txt" && -f "$state_dir/worktrees/issue-32/local-race.txt" ]] \
+  || fail '16h-2 推送期 force-push 移植后缺少预期文件'
+
+# 16h-3. 推送期 non-fast-forward（同文件真冲突）-> 第 1 次自动回队列 changes-requested，超 MAX_REMOTE_CONFLICT_RETRIES=1 后转 blocked
+git -C "$fixture/peer" checkout -q -b feat/rc-push-conf main
+printf 'pc-base\n' > "$fixture/peer/race-conflict.txt"
+git -C "$fixture/peer" add race-conflict.txt && git -C "$fixture/peer" commit -qm 'push-conf-base'
+git -C "$fixture/peer" push -q origin feat/rc-push-conf
+old_16h3="$(git -C "$fixture/peer" rev-parse HEAD)"
+git -C "$fixture/repo" fetch -q origin
+git -C "$fixture/repo" worktree add -q -b feat/rc-push-conf "$state_dir/worktrees/issue-33" origin/feat/rc-push-conf
+write_sync_baseline 33 feat/rc-push-conf "$old_16h3"
+cat > "$fixture/race-hook.sh" <<EOF
+#!/usr/bin/bash
+set -euo pipefail
+git -C "$fixture/peer" checkout -q feat/rc-push-conf
+printf 'remote-conflict-version-%s\n' "\$1" > "$fixture/peer/race-conflict.txt"
+git -C "$fixture/peer" commit -qam "remote-conflict-\$1"
+git -C "$fixture/peer" push -q origin feat/rc-push-conf
+EOF
+chmod +x "$fixture/race-hook.sh"
+
+printf 'push-race-conflict' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+set_issue 33 "推送期内容冲突回队列与超限阻断" "需求-33"
+MAX_REMOTE_CONFLICT_RETRIES=1 run_dev_loop codex 1
+assert_calls 1 'set-state issue 33 changes-requested'
+jq -e '.remote_conflict_retries == 1' "$state_dir/sessions/issue-33/remote-sync.json" >/dev/null \
+  || fail '16h-3 推送冲突回队列后未递增 remote_conflict_retries'
+
+# 第 2 轮从 changes-requested 自动接回解第 1 轮冲突，但在推送前远端再次并发修改同一文件 -> 超过上限 1 次，转 blocked
+printf '[]\n' > "$fixture/issues.json"
+jq -n '[{number:33, title:"推送期内容冲突回队列与超限阻断", body:"需求-33", url:"https://example.invalid/issues/33", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
+  > "$fixture/changes-issues.json"
+MAX_REMOTE_CONFLICT_RETRIES=1 run_dev_loop codex 1
+assert_calls 1 'set-state issue 33 blocked'
+rm -f "$fixture/changes-issues.json" "$fixture/race-hook.sh"
 
 printf 'issue loop tests passed\n'
