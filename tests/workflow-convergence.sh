@@ -1172,6 +1172,7 @@ grep -Fq '生产代码新增 +240 行，超出 Issue 参考上限 200 行' "$fix
 grep -Fq '`src/duplicate_engine.py` [新建]' "$fixture/last-prompt" || fail 'Review 提示词未列出最大新增文件及 [新建] 标记'
 grep -Fq '首轮复用核查与缺陷优先' "$fixture/last-prompt" || fail 'Review 提示词缺少首轮平行重造复用核查规则'
 grep -Fq '严禁在发现超规模或平行重造后就提前结束评审' "$fixture/last-prompt" || fail 'Review 提示词缺少禁止因超规模提前早退的硬约束'
+grep -Fq '提关闭条件时尊重预算' "$fixture/last-prompt" || fail 'Review 提示词缺少提关闭条件时尊重预算的规则'
 grep -Fq '不因“只看增量”而放过真实漏洞' "$fixture/last-prompt" || fail 'Review 提示词缺少复审真实严重漏洞豁免规则'
 rm -f "$fixture/issue.json"
 

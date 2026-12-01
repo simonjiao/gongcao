@@ -144,7 +144,9 @@ MAX_BACKOFF="${MAX_BACKOFF:-900}"      # 连续拉取失败时的最大退避上
 MAX_TIMEOUT_RETRIES="${MAX_TIMEOUT_RETRIES:-2}" # 超时后自动续接原会话的重试次数上限
 MAX_SCHEMA_RETRIES="${MAX_SCHEMA_RETRIES:-1}"   # Codex 结构化输出不合规时续接原会话修正格式的重试次数上限
 MAX_EVIDENCE_RETRIES="${MAX_EVIDENCE_RETRIES:-1}" # 返工缺少逐项阻塞关闭证据时续接原会话补齐的重试次数上限
-MAX_SHRINK_RETRIES="${MAX_SHRINK_RETRIES:-1}"   # 改动超出生产代码预算或测试/QA 明显膨胀时强制触发一次同会话去重/复用精简的次数上限
+MAX_SHRINK_RETRIES="${MAX_SHRINK_RETRIES:-1}"   # 改动超出参考预算或 QA 默认自查阈值时触发一次同会话去重/复用自查的次数上限
+HARD_SIZE_MULTIPLIER_PCT="${HARD_SIZE_MULTIPLIER_PCT:-150}" # Issue 显式预算的硬上限倍率百分比（默认 150=1.5x；0 关闭硬拦）
+MAX_HARD_SHRINK_RETRIES="${MAX_HARD_SHRINK_RETRIES:-1}"     # 超过显式预算硬上限时续接原会话按精确缺口压缩的重试次数上限（仍超则转 blocked 拒建 PR）
 MAX_QUOTA_RETRIES="${MAX_QUOTA_RETRIES:-6}"     # 触发 429/RESOURCE_EXHAUSTED 配额限流或可重试 API 报错时的自动等待重试次数上限
 QUOTA_RETRY_BUFFER_SEC="${QUOTA_RETRY_BUFFER_SEC:-15}" # 配额重置倒计时额外缓冲秒数
 QUOTA_DEFAULT_WAIT_SEC="${QUOTA_DEFAULT_WAIT_SEC:-120}" # 未解析出 Resets in 时的默认冷却等待秒数
@@ -1589,13 +1591,14 @@ check_verification_and_size_evidence() {
   local metrics_json="$2"
   local test_budget="${3:-0}"
   local prod_budget="${4:-0}"
+  local qa_budget="${5:-0}"
 
   if [[ -z "$metrics_json" ]]; then
     return 0
   fi
 
   local triggers=""
-  triggers="$(evaluate_size_review_triggers "$JQ_BIN" "$metrics_json" "$test_budget" "$prod_budget")"
+  triggers="$(evaluate_size_review_triggers "$JQ_BIN" "$metrics_json" "$test_budget" "$prod_budget" "$qa_budget")"
 
   local missing_report=""
   missing_report="$("$JQ_BIN" -r \
@@ -1641,17 +1644,21 @@ check_verification_and_size_evidence() {
   return 0
 }
 
-# 宿主机确定性精简门禁：当完成态改动超出 Issue 生产代码预算（或测试+QA 明显超预算且超过生产代码）时，
-# 强制要求一次同会话去重/复用/精简检查，避免仅靠填写 size_justification 绕过规模控制。
+# 宿主机确定性软自查门禁：当完成态改动超出 Issue 参考预算（prod/test/qa）或未写 QA 预算时超出 QA 默认复核阈值，
+# 触发一次同会话去重/复用自查（不强制砍到阈值以下，重点消除重复样板与平行实现）。
 should_trigger_shrink_pass() {
   local result_file="$1"
   local metrics_json="$2"
   local test_budget="${3:-0}"
   local prod_budget="${4:-0}"
+  local qa_budget="${5:-0}"
+  local qa_limit="${QA_SIZE_REVIEW_THRESHOLD:-150}"
 
   [[ -n "$metrics_json" ]] || return 1
   [[ "$test_budget" =~ ^[0-9]+$ ]] || test_budget=0
   [[ "$prod_budget" =~ ^[0-9]+$ ]] || prod_budget=0
+  [[ "$qa_budget" =~ ^[0-9]+$ ]] || qa_budget=0
+  [[ "$qa_limit" =~ ^[0-9]+$ ]] || qa_limit=150
 
   local status=""
   status="$("$JQ_BIN" -r '.status // ""' "$result_file" 2>/dev/null || true)"
@@ -1659,9 +1666,13 @@ should_trigger_shrink_pass() {
 
   "$JQ_BIN" -e \
     --argjson prod_budget "$prod_budget" \
-    --argjson test_budget "$test_budget" '
+    --argjson test_budget "$test_budget" \
+    --argjson qa_budget "$qa_budget" \
+    --argjson qa_limit "$qa_limit" '
     ($prod_budget > 0 and (.prod.added > $prod_budget))
     or ($test_budget > 0 and (.test.added > $test_budget) and ((.test.added + .qa.added) > .prod.added))
+    or ($qa_budget > 0 and (.qa.added > $qa_budget))
+    or ($qa_budget == 0 and (.qa.added > $qa_limit))
   ' <<<"$metrics_json" >/dev/null 2>&1
 }
 
@@ -2396,7 +2407,9 @@ EOF
   schema_retries=0
   evidence_retries=0
   shrink_retries=0
+  hard_shrink_retries=0
   last_missing_evidence=""
+  last_hard_size_breach=""
   max_t_retries=0
   [[ "$MAX_TIMEOUT_RETRIES" =~ ^[0-9]+$ ]] && max_t_retries="$MAX_TIMEOUT_RETRIES"
   max_s_retries=0
@@ -2405,6 +2418,8 @@ EOF
   [[ "$MAX_EVIDENCE_RETRIES" =~ ^[0-9]+$ ]] && max_e_retries="$MAX_EVIDENCE_RETRIES"
   max_shrink_retries=0
   [[ "$MAX_SHRINK_RETRIES" =~ ^[0-9]+$ ]] && max_shrink_retries="$MAX_SHRINK_RETRIES"
+  max_hard_shrink_retries=0
+  [[ "$MAX_HARD_SHRINK_RETRIES" =~ ^[0-9]+$ ]] && max_hard_shrink_retries="$MAX_HARD_SHRINK_RETRIES"
   max_q_retries=0
   [[ "$MAX_QUOTA_RETRIES" =~ ^[0-9]+$ ]] && max_q_retries="$MAX_QUOTA_RETRIES"
   current_session_id="$existing_session_id"
@@ -2438,9 +2453,12 @@ EOF
     is_schema_error=0
     is_evidence_error=0
     is_shrink_pass=0
+    is_hard_size_error=0
     missing_evidence=""
+    hard_breaches=""
     issue_test_budget="$(parse_issue_test_budget "$body")"
     issue_prod_budget="$(parse_issue_prod_budget "$body")"
+    issue_qa_budget="$(parse_issue_qa_budget "$body")"
     if "$run_attempt" {dev_lock_fd}>&- {issue_lock_fd}>&- 2>"$attempt_stderr_file" | "$TEE_BIN" "$attempt_events_file" >> "$events_file"; then
       if [[ "$DEV_ENGINE" == "codex" ]] && ! validate_codex_result "$attempt_result_file"; then
         printf 'Codex 返回的开发结果缺失或无效：%s\n' "$attempt_result_file" >> "$attempt_stderr_file"
@@ -2456,13 +2474,17 @@ EOF
           fi
         fi
         live_metrics_json="$(compute_diff_metrics "$GIT_BIN" "$JQ_BIN" "$wt_dir" "$base_ref" WORKTREE)"
-        if ! missing_verify_part="$(check_verification_and_size_evidence "$attempt_result_file" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget")"; then
+        if ! missing_verify_part="$(check_verification_and_size_evidence "$attempt_result_file" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget")"; then
           :
         fi
         if [[ "$e2e_passed_scenarios_json" != "[]" ]]; then
           if ! missing_e2e_guard_part="$(check_e2e_regression_guard "$attempt_result_file" "$live_metrics_json" "$e2e_passed_scenarios_json")"; then
             :
           fi
+        fi
+        result_status="$("$JQ_BIN" -r '.status // ""' "$attempt_result_file" 2>/dev/null || true)"
+        if [[ "$result_status" == "completed" ]]; then
+          hard_breaches="$(evaluate_hard_size_breaches "$JQ_BIN" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget" "$HARD_SIZE_MULTIPLIER_PCT")"
         fi
         if [[ -n "$missing_blocker_part" || -n "$missing_verify_part" || -n "$missing_e2e_guard_part" ]]; then
           missing_evidence=""
@@ -2474,8 +2496,13 @@ EOF
           last_missing_evidence="$missing_evidence"
           is_evidence_error=1
           attempt_rc=1
-        elif (( shrink_retries < max_shrink_retries )) && should_trigger_shrink_pass "$attempt_result_file" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget"; then
-          printf '宿主机实测代码/测试变更超出 Issue 参考预算，将触发一次同会话去重与复用精简检查。\n' >> "$attempt_stderr_file"
+        elif [[ -n "$hard_breaches" ]]; then
+          printf '宿主机实测变更超出 Issue 显式预算硬上限：\n%s\n' "$hard_breaches" >> "$attempt_stderr_file"
+          last_hard_size_breach="$hard_breaches"
+          is_hard_size_error=1
+          attempt_rc=1
+        elif (( shrink_retries < max_shrink_retries )) && should_trigger_shrink_pass "$attempt_result_file" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget"; then
+          printf '宿主机实测代码/测试/QA 变更触发软自查阈值，将触发一次同会话去重与复用精简自查。\n' >> "$attempt_stderr_file"
           is_shrink_pass=1
           attempt_rc=1
         fi
@@ -2520,13 +2547,27 @@ EOF
 
     if (( is_evidence_error == 1 && evidence_retries < max_e_retries )); then
       evidence_retries=$((evidence_retries + 1))
-      if (( shrink_retries < max_shrink_retries )) && should_trigger_shrink_pass "$attempt_result_file" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget"; then
+      if (( shrink_retries < max_shrink_retries )) && should_trigger_shrink_pass "$attempt_result_file" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget"; then
         shrink_retries=$((shrink_retries + 1))
       fi
       printf '[%s] 警告：Issue #%s 第 %d 次执行缺少评审阻塞或测试规模证据，3s 后续接原会话 (%s) 补齐（第 %d/%d 次重试）...\n' \
         "$("$DATE_BIN" '+%F %T')" "$number" "$attempt" "${current_session_id:-new}" "$evidence_retries" "$max_e_retries" >&2
-      live_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget")"
+      live_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget")"
       current_prompt="你上一次提交的结果缺少以下必交证据（宿主机实测工作树相对 ${base_ref} 的变更规模如下）："$'\n'"${live_metrics_md}"$'\n\n'"缺少项："$'\n'"${missing_evidence}"$'\n\n'"请保留当前 worktree 中已完成的有效代码改动（不要执行 git commit/push）："$'\n'"1. 补齐评审阻塞项中前置状态、边界输入和失败恢复的本地定向测试。${qa_handoff_rule}"$'\n'"2. 若触发了代码/测试/QA 规模或通用 QA 运行时复核信号，请先自查并复用仓库既有模块、消除平行实现与重复测试/夹具，或收回非必要改动；确属必要则在 size_justification 中写清原因；"$'\n'"3. 若本轮为 E2E 返工且改动了 qa/ 文件，请核查未收紧公共前置 gate 破坏上轮已通过的子场景，并在 e2e_regression_guard 中写明保护方式与本地验证结果；"$'\n'"4. 在 verification_matrix 中逐项补齐每个测试/QA 改动的 target、existing_entry、gap、action（REUSE/EXTEND/NEW）与 rationale，并按 JSON Schema 返回完整结果。"
+      if [[ -z "$current_session_id" ]]; then
+        current_prompt="${prompt}"$'\n\n'"${current_prompt}"
+      fi
+      "$SLEEP_BIN" 3
+      continue
+    fi
+
+    if (( is_hard_size_error == 1 && hard_shrink_retries < max_hard_shrink_retries )); then
+      hard_shrink_retries=$((hard_shrink_retries + 1))
+      shrink_retries="$max_shrink_retries"
+      printf '[%s] 警告：Issue #%s 第 %d 次执行超过 Issue 显式预算硬上限，3s 后续接原会话 (%s) 按精确缺口精简（第 %d/%d 次）...\n' \
+        "$("$DATE_BIN" '+%F %T')" "$number" "$attempt" "${current_session_id:-new}" "$hard_shrink_retries" "$max_hard_shrink_retries" >&2
+      live_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget")"
+      current_prompt="宿主机硬规模门禁拦截：当前 worktree 相对 ${base_ref} 的变更已超过 Issue 显式预算的 ${HARD_SIZE_MULTIPLIER_PCT}% 硬上限，仅填写 \`size_justification\` 无法通过："$'\n'"${hard_breaches}"$'\n\n'"${live_metrics_md}"$'\n\n'"请保留当前 worktree 中有效修复并执行实质性去重与复用收敛（不要执行 git commit/push）："$'\n'"1. 优先核查「最大新增文件（Top 3）」（尤其是 \`[新建]\` 文件），复用仓库既有模块、消除平行实现、抽取轻量共用 helper，并将重复的测试/夹具分支合并为表驱动或参数化用例。"$'\n'"2. **禁止通过删减 Issue 明确要求的必需验收覆盖、删除关键边界断言或压缩代码可读性来凑行数**。"$'\n'"3. 若精简到硬上限以内并重跑受影响测试全部通过，请按 JSON Schema 返回更新后的 \`completed\` 结果；若确因需求本身导致该预算过紧、无法在不牺牲必需覆盖的前提下收敛到硬上限以内，请不要硬凑，直接返回 \`status=\"blocked\"\` 并在 \`blocked_reason\` 中逐文件说明原因，交由人工调整预算。"
       if [[ -z "$current_session_id" ]]; then
         current_prompt="${prompt}"$'\n\n'"${current_prompt}"
       fi
@@ -2536,10 +2577,10 @@ EOF
 
     if (( is_shrink_pass == 1 && shrink_retries < max_shrink_retries )); then
       shrink_retries=$((shrink_retries + 1))
-      printf '[%s] 提示：Issue #%s 第 %d 次执行变更规模超出 Issue 参考预算，3s 后续接原会话 (%s) 执行一次去重与复用精简检查（第 %d/%d 次）...\n' \
+      printf '[%s] 提示：Issue #%s 第 %d 次执行触发规模自查阈值，3s 后续接原会话 (%s) 执行一次去重与复用精简检查（第 %d/%d 次）...\n' \
         "$("$DATE_BIN" '+%F %T')" "$number" "$attempt" "${current_session_id:-new}" "$shrink_retries" "$max_shrink_retries" >&2
-      live_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget")"
-      current_prompt="宿主机实测当前 worktree 相对 ${base_ref} 的变更规模已超出 Issue 参考预算："$'\n'"${live_metrics_md}"$'\n\n'"请在提交评审前执行一次**去重、复用与精简检查**（保持现有 worktree 有效修复与全部必需验收行为不丢，不要执行 git commit/push）："$'\n'"1. 优先核查上方「最大新增文件（Top 3）」（尤其是 \`[新建]\` 文件）：是否存在与仓库既有模块/生命周期/客户端编排重复的平行实现？若有，请优先复用或扩展既有模块并抽取轻量共用 helper，删除重复分支。"$'\n'"2. 核查内部测试与 QA 驱动：合并仅参数不同的重复用例（改为参数化/表驱动），去掉冗余脚手架或样板代码，但不得删减 Issue 明确要求的核心/边界验收覆盖。"$'\n'"3. 精简后重新运行受影响的本地测试确认全部通过；若精简后仍有必要超出预算的部分，请在 \`size_justification\` 中逐文件说明无法继续收敛的具体原因，并按 JSON Schema 返回更新后的完整结果。"
+      live_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget")"
+      current_prompt="宿主机实测当前 worktree 相对 ${base_ref} 的变更规模触发了复核提示："$'\n'"${live_metrics_md}"$'\n\n'"请在提交评审前执行一次**去重、复用与精简检查**（保持现有 worktree 有效修复与全部必需验收行为不丢，不要执行 git commit/push）："$'\n'"1. 优先核查上方「最大新增文件（Top 3）」（尤其是 \`[新建]\` 文件）：是否存在与仓库既有模块/生命周期/客户端编排重复的平行实现？若有，请优先复用或扩展既有模块并抽取轻量共用 helper，删除重复分支。"$'\n'"2. 核查内部测试与 QA 驱动：合并仅参数不同的重复用例（改为参数化/表驱动），去掉冗余脚手架或样板代码，但不得删减 Issue 明确要求的核心/边界验收覆盖。"$'\n'"3. **本次自查不强制要求为了凑数字而强行压到默认参考阈值以下**；精简后重新运行受影响的本地测试确认全部通过，若仍有确属必要的超限部分，请在 \`size_justification\` 中逐文件说明原因，并按 JSON Schema 返回更新后的完整结果。"
       if [[ -z "$current_session_id" ]]; then
         current_prompt="${prompt}"$'\n\n'"${current_prompt}"
       fi
@@ -2693,6 +2734,9 @@ EOF
       "$JQ_BIN" -r '.blocked_reason' "$attempt_result_file" > "$blocked_file"
       "$JQ_BIN" -r '.commit_message' "$attempt_result_file" > "$commit_msg_file"
       proposed_branch="$("$JQ_BIN" -r '.branch_name | split("\n")[0] // ""' "$attempt_result_file")"
+    elif [[ -n "$last_hard_size_breach" ]]; then
+      printf '提交前硬规模门禁未通过（已续接原会话精简 %d/%d 次后仍超过 Issue 显式预算的 %s%% 硬上限，已保留本地 worktree 拒绝建 PR，请人工评估是否调整预算或指导继续收敛）：\n%s\n' \
+        "$hard_shrink_retries" "$max_hard_shrink_retries" "$HARD_SIZE_MULTIPLIER_PCT" "$last_hard_size_breach" > "$blocked_file"
     elif [[ -n "$last_missing_evidence" ]]; then
       printf '提交前证据校验未通过（已重试原会话 %d/%d 次仍不完整）：\n%s\n' \
         "$evidence_retries" "$max_e_retries" "$last_missing_evidence" > "$blocked_file"
@@ -2837,7 +2881,7 @@ EOF
                 issue_reference="$(release_pr_reference "$number")"
               fi
               final_metrics_json="$(compute_diff_metrics "$GIT_BIN" "$JQ_BIN" "$wt_dir" "$base_ref" HEAD)"
-              final_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$final_metrics_json" "$(parse_issue_test_budget "$body")" "$(parse_issue_prod_budget "$body")")"
+              final_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$final_metrics_json" "$(parse_issue_test_budget "$body")" "$(parse_issue_prod_budget "$body")" "$(parse_issue_qa_budget "$body")")"
               "$CAT_BIN" > "$pr_body_file" <<EOF
 ## Summary
 

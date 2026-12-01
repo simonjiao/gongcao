@@ -241,6 +241,26 @@ case "$mode" in
     printf '{"status":"completed","summary":"并发完成 %s","blocked_reason":"","commit_message":"feat: concurrent %s","branch_name":"feat/concurrent-%s"}\n' \
       "$wt_base" "$wt_base" "$wt_base" > "$out_file"
     ;;
+  qa-soft-self-check)
+    mkdir -p qa
+    if (( count == 1 )); then
+      seq 1 180 | sed 's/^/qa_line_/' > qa/perf_driver.py
+      printf '{"status":"completed","summary":"初版 QA 基准脚本完成","blocked_reason":"","commit_message":"test(qa): initial benchmark","branch_name":"perf/qa-soft-check","blocker_resolutions":[],"verification_matrix":[{"target":"长历史基准采样","existing_entry":"qa/perf_driver.py 为新入口","gap":"缺采样脚本","action":"NEW","rationale":"真实测量所需"}],"size_justification":"初版包含完整采样与清理逻辑。","e2e_regression_guard":""}\n' > "$out_file"
+    else
+      seq 1 170 | sed 's/^/qa_trimmed_/' > qa/perf_driver.py
+      printf '{"status":"completed","summary":"自查去重后保留必要采样逻辑（170行）","blocked_reason":"","commit_message":"test(qa): trimmed benchmark","branch_name":"perf/qa-soft-check","blocker_resolutions":[],"verification_matrix":[{"target":"长历史基准采样","existing_entry":"qa/perf_driver.py 为新入口","gap":"缺采样脚本","action":"NEW","rationale":"真实测量所需"}],"size_justification":"已去除 10 行重复样板，剩余 170 行为必需采样与清理门禁。","e2e_regression_guard":""}\n' > "$out_file"
+    fi
+    ;;
+  hard-size-gate-block)
+    mkdir -p tests
+    if (( count == 1 )); then
+      seq 1 200 | sed 's/^/test_case_/' > tests/oversized.test.ts
+      printf '{"status":"completed","summary":"初版测试完成","blocked_reason":"","commit_message":"test: oversized","branch_name":"feat/hard-size-block","blocker_resolutions":[],"verification_matrix":[{"target":"功能覆盖","existing_entry":"tests/oversized.test.ts","gap":"缺边界测试","action":"NEW","rationale":"覆盖边界"}],"size_justification":"写了 200 行测试。","e2e_regression_guard":""}\n' > "$out_file"
+    else
+      seq 1 198 | sed 's/^/test_case_/' > tests/oversized.test.ts
+      printf '{"status":"completed","summary":"象征性减了2行","blocked_reason":"","commit_message":"test: still oversized","branch_name":"feat/hard-size-block","blocker_resolutions":[],"verification_matrix":[{"target":"功能覆盖","existing_entry":"tests/oversized.test.ts","gap":"缺边界测试","action":"NEW","rationale":"覆盖边界"}],"size_justification":"仍然保留 198 行测试。","e2e_regression_guard":""}\n' > "$out_file"
+    fi
+    ;;
   *)
     printf 'Unknown mode: %s\n' "$mode" >&2
     exit 99
@@ -633,6 +653,9 @@ bash -euo pipefail -c '
   [[ "$(parse_issue_prod_budget "production code budget: 100-280 lines")" == "280" ]]
   [[ "$(parse_issue_prod_budget "reproduce 10 lines only")" == "0" ]]
   [[ "$(parse_issue_prod_budget "无估算说明")" == "0" ]]
+  [[ "$(parse_issue_qa_budget "QA 驱动 40–80 行")" == "80" ]]
+  [[ "$(parse_issue_qa_budget "qa budget: 60-120 lines")" == "120" ]]
+  [[ "$(parse_issue_qa_budget "长期 QA >50 行核对覆盖必要性，>150 行或明显超过产品增量专项审查，并非硬上限")" == "0" ]]
 
   sample_repo="'"$fixture"'/metrics-unit-repo"
   git init -q -b main "$sample_repo"
@@ -647,6 +670,13 @@ bash -euo pipefail -c '
   jq -e ".prod.added == 261 and .top_files[0].path == \"new_large.py\" and .top_files[0].is_new == true and .top_files[0].added == 260 and .top_files[1].path == \"existing.py\" and .top_files[1].is_new == false" <<<"$m_json" >/dev/null
   trig="$(evaluate_size_review_triggers jq "$m_json" 0 200)"
   grep -Fq "生产代码新增 +261 行，超出 Issue 参考上限 200 行" <<<"$trig"
+  hard_ok="$(evaluate_hard_size_breaches jq "$m_json" 0 200 0 150)"
+  [[ -z "$hard_ok" ]]
+  hard_hit="$(evaluate_hard_size_breaches jq "$m_json" 0 160 0 150)"
+  grep -Fq "硬上限（240 行），至少还需精简 21 行" <<<"$hard_hit"
+  qa_only_json="{\"prod\":{\"added\":0,\"deleted\":0,\"files\":0},\"test\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa\":{\"added\":260,\"deleted\":0,\"files\":1},\"docs\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa_infra_files\":[],\"top_files\":[],\"test_or_qa_changed\":true}"
+  [[ -z "$(evaluate_hard_size_breaches jq "$qa_only_json" 0 0 0 150)" ]]
+  grep -Fq "硬上限（150 行），至少还需精简 110 行" <<<"$(evaluate_hard_size_breaches jq "$qa_only_json" 0 0 100 150)"
   md="$(render_diff_metrics_markdown jq "$m_json" 0 200)"
   grep -Fq "生产代码（Issue 参考上限：200 行）" <<<"$md"
   grep -Fq "最大新增文件（Top 3，优先核查复用/去重）" <<<"$md"
@@ -1100,5 +1130,32 @@ jq -n '[{number:38, title:"背压下仍优先处理返工", body:"需求-38", ur
 run_dev_loop codex 1 env MAX_INFLIGHT_PRS=2
 assert_calls 1 'set-state issue 38 in-review'
 rm -f "$fixture/inflight-prs.json" "$fixture/changes-issues.json"
+
+# 19. 两档规模门禁：未写 QA 预算超 150 只触发软自查且不强求压到 150 以下；显式预算超 1.5x 硬上限且精简后仍超则拒建 PR 转 blocked
+# 19a. 纯 QA 基准单（含 “长期 QA >50 行核对，>150 行专项审查” 模板句但不构成显式 QA 预算）-> 触发 1 次软自查，自查后仍 170 行正常放行
+printf 'qa-soft-self-check' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+: > "$fixture/codex-args.log"
+set_issue 39 "纯QA基准单软自查放行" "长期 QA >50 行核对覆盖必要性，>150 行或明显超过产品增量专项审查，并非硬上限。"
+run_dev_loop codex 2
+assert_calls 1 'set-state issue 39 in-review'
+[[ "$(<"$fixture/codex-count")" == "2" ]] || fail '19a 未写 QA 预算超 150 行应触发 1 次软自查'
+grep -Fq 'resume thread-abc-123' "$fixture/codex-args.log" || fail '19a 软自查未续接原会话'
+grep -Fq '不强制要求为了凑数字而强行压到默认参考阈值以下' "$fixture/prompt-2.txt" || fail '19a 软自查提示词未明确不强求硬压到默认阈值以下'
+
+# 19b. Issue 显式给出测试估算上限 110 行（1.5x 硬上限=165 行），Dev 交 200 行且重试仅减 2 行（198 行）-> 宿主机硬拦拒建 PR 并转 blocked
+printf 'hard-size-gate-block' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+: > "$fixture/codex-args.log"
+set_issue 40 "显式测试预算超硬上限拦截" "需求正文：生产参考 140–280 行，必要测试 50–110 行。"
+run_dev_loop codex 2
+assert_calls 1 'set-state issue 40 blocked'
+[[ "$(<"$fixture/codex-count")" == "2" ]] || fail '19b 超硬上限应先续接原会话按缺口精简 1 次'
+grep -Fq '硬上限（165 行），至少还需精简 35 行' "$fixture/prompt-2.txt" || fail '19b 硬上限提示词未指出精确硬上限 165 行与缺口 35 行'
+grep -Fq '禁止通过删减 Issue 明确要求的必需验收覆盖' "$fixture/prompt-2.txt" || fail '19b 硬上限提示词未禁止通过删覆盖凑行数'
+if grep -Fq 'ensure-pr 40 ' "$fixture/calls"; then
+  fail '19b 超过硬上限被拦后不应创建 PR'
+fi
+grep -Fq '提交前硬规模门禁未通过' "$state_dir/sessions/issue-40/blocked.md" || fail '19b blocked.md 未记录硬规模门禁拦截原因'
 
 printf 'issue loop tests passed\n'

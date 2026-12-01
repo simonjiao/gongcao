@@ -967,7 +967,8 @@ EOF
   review_diff_metrics_json="$(compute_diff_metrics "$GIT_BIN" "$JQ_BIN" "$review_wt" "origin/${base_branch}" HEAD)"
   review_test_budget="$(parse_issue_test_budget "${issue_body:-}")"
   review_prod_budget="$(parse_issue_prod_budget "${issue_body:-}")"
-  review_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$review_diff_metrics_json" "$review_test_budget" "$review_prod_budget")"
+  review_qa_budget="$(parse_issue_qa_budget "${issue_body:-}")"
+  review_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$review_diff_metrics_json" "$review_test_budget" "$review_prod_budget" "$review_qa_budget")"
 
   pr_diff_raw="$(gh_state get-pr-diff "$pr_num" 2>/dev/null || true)"
   # 使用纯 Bash 切片截断，避免 set -o pipefail 下 printf | head 触发 SIGPIPE (141) 退出
@@ -1090,6 +1091,7 @@ ${pr_diff_snippet:-"(空 diff)"}
 4. **严格区分阻塞项与范围外建议（务实分级，禁止范围蔓延）**：
    - 仅将「违反原始 Issue 明确验收标准、真实运行崩溃（如空指针 / \`TypeError\`）、本次改动引入的真实数据正确性/安全回归、缺少关键内部单测、或对照上方宿主机实测变更规模与 PR 验证覆盖表存在明显的**重复/低价值测试膨胀、无正当理由超出生产/测试/QA 规模估算、为单一功能平行重造仓库既有机制，或在功能 PR 夹带通用 QA 运行时基础设施改造**」列入 \`blocking_issues\` 并返回 \`request_changes\`（指明应复用收拢或精简拆出的具体文件与范围）。
    - **首轮复用核查与缺陷优先（禁止因超规模提前早退）**：**安全、数据正确性、并发与状态机缺陷的优先级永远高于规模/复用**。当生产代码或测试/QA 增量超出 Issue 参考上限，或宿主机实测「最大新增文件」中出现体量较大的 \`[新建]\` 文件时，首轮评审应核查仓库是否已有同类模块/生命周期/夹具可复用扩展，发现平行重造时在首轮即以单一根因要求收拢复用；但**严禁在发现超规模或平行重造后就提前结束评审或略过其余文件**——diff 摘录被截断时必须在只读工作区用 \`git diff\` 覆盖全部变更文件，并在同一轮把所有真实功能/安全/数据缺陷与复用收拢项一并报出。
+   - **提关闭条件时尊重预算**：在 \`blocking_issues[].verification\` 中要求补齐测试或 QA 覆盖时，优先要求复用既有夹具并以表驱动/参数化合并同类边界，避免在单条阻塞里堆砌过多重复故障变体或脚手架把测试/QA 规模推爆 Issue 预算。
    - **以下情况若认为有参考价值，一律放入 \`non_blocking_notes\`（作为非阻塞项记录），不得阻塞通过**：
      - 超出原始 Issue 范围的延伸需求、次要/极端边缘的 UI 展示优化、仓库历史既有问题或轻微风格建议；
      - 仅在人工伪造非法内部 JSON 结构（例如后端内部契约字段被篡改为非预期类型）或极罕见理论标识符构造下才触发的额外防御；

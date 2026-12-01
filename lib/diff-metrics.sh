@@ -256,23 +256,52 @@ compute_diff_metrics() {
     }'
 }
 
+# 从 Issue 正文中提取显式「QA 驱动 / QA 预算 / qa budget」行数估算上限（提取不到返回 0；
+# 刻意忽略 "长期 QA >50 行核对" / ">150 行专项审查" 这类比较阈值说明，避免误把告警线当硬预算）
+parse_issue_qa_budget() {
+  local text="${1:-}"
+  local match="" nums="" upper="0" n=""
+  if [[ -z "$text" ]]; then
+    printf '0'
+    return
+  fi
+
+  match="$(printf '%s' "$text" | grep -oiE '((^|[^a-zA-Z0-9_])(qa|e2e)[[:space:]]+(driver|script|budget)|QA[[:space:]]*(驱动|入口|脚本|估算|预算|参考|约)|长期[[:space:]]*QA[[:space:]]*(约|估算|预算|参考))[:：约 ]{0,6}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
+  if [[ -z "$match" ]]; then
+    printf '0'
+    return
+  fi
+
+  nums="$(printf '%s' "$match" | grep -oE '[0-9]+' || true)"
+  while IFS= read -r n; do
+    [[ "$n" =~ ^[0-9]+$ ]] || continue
+    if (( n > upper )); then
+      upper="$n"
+    fi
+  done <<<"$nums"
+  printf '%s' "$upper"
+}
+
 # 根据宿主机实测规模与 Issue 估算，输出需要说明理由/人工或评审复核的信号列表（无触发时输出空）
 evaluate_size_review_triggers() {
   local jq_bin="$1"
   local metrics_json="$2"
   local test_budget="${3:-0}"
   local prod_budget="${4:-0}"
+  local qa_budget="${5:-0}"
   local qa_limit="${QA_SIZE_REVIEW_THRESHOLD:-150}"
   local default_test_min="${TEST_SIZE_REVIEW_MIN:-80}"
 
   [[ "$test_budget" =~ ^[0-9]+$ ]] || test_budget=0
   [[ "$prod_budget" =~ ^[0-9]+$ ]] || prod_budget=0
+  [[ "$qa_budget" =~ ^[0-9]+$ ]] || qa_budget=0
   [[ "$qa_limit" =~ ^[0-9]+$ ]] || qa_limit=150
   [[ "$default_test_min" =~ ^[0-9]+$ ]] || default_test_min=80
 
   "$jq_bin" -r \
     --argjson budget "$test_budget" \
     --argjson prod_budget "$prod_budget" \
+    --argjson qa_budget "$qa_budget" \
     --argjson qa_limit "$qa_limit" \
     --argjson test_min "$default_test_min" \
     '
@@ -285,11 +314,56 @@ evaluate_size_review_triggers() {
       elif $budget == 0 and (.test.added > $test_min) and ((.test.added * 2) > (.prod.added * 3)) then
         "内部测试新增 +" + (.test.added | tostring) + " 行（产品代码 +" + (.prod.added | tostring) + " 行），超出默认复核比例阈值"
       else empty end),
-      (if (.qa.added > $qa_limit) then
+      (if $qa_budget > 0 and (.qa.added > $qa_budget) then
+        "QA 维护入口/驱动新增 +" + (.qa.added | tostring) + " 行，超出 Issue QA 估算上限 " + ($qa_budget | tostring) + " 行"
+      elif $qa_budget == 0 and (.qa.added > $qa_limit) then
         "QA 维护入口/驱动新增 +" + (.qa.added | tostring) + " 行，超出默认 " + ($qa_limit | tostring) + " 行复核阈值"
       else empty end),
       (if ((.qa_infra_files // []) | length) > 0 then
         "改动涉及通用 QA 运行时/基础设施文件（" + ((.qa_infra_files | map("`" + . + "`")) | join("、")) + "），须说明为何必须在本功能 PR 内修改而非独立拆分"
+      else empty end)
+    ] | join("\n")
+    ' <<<"$metrics_json" 2>/dev/null || true
+}
+
+# 硬规模门禁：仅对 Issue 显式给出参考/估算预算的维度（prod/test/qa > 0）检查是否超出硬倍率上限（默认 150% = 1.5x）；
+# 未写显式预算的维度（如纯 QA 单未写 QA 行数预算）绝不做一刀切硬拦，仅走软自查与说明。
+evaluate_hard_size_breaches() {
+  local jq_bin="$1"
+  local metrics_json="$2"
+  local test_budget="${3:-0}"
+  local prod_budget="${4:-0}"
+  local qa_budget="${5:-0}"
+  local mult_pct="${6:-${HARD_SIZE_MULTIPLIER_PCT:-150}}"
+
+  [[ "$test_budget" =~ ^[0-9]+$ ]] || test_budget=0
+  [[ "$prod_budget" =~ ^[0-9]+$ ]] || prod_budget=0
+  [[ "$qa_budget" =~ ^[0-9]+$ ]] || qa_budget=0
+  [[ "$mult_pct" =~ ^[0-9]+$ ]] || mult_pct=150
+
+  if (( mult_pct <= 0 )); then
+    return 0
+  fi
+
+  "$jq_bin" -r \
+    --argjson test_budget "$test_budget" \
+    --argjson prod_budget "$prod_budget" \
+    --argjson qa_budget "$qa_budget" \
+    --argjson mult_pct "$mult_pct" \
+    '
+    def cap($b): ((($b * $mult_pct) + 99) / 100 | floor);
+    [
+      (if $prod_budget > 0 and (.prod.added > cap($prod_budget)) then
+        (cap($prod_budget)) as $c
+        | "- 生产代码新增 +" + (.prod.added | tostring) + " 行，超过 Issue 参考上限（" + ($prod_budget | tostring) + " 行）的 " + ($mult_pct | tostring) + "% 硬上限（" + ($c | tostring) + " 行），至少还需精简 " + ((.prod.added - $c) | tostring) + " 行"
+      else empty end),
+      (if $test_budget > 0 and (.test.added > cap($test_budget)) then
+        (cap($test_budget)) as $c
+        | "- 内部测试新增 +" + (.test.added | tostring) + " 行，超过 Issue 估算上限（" + ($test_budget | tostring) + " 行）的 " + ($mult_pct | tostring) + "% 硬上限（" + ($c | tostring) + " 行），至少还需精简 " + ((.test.added - $c) | tostring) + " 行"
+      else empty end),
+      (if $qa_budget > 0 and (.qa.added > cap($qa_budget)) then
+        (cap($qa_budget)) as $c
+        | "- QA 维护入口/驱动新增 +" + (.qa.added | tostring) + " 行，超过 Issue QA 估算上限（" + ($qa_budget | tostring) + " 行）的 " + ($mult_pct | tostring) + "% 硬上限（" + ($c | tostring) + " 行），至少还需精简 " + ((.qa.added - $c) | tostring) + " 行"
       else empty end)
     ] | join("\n")
     ' <<<"$metrics_json" 2>/dev/null || true
@@ -301,8 +375,9 @@ render_diff_metrics_markdown() {
   local metrics_json="$2"
   local test_budget="${3:-0}"
   local prod_budget="${4:-0}"
+  local qa_budget="${5:-0}"
   local triggers=""
-  triggers="$(evaluate_size_review_triggers "$jq_bin" "$metrics_json" "$test_budget" "$prod_budget")"
+  triggers="$(evaluate_size_review_triggers "$jq_bin" "$metrics_json" "$test_budget" "$prod_budget" "$qa_budget")"
 
   local prod_budget_note=""
   if [[ "$prod_budget" =~ ^[0-9]+$ ]] && (( prod_budget > 0 )); then
@@ -314,13 +389,18 @@ render_diff_metrics_markdown() {
     budget_note="（Issue 测试估算上限：${test_budget} 行）"
   fi
 
+  local qa_budget_note=""
+  if [[ "$qa_budget" =~ ^[0-9]+$ ]] && (( qa_budget > 0 )); then
+    qa_budget_note="（Issue QA 估算上限：${qa_budget} 行）"
+  fi
+
   local table=""
-  table="$("$jq_bin" -r --arg pnote "$prod_budget_note" --arg bnote "$budget_note" '
+  table="$("$jq_bin" -r --arg pnote "$prod_budget_note" --arg bnote "$budget_note" --arg qnote "$qa_budget_note" '
     "| 类别 | 文件数 | 新增行 | 删除行 |\n"
     + "| --- | ---: | ---: | ---: |\n"
     + "| 生产代码" + $pnote + " | " + (.prod.files|tostring) + " | +" + (.prod.added|tostring) + " | -" + (.prod.deleted|tostring) + " |\n"
     + "| 内部测试" + $bnote + " | " + (.test.files|tostring) + " | +" + (.test.added|tostring) + " | -" + (.test.deleted|tostring) + " |\n"
-    + "| QA 驱动与入口 | " + (.qa.files|tostring) + " | +" + (.qa.added|tostring) + " | -" + (.qa.deleted|tostring) + " |\n"
+    + "| QA 驱动与入口" + $qnote + " | " + (.qa.files|tostring) + " | +" + (.qa.added|tostring) + " | -" + (.qa.deleted|tostring) + " |\n"
     + "| 文档 | " + (.docs.files|tostring) + " | +" + (.docs.added|tostring) + " | -" + (.docs.deleted|tostring) + " |"
   ' <<<"$metrics_json")"
 
