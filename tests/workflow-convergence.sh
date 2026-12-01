@@ -169,6 +169,9 @@ case "$2" in
     ;;
   */result-*)
     printf '%s\n' codex-e2e >> "$MOCK_DIR/calls"
+    if [[ -f "$MOCK_DIR/e2e-timeout" ]]; then
+      exit 124
+    fi
     artifact_dir="${2%/*}/artifacts-${2##*/result-}"
     artifact_dir="${artifact_dir%.json}"
     sed "s|__ARTIFACTS_DIR__|${artifact_dir}|g" "$MOCK_DIR/result.json" > "$2"
@@ -1175,5 +1178,21 @@ grep -Fq '严禁在发现超规模或平行重造后就提前结束评审' "$fix
 grep -Fq '提关闭条件时尊重预算' "$fixture/last-prompt" || fail 'Review 提示词缺少提关闭条件时尊重预算的规则'
 grep -Fq '不因“只看增量”而放过真实漏洞' "$fixture/last-prompt" || fail 'Review 提示词缺少复审真实严重漏洞豁免规则'
 rm -f "$fixture/issue.json"
+
+# 21. E2E 超时（exit=124）默认不重试，清理现场后立刻切 blocked（防止反复白跑 30m 卡死队列）
+cp "$fixture/original-comment" "$fixture/review-comment"
+jq -n --arg sha "$MOCK_SHA" '[{number: 7, title:"Fixture timeout", body:"Closes #42", url:"https://example.invalid/pull/7",
+  headRefName:"main", baseRefName:"main", headRefOid:$sha, mergeable:"MERGEABLE", updatedAt:"e2e-timeout-1"}]' > "$fixture/pr.json"
+before_to_e2e="$(grep -Fxc -- codex-e2e "$fixture/calls" || true)"
+before_to_blk="$(grep -Fxc -- 'set-state pr 7 blocked' "$fixture/calls" || true)"
+before_to_iblk="$(grep -Fxc -- 'set-state issue 42 blocked' "$fixture/calls" || true)"
+touch "$fixture/e2e-timeout"
+E2E_ROOT="$fixture/e2e-timeout-case" run_loop e2e 1
+rm -f "$fixture/e2e-timeout"
+assert_calls "$((before_to_e2e + 1))" codex-e2e
+assert_calls "$((before_to_blk + 1))" 'set-state pr 7 blocked'
+assert_calls "$((before_to_iblk + 1))" 'set-state issue 42 blocked'
+grep -Fq 'Codex E2E 验收超时' "$fixture/e2e-timeout-case/pr-7/e2e-comment.md" || fail 'E2E 超时评论未说明超时原因'
+grep -Fq '立即中止不重试' "$fixture/e2e-timeout-case/pr-7/e2e-comment.md" || fail 'E2E 超时评论未说明已按策略立即中止不重试'
 
 printf 'workflow convergence tests passed\n'

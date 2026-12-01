@@ -77,7 +77,8 @@ MAX_DIFF_BYTES="${MAX_DIFF_BYTES:-40000}"    # 嵌入 prompt 的 diff 最大字�
 MAX_E2E_ROUNDS="${MAX_E2E_ROUNDS:-3}"        # 最大连续 E2E fail 打回轮数（pass 后清零，blocked 环境受阻不计入），超过则切 blocked
 MAX_REPEAT_E2E_STAGE="${MAX_REPEAT_E2E_STAGE:-2}" # 同一 failure_stage 连续 return_to_dev 达到此次数时直接短路切 blocked（防离线 Dev 盲猜）
 MAX_TOTAL_E2E_ROUNDS="${MAX_TOTAL_E2E_ROUNDS:-6}" # 单 PR 生命周期硬性总 E2E 轮次上限，防止死循环
-MAX_E2E_CRASH_RETRIES="${MAX_E2E_CRASH_RETRIES:-2}" # 同 PR+SHA 连续异常退出/超时重试上限，超过则切 blocked 防止无限叠实例
+MAX_E2E_CRASH_RETRIES="${MAX_E2E_CRASH_RETRIES:-2}" # 同 PR+SHA 连续异常退出重试上限，超过则切 blocked 防止无限叠实例
+E2E_RETRY_ON_TIMEOUT="${E2E_RETRY_ON_TIMEOUT:-0}"   # 超时（exit=124/137）是否自动重试（默认 0=不重试，超时后清理现场并立刻切 blocked）
 E2E_PREFLIGHT_CMD="${E2E_PREFLIGHT_CMD:-}" # 可选：拉起 Codex 前执行的宿主机轻量预检命令（0=通过, 10=return_to_dev, 11=return_to_review, 其他=blocked）
 E2E_ON_CRASH_CLEANUP_CMD="${E2E_ON_CRASH_CLEANUP_CMD:-}" # 历史兼容：同 E2E_CLEANUP_CMD
 E2E_CLEANUP_CMD="${E2E_CLEANUP_CMD:-$E2E_ON_CRASH_CLEANUP_CMD}" # 可选：宿主机幂等资源清理命令（正常结束、崩溃超时、重启恢复与 stop 时触发）
@@ -166,8 +167,8 @@ printf '  E2E 档案根 : %s\n' "$E2E_ROOT"
 printf '  E2E 环境档 : %s\n' "${E2E_ENV_FILE:-(按仓库自身文档)}"
 printf '  宿主机钩子 : preflight=%s | cleanup=%s\n' "${E2E_PREFLIGHT_CMD:-(无)}" "${E2E_CLEANUP_CMD:-(无)}"
 printf '  证据归档   : %s (branch=%s, max=%sMB)\n' "$PUBLISH_EVIDENCE" "$E2E_EVIDENCE_BRANCH" "$MAX_EVIDENCE_FILE_MB"
-printf '  监听标签   : %s (MAX_E2E_ROUNDS=%s, MAX_REPEAT_E2E_STAGE=%s, MAX_TOTAL_E2E_ROUNDS=%s, MAX_E2E_CRASH_RETRIES=%s, AUTO_REQUEUE_ISSUE=%s, DRY_RUN=%s)\n' \
-  "$E2E_TARGET_LABEL" "$MAX_E2E_ROUNDS" "$MAX_REPEAT_E2E_STAGE" "$MAX_TOTAL_E2E_ROUNDS" "$MAX_E2E_CRASH_RETRIES" "$AUTO_REQUEUE_ISSUE" "$DRY_RUN"
+printf '  监听标签   : %s (MAX_E2E_ROUNDS=%s, MAX_REPEAT_E2E_STAGE=%s, MAX_TOTAL_E2E_ROUNDS=%s, MAX_E2E_CRASH_RETRIES=%s, E2E_RETRY_ON_TIMEOUT=%s, AUTO_REQUEUE_ISSUE=%s, DRY_RUN=%s)\n' \
+  "$E2E_TARGET_LABEL" "$MAX_E2E_ROUNDS" "$MAX_REPEAT_E2E_STAGE" "$MAX_TOTAL_E2E_ROUNDS" "$MAX_E2E_CRASH_RETRIES" "$E2E_RETRY_ON_TIMEOUT" "$AUTO_REQUEUE_ISSUE" "$DRY_RUN"
 
 LABELS_READY=0
 if [[ "$INIT_LABELS" == "1" ]]; then
@@ -1425,6 +1426,8 @@ EOF
     crash_fatal_reason=""
     if [[ -s "$events_file" ]] && "$GREP_BIN" -iqE 'flagged for possible cybersecurity risk|policy violation' "$events_file" 2>/dev/null; then
       crash_fatal_reason="Codex 会话被安全风控中断（cybersecurity risk）"
+    elif (( codex_rc == 124 || codex_rc == 137 )) && [[ "$E2E_RETRY_ON_TIMEOUT" != "1" ]]; then
+      crash_fatal_reason="Codex E2E 验收超时（上限 ${CODEX_TIMEOUT}，exit=${codex_rc}），已按策略立即中止不重试"
     fi
 
     prev_crash_sha=""
