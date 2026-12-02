@@ -53,6 +53,22 @@ is_qa_infra_path() {
   return 1
 }
 
+# 识别针对 QA 脚手架自身的单元测试文件（如 qa/test_environment.py、qa/test-browser-runtime.cjs）；
+# 不将 Playwright E2E 入口（*.spec.*）误判为 QA 自身单测。
+is_qa_test_path() {
+  local p="$1"
+  local low="${p,,}"
+  local base="${low##*/}"
+  case "$low" in
+    qa/*|*/qa/*|e2e/*|*/e2e/*|playwright/*|*/playwright/*) ;;
+    *) return 1 ;;
+  esac
+  if [[ "$base" == test_*.* || "$base" == test-*.* || "$base" == *_test.* || "$base" == *.test.* ]]; then
+    return 0
+  fi
+  return 1
+}
+
 # 从 Issue 正文中提取「生产代码 / 生产约 / 生产参考」行数估算上限（提取不到返回 0）
 parse_issue_prod_budget() {
   local text="${1:-}"
@@ -135,8 +151,10 @@ compute_diff_metrics() {
   local prod_add=0 prod_del=0 prod_files=0
   local test_add=0 test_del=0 test_files=0
   local qa_add=0 qa_del=0 qa_files=0
+  local qa_test_add=0 qa_test_del=0 qa_test_files=0
   local docs_add=0 docs_del=0 docs_files=0
   local -a qa_infra_list=()
+  local -a qa_test_list=()
   local -a file_rows=()
   local -A added_files_map=()
 
@@ -184,6 +202,10 @@ compute_diff_metrics() {
         if is_qa_infra_path "$fpath"; then
           qa_infra_list+=("$fpath")
         fi
+        if is_qa_test_path "$fpath"; then
+          qa_test_add=$((qa_test_add + add)); qa_test_del=$((qa_test_del + del)); qa_test_files=$((qa_test_files + 1))
+          qa_test_list+=("$fpath")
+        fi
         ;;
       docs) docs_add=$((docs_add + add)); docs_del=$((docs_del + del)); docs_files=$((docs_files + 1)) ;;
     esac
@@ -216,6 +238,10 @@ compute_diff_metrics() {
           if is_qa_infra_path "$ufile"; then
             qa_infra_list+=("$ufile")
           fi
+          if is_qa_test_path "$ufile"; then
+            qa_test_add=$((qa_test_add + ulines)); qa_test_files=$((qa_test_files + 1))
+            qa_test_list+=("$ufile")
+          fi
           ;;
         docs) docs_add=$((docs_add + ulines)); docs_files=$((docs_files + 1)) ;;
       esac
@@ -225,6 +251,11 @@ compute_diff_metrics() {
   local qa_infra_json='[]'
   if (( ${#qa_infra_list[@]} > 0 )); then
     qa_infra_json="$(printf '%s\n' "${qa_infra_list[@]}" | "$jq_bin" -Rsc 'split("\n") | map(select(length > 0)) | unique')"
+  fi
+
+  local qa_test_json='[]'
+  if (( ${#qa_test_list[@]} > 0 )); then
+    qa_test_json="$(printf '%s\n' "${qa_test_list[@]}" | "$jq_bin" -Rsc 'split("\n") | map(select(length > 0)) | unique')"
   fi
 
   local top_files_json='[]'
@@ -253,16 +284,20 @@ compute_diff_metrics() {
     --argjson prod_add "$prod_add" --argjson prod_del "$prod_del" --argjson prod_files "$prod_files" \
     --argjson test_add "$test_add" --argjson test_del "$test_del" --argjson test_files "$test_files" \
     --argjson qa_add "$qa_add" --argjson qa_del "$qa_del" --argjson qa_files "$qa_files" \
+    --argjson qa_test_add "$qa_test_add" --argjson qa_test_del "$qa_test_del" --argjson qa_test_files "$qa_test_files" \
     --argjson docs_add "$docs_add" --argjson docs_del "$docs_del" --argjson docs_files "$docs_files" \
     --argjson qa_infra_files "$qa_infra_json" \
+    --argjson qa_test_files_list "$qa_test_json" \
     --argjson top_files "$top_files_json" \
     --argjson test_or_qa_changed "$test_or_qa_changed" \
     '{
       prod: {added: $prod_add, deleted: $prod_del, files: $prod_files},
       test: {added: $test_add, deleted: $test_del, files: $test_files},
       qa:   {added: $qa_add,   deleted: $qa_del,   files: $qa_files},
+      qa_test: {added: $qa_test_add, deleted: $qa_test_del, files: $qa_test_files},
       docs: {added: $docs_add, deleted: $docs_del, files: $docs_files},
       qa_infra_files: $qa_infra_files,
+      qa_test_files: $qa_test_files_list,
       top_files: $top_files,
       test_or_qa_changed: $test_or_qa_changed
     }'
@@ -330,6 +365,11 @@ evaluate_size_review_triggers() {
         "QA 维护入口/驱动新增 +" + (.qa.added | tostring) + " 行，超出 Issue QA 估算上限 " + ($qa_budget | tostring) + " 行"
       elif $qa_budget == 0 and (.qa.added > $qa_limit) then
         "QA 维护入口/驱动新增 +" + (.qa.added | tostring) + " 行，超出默认 " + ($qa_limit | tostring) + " 行复核阈值"
+      elif $qa_budget == 0 and (.prod.added > 0) and (.qa.added > 80) and (.qa.added > .prod.added) then
+        "QA 维护入口/驱动新增 +" + (.qa.added | tostring) + " 行已超过生产代码增量（+" + (.prod.added | tostring) + " 行），须核查是否将一次性验收探针/造数沉淀为长期维护代码"
+      else empty end),
+      (if (.prod.added > 0) and ((.qa_test.added // 0) > 0) then
+        "功能 PR 新增了针对 QA 脚手架自身的单元测试（+" + ((.qa_test.added // 0) | tostring) + " 行：" + (((.qa_test_files // []) | map("`" + . + "`")) | join("、")) + "），须核查是否将产品验收扩散到 QA 自身可靠性并收回非必要 QA 单测"
       else empty end),
       (if ((.qa_infra_files // []) | length) > 0 then
         "改动涉及通用 QA 运行时/基础设施文件（" + ((.qa_infra_files | map("`" + . + "`")) | join("、")) + "），须说明为何必须在本功能 PR 内修改而非独立拆分"
@@ -413,6 +453,9 @@ render_diff_metrics_markdown() {
     + "| 生产代码" + $pnote + " | " + (.prod.files|tostring) + " | +" + (.prod.added|tostring) + " | -" + (.prod.deleted|tostring) + " |\n"
     + "| 内部测试" + $bnote + " | " + (.test.files|tostring) + " | +" + (.test.added|tostring) + " | -" + (.test.deleted|tostring) + " |\n"
     + "| QA 驱动与入口" + $qnote + " | " + (.qa.files|tostring) + " | +" + (.qa.added|tostring) + " | -" + (.qa.deleted|tostring) + " |\n"
+    + (if ((.qa_test.files // 0) > 0) then
+        "| └ 其中 QA 自身单测 | " + (.qa_test.files|tostring) + " | +" + (.qa_test.added|tostring) + " | -" + (.qa_test.deleted|tostring) + " |\n"
+      else "" end)
     + "| 文档 | " + (.docs.files|tostring) + " | +" + (.docs.added|tostring) + " | -" + (.docs.deleted|tostring) + " |"
   ' <<<"$metrics_json")"
 

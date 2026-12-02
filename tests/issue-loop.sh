@@ -343,7 +343,9 @@ used_tmpdir="$(head -n 1 "$fixture/codex-tmpdir.log")"
 [[ "$used_tmpdir" == "$state_dir/tmp/dev-issue-10-"* ]] || fail "codex-dev 未使用独立 TMPDIR: $used_tmpdir"
 grep -Fq -- "--add-dir $used_tmpdir" "$fixture/codex-args.log" || fail 'codex-dev 未通过 --add-dir 开放独立 TMPDIR'
 [[ ! -e "$used_tmpdir" ]] || fail "codex-dev 结束后未清理临时目录: $used_tmpdir"
-grep -Fq '反例或边界场景' "$fixture/prompt-1.txt" || fail 'codex-dev 提示词缺少 QA 反例纳入维护入口指引'
+grep -Fq '不沉淀一次性验收脚本' "$fixture/prompt-1.txt" || fail 'codex-dev 提示词缺少禁止沉淀一次性验收脚本约束'
+grep -Fq '不做 QA 自身故障注入与复杂容错状态机' "$fixture/prompt-1.txt" || fail 'codex-dev 提示词缺少禁止 QA 故障注入探针约束'
+grep -Fq '不派生 QA 自身单元测试' "$fixture/prompt-1.txt" || fail 'codex-dev 提示词缺少禁止派生 QA 自身单测约束'
 
 # 3. Codex JSON Schema 偶发不合规 -> 自动续接原会话修正一次并成功
 printf 'schema-retry' > "$fixture/codex-mode"
@@ -648,6 +650,10 @@ bash -euo pipefail -c '
   [[ "$(classify_diff_path "frontend/src/views/GraphView.vue")" == "prod" ]]
   is_qa_infra_path "qa/browser-runtime.cjs"
   ! is_qa_infra_path "qa/metadata-evidence-browser.cjs"
+  is_qa_test_path "qa/test_environment.py"
+  is_qa_test_path "qa/test-browser-runtime.cjs"
+  ! is_qa_test_path "qa/metadata-upgrade.spec.ts"
+  ! is_qa_test_path "qa/metadata-evidence.py"
   [[ "$(parse_issue_test_budget "生产约 110–200 行，必要测试 30–75 行")" == "75" ]]
   [[ "$(parse_issue_test_budget "无估算说明")" == "0" ]]
   [[ "$(parse_issue_prod_budget "生产约 110–200 行，必要测试 30–75 行")" == "200" ]]
@@ -676,9 +682,15 @@ bash -euo pipefail -c '
   [[ -z "$hard_ok" ]]
   hard_hit="$(evaluate_hard_size_breaches jq "$m_json" 0 160 0 150)"
   grep -Fq "硬上限（240 行），至少还需精简 21 行" <<<"$hard_hit"
-  qa_only_json="{\"prod\":{\"added\":0,\"deleted\":0,\"files\":0},\"test\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa\":{\"added\":260,\"deleted\":0,\"files\":1},\"docs\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa_infra_files\":[],\"top_files\":[],\"test_or_qa_changed\":true}"
+  qa_only_json="{\"prod\":{\"added\":0,\"deleted\":0,\"files\":0},\"test\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa\":{\"added\":260,\"deleted\":0,\"files\":1},\"qa_test\":{\"added\":0,\"deleted\":0,\"files\":0},\"docs\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa_infra_files\":[],\"qa_test_files\":[],\"top_files\":[],\"test_or_qa_changed\":true}"
   [[ -z "$(evaluate_hard_size_breaches jq "$qa_only_json" 0 0 0 150)" ]]
   grep -Fq "硬上限（150 行），至少还需精简 110 行" <<<"$(evaluate_hard_size_breaches jq "$qa_only_json" 0 0 100 150)"
+  qa_bloat_json="{\"prod\":{\"added\":80,\"deleted\":0,\"files\":1},\"test\":{\"added\":20,\"deleted\":0,\"files\":1},\"qa\":{\"added\":120,\"deleted\":0,\"files\":2},\"qa_test\":{\"added\":60,\"deleted\":0,\"files\":1},\"docs\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa_infra_files\":[],\"qa_test_files\":[\"qa/test_environment.py\"],\"top_files\":[],\"test_or_qa_changed\":true}"
+  qa_bloat_trig="$(evaluate_size_review_triggers jq "$qa_bloat_json" 0 0 0)"
+  grep -Fq "QA 维护入口/驱动新增 +120 行已超过生产代码增量（+80 行）" <<<"$qa_bloat_trig"
+  grep -Fq "功能 PR 新增了针对 QA 脚手架自身的单元测试（+60 行：\`qa/test_environment.py\`）" <<<"$qa_bloat_trig"
+  qa_bloat_md="$(render_diff_metrics_markdown jq "$qa_bloat_json" 0 0 0)"
+  grep -Fq "其中 QA 自身单测 | 1 | +60 | -0" <<<"$qa_bloat_md"
   md="$(render_diff_metrics_markdown jq "$m_json" 0 200)"
   grep -Fq "生产代码（Issue 参考上限：200 行）" <<<"$md"
   grep -Fq "最大新增文件（Top 3，优先核查复用/去重）" <<<"$md"
