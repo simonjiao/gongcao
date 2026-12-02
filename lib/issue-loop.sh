@@ -1694,10 +1694,11 @@ should_trigger_shrink_pass() {
     --argjson test_budget "$test_budget" \
     --argjson qa_budget "$qa_budget" \
     --argjson qa_limit "$qa_limit" '
+    def qa_effective: (if .prod.added == 0 then (.qa.added - (.qa_test.added // 0)) else .qa.added end);
     ($prod_budget > 0 and (.prod.added > $prod_budget))
     or ($test_budget > 0 and (.test.added > $test_budget) and ((.test.added + .qa.added) > .prod.added))
-    or ($qa_budget > 0 and (.qa.added > $qa_budget))
-    or ($qa_budget == 0 and (.qa.added > $qa_limit))
+    or ($qa_budget > 0 and (qa_effective > $qa_budget))
+    or ($qa_budget == 0 and (qa_effective > $qa_limit))
   ' <<<"$metrics_json" >/dev/null 2>&1
 }
 

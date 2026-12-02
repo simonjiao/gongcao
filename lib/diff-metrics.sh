@@ -360,6 +360,8 @@ evaluate_size_review_triggers() {
     --argjson qa_limit "$qa_limit" \
     --argjson test_min "$default_test_min" \
     '
+    def qa_effective: (if .prod.added == 0 then (.qa.added - (.qa_test.added // 0)) else .qa.added end);
+    def qa_test_note: (if .prod.added == 0 and ((.qa_test.added // 0) > 0) then "（不含 QA 自身单测 +" + ((.qa_test.added // 0) | tostring) + " 行）" else "" end);
     [
       (if $prod_budget > 0 and (.prod.added > $prod_budget) then
         "生产代码新增 +" + (.prod.added | tostring) + " 行，超出 Issue 参考上限 " + ($prod_budget | tostring) + " 行"
@@ -369,10 +371,10 @@ evaluate_size_review_triggers() {
       elif $budget == 0 and (.test.added > $test_min) and ((.test.added * 2) > (.prod.added * 3)) then
         "内部测试新增 +" + (.test.added | tostring) + " 行（产品代码 +" + (.prod.added | tostring) + " 行），超出默认复核比例阈值"
       else empty end),
-      (if $qa_budget > 0 and (.qa.added > $qa_budget) then
-        "QA 维护入口/驱动新增 +" + (.qa.added | tostring) + " 行，超出 Issue QA 估算上限 " + ($qa_budget | tostring) + " 行"
-      elif $qa_budget == 0 and (.qa.added > $qa_limit) then
-        "QA 维护入口/驱动新增 +" + (.qa.added | tostring) + " 行，超出默认 " + ($qa_limit | tostring) + " 行复核阈值"
+      (if $qa_budget > 0 and (qa_effective > $qa_budget) then
+        "QA 维护入口/驱动新增 +" + (qa_effective | tostring) + " 行" + qa_test_note + "，超出 Issue QA 估算上限 " + ($qa_budget | tostring) + " 行"
+      elif $qa_budget == 0 and (qa_effective > $qa_limit) then
+        "QA 维护入口/驱动新增 +" + (qa_effective | tostring) + " 行" + qa_test_note + "，超出默认 " + ($qa_limit | tostring) + " 行复核阈值"
       elif $qa_budget == 0 and (.prod.added > 0) and (.qa.added > 80) and (.qa.added > .prod.added) then
         "QA 维护入口/驱动新增 +" + (.qa.added | tostring) + " 行已超过生产代码增量（+" + (.prod.added | tostring) + " 行），须核查是否将一次性验收探针/造数沉淀为长期维护代码"
       else empty end),
@@ -388,6 +390,8 @@ evaluate_size_review_triggers() {
 
 # 硬规模门禁：仅对 Issue 显式给出参考/估算预算的维度（prod/test/qa > 0）检查是否超出硬倍率上限（默认 150% = 1.5x）；
 # 未写显式预算的维度（如纯 QA 单未写 QA 行数预算）绝不做一刀切硬拦，仅走软自查与说明。
+# 注：纯 QA 单（prod.added == 0）的 QA 驱动预算仅统计长期 QA 驱动本身（扣除 qa_test 自身单测），避免 QA 驱动与 QA 单测重复挤压同一上限；
+# 功能 PR（prod.added > 0）仍按 .qa.added 合并统计，防止在功能 PR 中借 qa/test_* 绕过 QA 预算。
 evaluate_hard_size_breaches() {
   local jq_bin="$1"
   local metrics_json="$2"
@@ -412,6 +416,8 @@ evaluate_hard_size_breaches() {
     --argjson mult_pct "$mult_pct" \
     '
     def cap($b): ((($b * $mult_pct) + 99) / 100 | floor);
+    def qa_effective: (if .prod.added == 0 then (.qa.added - (.qa_test.added // 0)) else .qa.added end);
+    def qa_test_note: (if .prod.added == 0 and ((.qa_test.added // 0) > 0) then "（不含 QA 自身单测 +" + ((.qa_test.added // 0) | tostring) + " 行）" else "" end);
     [
       (if $prod_budget > 0 and (.prod.added > cap($prod_budget)) then
         (cap($prod_budget)) as $c
@@ -421,9 +427,9 @@ evaluate_hard_size_breaches() {
         (cap($test_budget)) as $c
         | "- 内部测试新增 +" + (.test.added | tostring) + " 行，超过 Issue 估算上限（" + ($test_budget | tostring) + " 行）的 " + ($mult_pct | tostring) + "% 硬上限（" + ($c | tostring) + " 行），至少还需精简 " + ((.test.added - $c) | tostring) + " 行"
       else empty end),
-      (if $qa_budget > 0 and (.qa.added > cap($qa_budget)) then
+      (if $qa_budget > 0 and (qa_effective > cap($qa_budget)) then
         (cap($qa_budget)) as $c
-        | "- QA 维护入口/驱动新增 +" + (.qa.added | tostring) + " 行，超过 Issue QA 估算上限（" + ($qa_budget | tostring) + " 行）的 " + ($mult_pct | tostring) + "% 硬上限（" + ($c | tostring) + " 行），至少还需精简 " + ((.qa.added - $c) | tostring) + " 行"
+        | "- QA 维护入口/驱动新增 +" + (qa_effective | tostring) + " 行" + qa_test_note + "，超过 Issue QA 估算上限（" + ($qa_budget | tostring) + " 行）的 " + ($mult_pct | tostring) + "% 硬上限（" + ($c | tostring) + " 行），至少还需精简 " + ((qa_effective - $c) | tostring) + " 行"
       else empty end)
     ] | join("\n")
     ' <<<"$metrics_json" 2>/dev/null || true

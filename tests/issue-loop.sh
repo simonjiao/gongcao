@@ -689,6 +689,11 @@ bash -euo pipefail -c '
   qa_only_json="{\"prod\":{\"added\":0,\"deleted\":0,\"files\":0},\"test\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa\":{\"added\":260,\"deleted\":0,\"files\":1},\"qa_test\":{\"added\":0,\"deleted\":0,\"files\":0},\"docs\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa_infra_files\":[],\"qa_test_files\":[],\"top_files\":[],\"test_or_qa_changed\":true}"
   [[ -z "$(evaluate_hard_size_breaches jq "$qa_only_json" 0 0 0 150)" ]]
   grep -Fq "硬上限（150 行），至少还需精简 110 行" <<<"$(evaluate_hard_size_breaches jq "$qa_only_json" 0 0 100 150)"
+  qa_only_split_json="{\"prod\":{\"added\":0,\"deleted\":0,\"files\":0},\"test\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa\":{\"added\":223,\"deleted\":0,\"files\":6},\"qa_test\":{\"added\":102,\"deleted\":0,\"files\":2},\"docs\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa_infra_files\":[],\"qa_test_files\":[\"qa/test_environment.py\",\"qa/test-browser-runtime.cjs\"],\"top_files\":[],\"test_or_qa_changed\":true}"
+  [[ -z "$(evaluate_hard_size_breaches jq "$qa_only_split_json" 0 0 100 150)" ]]
+  grep -Fq "QA 维护入口/驱动新增 +121 行（不含 QA 自身单测 +102 行），超出 Issue QA 估算上限 100 行" <<<"$(evaluate_size_review_triggers jq "$qa_only_split_json" 0 0 100)"
+  feat_with_qa_test_json="{\"prod\":{\"added\":50,\"deleted\":0,\"files\":1},\"test\":{\"added\":10,\"deleted\":0,\"files\":1},\"qa\":{\"added\":223,\"deleted\":0,\"files\":6},\"qa_test\":{\"added\":102,\"deleted\":0,\"files\":2},\"docs\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa_infra_files\":[],\"qa_test_files\":[\"qa/test_environment.py\"],\"top_files\":[],\"test_or_qa_changed\":true}"
+  grep -Fq "硬上限（150 行），至少还需精简 73 行" <<<"$(evaluate_hard_size_breaches jq "$feat_with_qa_test_json" 0 0 100 150)"
   qa_bloat_json="{\"prod\":{\"added\":80,\"deleted\":0,\"files\":1},\"test\":{\"added\":20,\"deleted\":0,\"files\":1},\"qa\":{\"added\":120,\"deleted\":0,\"files\":2},\"qa_test\":{\"added\":60,\"deleted\":0,\"files\":1},\"docs\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa_infra_files\":[],\"qa_test_files\":[\"qa/test_environment.py\"],\"top_files\":[],\"test_or_qa_changed\":true}"
   qa_bloat_trig="$(evaluate_size_review_triggers jq "$qa_bloat_json" 0 0 0)"
   grep -Fq "QA 维护入口/驱动新增 +120 行已超过生产代码增量（+80 行）" <<<"$qa_bloat_trig"
