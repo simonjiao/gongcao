@@ -989,7 +989,8 @@ EOF
       blocker_history_section=$'\n\n'"## 本 PR 历次评审的阻塞根因"$'\n'
       blocker_history_section+="$("$JQ_BIN" -r '
         to_entries[] | "- " + .key + "（已出现 " + (.value.review_keys | length | tostring)
-          + " 轮） · " + .value.location + "：" + .value.description
+          + " 轮）" + (if (.value.review_keys | length) >= 2 then " [⚠️ 本轮再列入 blocking_issues 将直接触发宿主机 agy:blocked]" else "" end)
+          + " · " + .value.location + "：" + .value.description
           + "\n  - 关闭条件。" + .value.verification
       ' <<<"$blocker_history")"
     fi
@@ -1098,15 +1099,15 @@ ${pr_diff_snippet:-"(空 diff)"}
      - 原始 Issue 未要求的次生状态机改造、非关键 UI 列表刷新优化、既有共用模块历史去重行为调整，以及仅在多重异常/并发叠加（如权限失败 + 定时扫描重叠 + 特定 SQLSTATE 细分）下才触发的极端边缘场景（可留待终审合入后沉淀为独立 Follow-up Issue）。
 5. **复审硬性收敛门禁（第 2 轮及以上，务必严格执行）**：
    - **限定复审范围（不放过真实严重漏洞）**：第 2 轮及以后复审主要核验两件事：① 上一轮列出的阻塞问题是否已实质修复；② 本轮增量变更是否引入新的运行崩溃、明显逻辑错误或对原始 Issue 核心验收标准的回归。但若在核验重构/收拢或完整调用链时，发现了**真实的运行崩溃、权限/安全漏洞或核心数据损坏**，即使该缺陷位于本轮未改动的既有 PR 代码中，也必须作为阻塞项拦下（不因“只看增量”而放过真实漏洞）。
-   - **严禁“防御套娃”与移动球门**：当上一轮阻塞项已实质关闭、且原始 Issue 核心验收标准已满足时，**禁止针对开发按上一轮意见新增的降级/错误/防御代码继续深挖二阶、三阶极端边界并追加新的 \`blocking_issues\`**。此类有价值的次生发现一律写入 \`non_blocking_notes\`（终审合入时可自动建后续追踪 Issue）并给出 \`verdict: "approve"\`，让 PR 进入真实 E2E 验收。
-   - **终轮务实放行**：若已处于最后一轮总评审（\`current_round >= MAX_TOTAL_REVIEW_ROUNDS\`）或本轮再无进展即触发停滞暂停（\`prev_stalled_rounds + 1 >= MAX_STALLED_REVIEW_ROUNDS\`），且 Issue 核心验收已满足、契约授权已确认、无真实崩溃或核心数据损坏，应果断 \`approve\` 放行进入 E2E。
+   - **严禁防御套娃与 \`moving the goalposts\`（含借原 \`id\` 标 \`open\` 变相加码）**：复审判定上一轮阻塞 \`id\` 为 \`closed\` 还是 \`open\`，**只对照上一轮 \`verification\` 已写明的关闭条件**；该关闭条件已满足则必须标 \`closed\`。**禁止针对开发按上一轮意见新增的降级/错误/预检/QA 防御代码继续深挖二阶、三阶极端边界，既不得追加新的 \`blocking_issues\`，也不得借「沿用原 \`id\` 标为 \`open\`」把上一轮 \`verification\` 未提及的新极端输入或次生边角塞回旧阻塞**（非真实核心业务 crash、权限/安全漏洞或核心数据损坏）。此类有价值的次生发现一律写入 \`non_blocking_notes\`（终审合入时可自动建 follow-up Issue）并给出 \`verdict: "approve"\`，让 PR 进入真实 E2E 验收。
+   - **终轮务实放行**：若已处于最后一轮总评审（\`current_round >= MAX_TOTAL_REVIEW_ROUNDS\`）、本轮再无进展即触发停滞暂停（\`prev_stalled_rounds + 1 >= MAX_STALLED_REVIEW_ROUNDS\`），或某阻塞 \`id\` 已累计出现 ≥ 2 轮（本轮再列入 \`blocking_issues\` 将直接触发 \`agy:blocked\`），且上一轮 \`verification\` 关闭条件与 Issue 核心验收已满足、契约授权已确认、无真实核心业务 crash、权限/安全漏洞或核心数据损坏，应果断标 \`closed\` 并将次生建议记入 \`non_blocking_notes\` 后 \`approve\` 放行进入 E2E。
 6. 最终输出必须严格符合提供的 JSON Schema，使用简洁清晰的中文表述。
    - **必验条款编号与放行去向门禁（\`requirements_coverage\` 与 \`e2e_plan\` 强对应）**：为 Issue 中的每条核心功能与必验条款分配稳定编号 \`id\`（优先沿用 Issue 正文中的显式编号如 \`REQ-VIEWER-E2E\`，否则按顺序编为 \`R1\`、\`R2\`…），并如实标注 \`requires_real_e2e\`（凡明确要求真实浏览器/真实登录/多账号/真实引擎验收的条款必须为 \`true\`）。放行（\`verdict: "approve"\`）前，**每条条款都必须有明确且可核验的 \`disposition\` 去向**，宿主机将硬性拦截遗漏：
      - \`verified_evidence\`：当前检出已有充分证据证明满足；**对于 \`requires_real_e2e: true\` 的条款，仅当已有作为当前提交祖先的通过 E2E 证据（\`prior_e2e_has_pass=true\` 且 \`is_ancestor=true\`）时才可用 \`verified_evidence\`，禁止用单测/MockMvc 替代真实登录或真实浏览器验收**；
      - \`scheduled_e2e\`：已排入本轮可执行的 \`e2e_plan\` 场景，\`e2e_plan_ids\` 非空且每一项 ID 均存在于 \`e2e_plan\`，同时 \`e2e_decision\` 必须为 \`run_e2e\`；
      - \`owner_waived\`：Issue 正文或 PR 评论中存在明确的 Owner 免测/收窄批准，\`waiver_ref\` 写明具体批准依据；
      - \`open_blocker\`：尚未满足且未排入可执行计划，此时**只能输出 \`request_changes\`**（禁止对仍为 \`partial\`/\`missing\` 且未排入 \`e2e_plan\` 也无 Owner 免测批准的条款输出 \`approve\`，也禁止在 \`e2e_checks\` 中擅自将未获豁免的必验条款写为 \`NOT_RUN\`）。
-   - 按根因归并阻塞项，填写唯一且稳定的 \`id\`（小写字母、数字和连字符），并用 \`verification\` 写出覆盖该根因的可验证关闭条件。**每条 \`verification\` 必须写清「前置状态/边界输入 → 操作/触发条件 → 可观测预期结果（含成功与失败退出的清理/恢复路径）」**：例如同时写清“无可信凭证时锁定且不重提”与“取得唯一凭证后解锁并展示来源明确的时间”，或写清“从 \`enable_audit_plugin=false\` 起测，临时启用、取得唯一凭证，并在独立预检/完整入口/探针失败退出时均恢复原值”。关闭条件约束在可观测契约与测试边界层面，不硬编码内部方法名，避免后续复审再补球门。先与本 PR 历次评审的根因对照；同一根因跨评审周期沿用原 ID，新出现的类型、测试输入、调用方或文件位置作为该项的证据。
+   - 按根因归并阻塞项，填写唯一且稳定的 \`id\`（小写字母、数字和连字符），并用 \`verification\` 写出覆盖该根因的可验证关闭条件。**每条 \`verification\` 必须写清「前置状态/边界输入 → 操作/触发条件 → 可观测预期结果（含成功与失败退出的清理/恢复路径）」**：例如同时写清“无可信凭证时锁定且不重提”与“取得唯一凭证后解锁并展示来源明确的时间”，或写清“从 \`enable_audit_plugin=false\` 起测，临时启用、取得唯一凭证，并在独立预检/完整入口/探针失败退出时均恢复原值”。关闭条件约束在可观测契约与测试边界层面，不硬编码内部方法名，避免后续复审 \`moving the goalposts\`。先与本 PR 历次评审的根因对照；仅当上一轮 \`verification\` 尚未满足或同一核心缺陷真实复发时，才沿用原 ID 并将新复现的位置/输入记为证据，不得借沿用原 ID 对已满足 \`verification\` 的防御/预检/QA 脚本追加二阶极端输入。
    - **上一轮阻塞项显式处置（\`previous_blocker_dispositions\`）**：首轮（本周期第 1 轮）填 \`[]\`；第 2 轮及以上复审时，**必须为上一轮每一个阻塞 \`id\` 逐项填写 \`status\`（\`closed\` 或 \`open\`）和基于当前只读工作树实测/代码核验的 \`evidence\`**。标 \`closed\` 时不得再将该 \`id\` 列入本轮 \`blocking_issues\`（严禁通过给旧阻塞改新 ID 来制造伪关闭）；标 \`open\` 时须在本轮 \`blocking_issues\` 中沿用原 \`id\`；给出 \`approve\` 时上一轮所有阻塞 \`id\` 均须显式标为 \`closed\`。
    - 通过评审时，用 \`e2e_checks\` 列出本次按 Issue 和现有契约必须实测的场景。每项用一行写清前置条件（含账号、权限、数据与服务如何准备，且确认候选版本支持）、操作和预期结果；同时在 \`e2e_plan\` 中为每条必验场景逐项填写结构化前置计划（\`id\` 如 \`E1\`、\`scenario\` 与对应场景一致、\`capability_basis\` 候选版本实际能力依据、\`entrypoint\` 维护 QA 入口或命令、\`preflight_hint\` 轻量预检方法、\`preserve_first_run\` 是否要求保留首跑原始产物不被复跑覆盖）。例如，涉及延续已有数据或运行进度的改动，应说明如何基于真实的已有状态验收。**同一提交多轮对照时避免不必要的环境反复重建**：可恢复的正向变体默认允许复用同一已就绪的隔离环境（每轮仍保持独立 \`attempt\`、测试对象与报告，轮间确认前置运行已达终态且临时进程/资源已回收，并按本轮对象标识与前后增量核对而非硬编码全局总数）；**零写入的预检拒绝或启动前失败反例（如错 SHA 拒绝、\`fail-before-guest\`）应明确允许在同配置空实例执行正向写入场景之前复用同一套已就绪空实例顺序执行（每项后核对零残留与原值恢复），禁止为此类零写入反例要求单独 \`fresh\` 重建整套引擎集群**；仅对破坏性故障场景或相互污染的写入变体要求独立全新环境。**严禁将上轮 E2E 报告中偶发或外部桌面/OS 环境故障现场（原始 Issue 未要求的条件）倒灌改写为新的 \`e2e_checks\` 前置条件**；复审沿用既有基线，仅在收到 E2E \`return_to_review\` 交接或关联 Issue 正文已更新时才允许变更 \`e2e_checks\`。存在必验场景时使用 \`run_e2e\`。无额外必验场景或要求修改时 \`e2e_checks\` 与 \`e2e_plan\` 均填 \`[]\`。
 EOF

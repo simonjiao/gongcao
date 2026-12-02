@@ -341,6 +341,8 @@ set_pr_body 'E2E 后修复并进入新周期'
 run_loop review
 assert_calls 4 'set-state pr 7 blocked'
 grep -Fq 'capture-normalization（已出现 2 轮）' "$fixture/last-prompt" || fail '新周期未带上历史根因'
+grep -Fq '本轮再列入 blocking_issues 将直接触发宿主机 agy:blocked' "$fixture/last-prompt" || fail '累计 2 轮的历史阻塞未向 Review 提前预警'
+grep -Fq '只对照上一轮 `verification` 已写明的关闭条件' "$fixture/last-prompt" || fail '复审 prompt 缺少 verification 锚定约束'
 jq -e '."capture-normalization".review_keys | length == 3' "$state_dir/reviews/pr-7/blocker-history.json" >/dev/null \
   || fail '跨周期根因轮次累计错误'
 
