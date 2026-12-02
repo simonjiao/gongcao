@@ -2147,6 +2147,14 @@ while true; do
   meta_file="${session_dir}/meta.json"
   session_id_file="${session_dir}/${SESSION_ID_FILE}"
 
+  # 检测上一轮是否处于 blocked 状态：解除 blocked 后清空旧会话 ID，避免过期阻塞记忆导致 agent 重复自阻塞
+  prev_session_was_blocked=0
+  if [[ -s "$blocked_file" ]]; then
+    prev_session_was_blocked=1
+  elif [[ -s "$meta_file" ]] && "$JQ_BIN" -e '.status == "blocked"' "$meta_file" >/dev/null 2>&1; then
+    prev_session_was_blocked=1
+  fi
+
   # 清空上一轮的缓存，避免误复用旧状态
   : > "$summary_file"
   : > "$blocked_file"
@@ -2246,9 +2254,15 @@ while true; do
     merge_conflict_section=$'\n\n'"### 宿主机远端分支对账说明"$'\n'"- ${remote_sync_note}"
   fi
 
-  # 读取已有会话 ID（若存在则自动续接）
+  # 读取已有会话 ID（若存在且上一轮非 blocked 则自动续接；解除 blocked 后强制启新会话防过期记忆污染）
   existing_session_id=""
-  if [[ -s "$session_id_file" ]]; then
+  if (( prev_session_was_blocked == 1 )); then
+    if [[ -s "$session_id_file" ]]; then
+      printf '[%s] 检测到 Issue #%s 上一轮处于 blocked 状态，自动清空旧会话 ID 以避免过期阻塞记忆污染。\n' \
+        "$("$DATE_BIN" '+%F %T')" "$number"
+      "$RM_BIN" -f -- "$session_id_file" 2>/dev/null || true
+    fi
+  elif [[ -s "$session_id_file" ]]; then
     IFS= read -r existing_session_id < "$session_id_file" || true
   fi
 
@@ -2296,7 +2310,16 @@ while true; do
     fi
     if [[ -n "$review_feedback" ]]; then
       expected_review_blockers_json="$(extract_review_blockers_json "$review_feedback")"
-      review_feedback_section+=$'\n\n'"### 独立代码评审反馈（请优先逐项修复以下阻塞问题）"$'\n'"${review_feedback}"
+      # 返工 context 裁剪：去掉非阻塞建议、历次评审折叠历史与隐藏元数据注释，让 Dev 专注本轮阻塞项
+      review_feedback_for_dev="$(awk '
+        /^#### 非阻塞建议/ { skip=1; next }
+        /^<details>/ { skip=1; next }
+        /^<!-- codex-review-meta:/ { next }
+        /^#### / && skip { skip=0 }
+        /^<\/details>/ && skip { skip=0; next }
+        !skip { print }
+      ' <<<"$review_feedback")"
+      review_feedback_section+=$'\n\n'"### 独立代码评审反馈（请优先逐项修复以下阻塞问题）"$'\n'"${review_feedback_for_dev:-$review_feedback}"
     fi
     if [[ -n "$e2e_feedback" ]]; then
       if [[ "$expected_review_blockers_json" == "[]" ]]; then

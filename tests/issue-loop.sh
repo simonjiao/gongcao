@@ -238,8 +238,10 @@ case "$mode" in
       _wait=$((_wait + 1))
     done
     printf 'done-%s\n' "$wt_base" > "work-${wt_base}.txt"
+    b_tag="alpha"
+    [[ "$wt_base" == "issue-36" ]] && b_tag="beta"
     printf '{"status":"completed","summary":"并发完成 %s","blocked_reason":"","commit_message":"feat: concurrent %s","branch_name":"feat/concurrent-%s"}\n' \
-      "$wt_base" "$wt_base" "$wt_base" > "$out_file"
+      "$wt_base" "$wt_base" "$b_tag" > "$out_file"
     ;;
   qa-soft-self-check)
     mkdir -p qa
@@ -1198,5 +1200,37 @@ if grep -Fq 'ensure-pr 40 ' "$fixture/calls"; then
   fail '19b 超过硬上限被拦后不应创建 PR'
 fi
 grep -Fq '提交前硬规模门禁未通过' "$state_dir/sessions/issue-40/blocked.md" || fail '19b blocked.md 未记录硬规模门禁拦截原因'
+
+# 20. 解除 blocked 后自动清空旧 codex_session_id，且返工 prompt 裁剪评审中的非阻塞建议与历次评审折叠表
+printf 'complete' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+: > "$fixture/codex-args.log"
+cat > "$fixture/review-comment.md" <<'EOF'
+### Codex 独立评审报告
+#### 阻塞问题（Blocking Issues）
+- **[major]** `fix-core-check` · `src/app.py:10`
+  核心边界处理缺失。
+#### 非阻塞建议（Non-blocking Notes）
+- 历史风格建议噪音不应混入返工上下文。
+<details>
+<summary>历次评审记录（共 2 轮历史）</summary>
+| r1 | old-sha | request_changes | old-noise |
+</details>
+<!-- codex-review-meta:{"head_sha":"abc123","verdict":"request_changes","blocking_issues":[{"id":"fix-core-check","severity":"major","location":"src/app.py:10","verification":"核验核心边界"}]} -->
+EOF
+jq -n '[{number:40, title:"解除blocked与返工裁剪测试", body:"需求正文-40", url:"https://example.invalid/issues/40", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
+  > "$fixture/changes-issues.json"
+run_dev_loop codex 1
+if grep -Fq 'resume thread-abc-123' "$fixture/codex-args.log"; then
+  fail '20 解除 blocked 后不应续接过期会话 ID'
+fi
+grep -Fq '核心边界处理缺失' "$fixture/prompt-1.txt" || fail '20 返工 prompt 丢失了本轮阻塞项'
+if grep -Fq '历史风格建议噪音不应混入返工上下文' "$fixture/prompt-1.txt"; then
+  fail '20 返工 prompt 未裁剪非阻塞建议噪音'
+fi
+if grep -Fq 'old-noise' "$fixture/prompt-1.txt"; then
+  fail '20 返工 prompt 未裁剪历次评审历史折叠表'
+fi
+rm -f "$fixture/changes-issues.json" "$fixture/review-comment.md"
 
 printf 'issue loop tests passed\n'

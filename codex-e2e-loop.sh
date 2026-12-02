@@ -1298,12 +1298,11 @@ EOF
     fi
   fi
 
-  pr_diff_raw="$(gh_state get-pr-diff "$pr_num" 2>/dev/null || true)"
-  # 使用纯 Bash 切片截断，避免 set -o pipefail 下 printf | head 触发 SIGPIPE (141) 退出
-  pr_diff_snippet="${pr_diff_raw:0:MAX_DIFF_BYTES}"
-  if (( ${#pr_diff_raw} > MAX_DIFF_BYTES )); then
-    pr_diff_snippet="${pr_diff_snippet}"$'\n\n'"... (diff 已截断，可在当前工作区用 git diff origin/${base_branch}...HEAD 查看)"
+  pr_diff_stat="$("$GIT_BIN" -C "$e2e_wt" diff --stat "origin/${base_branch}...HEAD" 2>/dev/null || true)"
+  if [[ -z "$pr_diff_stat" ]]; then
+    pr_diff_stat="$("$GIT_BIN" -C "$e2e_wt" show --stat --format='' HEAD 2>/dev/null || true)"
   fi
+  pr_diff_stat="${pr_diff_stat:0:4000}"
 
   env_file_section=""
   if [[ -n "$E2E_ENV_FILE" && -f "$E2E_ENV_FILE" ]]; then
@@ -1344,10 +1343,11 @@ ${pr_body:-"(empty)"}
 ## 关联 Issue 要求
 ${issue_section}${env_file_section}${required_checks_section}${preflight_section}${failure_history_section}
 
-## PR Diff 摘录
-\`\`\`diff
-${pr_diff_snippet:-"(空 diff)"}
+## PR 变更文件摘要（按需查源码，省略全量 diff 摘录）
+\`\`\`text
+${pr_diff_stat:-"(无变更文件摘要)"}
 \`\`\`
+（完整候选代码已检出于当前只读工作目录 \`${e2e_wt}\`，E2E 优先聚焦上方 \`e2e_plan\` 与维护入口，如需查看具体实现请按需读取对应文件。）
 
 ## E2E 执行规则（务必遵守）
 1. 当前工作目录是 PR 最新提交（\`${head_sha}\`）的独立检出（\`${e2e_wt}\`）。**不要预设 E2E 必须在当前本机启动服务**；先阅读目标仓库的规范与验收入口文档（如 \`AGENTS.md\`、\`qa/README.md\`、\`docs/\`、\`README.md\` 等）以及上方外部环境说明，优先直接调用仓库既有或本 PR 已最小扩展好的维护中 QA action/spec；**对于一次性性能基准造数、单次故障/锁超时复现或仅服务于当前 Issue 的临时探针，直接在远端/本地临时目录运行一次性脚本并将脚本与原始输出归档到 \`${artifacts_dir}\`，不要把一次性验证逻辑退回 Dev 沉淀进仓库长期维护的 \`qa/\` 目录**；核心场景全部通过后若确需补测个别边界，**只运行独立轻量增量脚本，禁止把已通过的全量流程从头重跑**；向远端或隔离目录同步/解包候选源码时**保持 Git 原始文件权限（勿使用 \`umask 077\`）**，避免容器内非 root 进程无法读取挂载的初始化脚本。

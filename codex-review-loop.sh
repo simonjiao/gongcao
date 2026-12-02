@@ -925,19 +925,26 @@ EOF
   if [[ -z "$prev_e2e_comment" && -n "$issue_num" ]]; then
     prev_e2e_comment="$(gh_state get-comment issue "$issue_num" "$E2E_COMMENT_MARKER" 2>/dev/null || true)"
   fi
-  prev_e2e_snippet="${prev_e2e_comment:0:8000}"
   final_gate_comment="$(gh_state get-comment pr "$pr_num" "$FINAL_GATE_COMMENT_MARKER" 2>/dev/null || true)"
   final_gate_requires_e2e=0
   final_gate_e2e_section=""
   if [[ "$final_gate_comment" == *"<!-- codex-final-gate-require-e2e:${head_sha} -->"* ]]; then
     final_gate_requires_e2e=1
-    final_gate_e2e_section=$'\n\n'"## 终审复验交接"$'\n'"终审要求当前提交执行真实 E2E。请核对当前提交，若批准则交接必验场景并选择 run_e2e。"$'\n\n'"${final_gate_comment:0:8000}"
+    final_gate_e2e_section=$'\n\n'"## 终审复验交接"$'\n'"终审要求当前提交执行真实 E2E。请核对当前提交，若批准则交接必验场景并选择 run_e2e。"$'\n\n'"${final_gate_comment:0:4000}"
   fi
   e2e_handoff_section=""
   is_e2e_handoff=0
   if [[ -n "$active_e2e_handoff_token" ]] || [[ "$prev_e2e_comment" == *"<!-- codex-e2e-handoff:${head_sha}:"* ]]; then
     is_e2e_handoff=1
     e2e_handoff_section=$'\n\n'"## E2E 退回复审交接（请重点核对前置条件与 Issue 范围）"$'\n'"- 本轮由独立 E2E 验收退回复审（同一提交 \`${head_sha:0:10}\`）：E2E 指出上一轮某条必验项依赖候选版本尚未支持的能力。"$'\n'"- 请对照下方「最近一次 E2E 验收评论摘录」与原始 Issue 要求，做出明确裁定："$'\n'"  1. 若现有单测/组件测试已满足对应回归，且真实 E2E 只需保留候选版本支持的核心场景，请调整并收敛 \`e2e_checks\` 后直接 \`approve\`，交回 E2E 继续验收；"$'\n'"  2. 若确认必须实测该场景且仓库系统有可用准备路径，请给出明确可落地的 QA 准备方式（账号/权限/数据/预检/清理），输出 \`request_changes\` 交由 Dev 在同一 PR 补齐可复用 QA 资产；"$'\n'"  3. 若确需产品/Owner 授权或变更系统能力边界，请在 \`request_changes\` 中设 \`requires_human_decision: true\` 并写清待授权项。"
+  fi
+  prev_e2e_limit=1500
+  if (( is_e2e_handoff == 1 )) || [[ "$prior_e2e_has_pass" == "true" ]]; then
+    prev_e2e_limit=4000
+  fi
+  prev_e2e_snippet="${prev_e2e_comment:0:prev_e2e_limit}"
+  if (( ${#prev_e2e_comment} > prev_e2e_limit )); then
+    prev_e2e_snippet="${prev_e2e_snippet}"$'\n'"... (E2E 评论已截断以控制评审 context 体积)"
   fi
 
   # 读取既有 E2E 必验基线：若 Issue 正文未变更且非 E2E return_to_review 交接，宿主机将锁定既有 e2e_checks 防止把 E2E 故障现场倒灌为新前置条件
@@ -969,13 +976,6 @@ EOF
   review_prod_budget="$(parse_issue_prod_budget "${issue_body:-}")"
   review_qa_budget="$(parse_issue_qa_budget "${issue_body:-}")"
   review_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$review_diff_metrics_json" "$review_test_budget" "$review_prod_budget" "$review_qa_budget")"
-
-  pr_diff_raw="$(gh_state get-pr-diff "$pr_num" 2>/dev/null || true)"
-  # 使用纯 Bash 切片截断，避免 set -o pipefail 下 printf | head 触发 SIGPIPE (141) 退出
-  pr_diff_snippet="${pr_diff_raw:0:MAX_DIFF_BYTES}"
-  if (( ${#pr_diff_raw} > MAX_DIFF_BYTES )); then
-    pr_diff_snippet="${pr_diff_snippet}"$'\n\n'"... (diff 已截断，请在当前只读工作区使用 git diff origin/${base_branch}...HEAD 查看完整变更)"
-  fi
 
   # 若为第 2 轮及以上复审，自动带入上一轮的阻塞问题清单与本轮增量 diff 以约束复审收敛
   prev_review_section=""
@@ -1035,6 +1035,20 @@ EOF
     fi
   fi
 
+  pr_diff_section=""
+  if (( current_round >= 2 )) && [[ -n "$rereview_delta_section" ]]; then
+    pr_diff_stat="$("$GIT_BIN" -C "$review_wt" diff --stat "origin/${base_branch}...HEAD" 2>/dev/null || true)"
+    pr_diff_section="## PR 累计变更文件摘要（复审轮次精简 context）"$'\n'"\`\`\`text"$'\n'"${pr_diff_stat:-"(无变更文件摘要)"}"$'\n'"\`\`\`"$'\n'"（复审已在上文注入本轮增量 diff，此处省略全量 diff 摘录以控制 context 体积；如需核对完整上下文，请在当前只读工作区按需执行 \`git diff origin/${base_branch}...HEAD -- <path>\`。）"
+  else
+    pr_diff_raw="$(gh_state get-pr-diff "$pr_num" 2>/dev/null || true)"
+    # 使用纯 Bash 切片截断，避免 set -o pipefail 下 printf | head 触发 SIGPIPE (141) 退出
+    pr_diff_snippet="${pr_diff_raw:0:MAX_DIFF_BYTES}"
+    if (( ${#pr_diff_raw} > MAX_DIFF_BYTES )); then
+      pr_diff_snippet="${pr_diff_snippet}"$'\n\n'"... (diff 已截断，请在当前只读工作区使用 git diff origin/${base_branch}...HEAD 查看完整变更)"
+    fi
+    pr_diff_section="## PR Diff 摘录"$'\n'"\`\`\`diff"$'\n'"${pr_diff_snippet:-"(空 diff)"}"$'\n'"\`\`\`"
+  fi
+
   "$CAT_BIN" > "$prompt_file" <<EOF
 你是一名独立、严谨的代码评审者（Independent Reviewer）。请严格依据原始 Issue 要求，评审以下 Pull Request 的实际代码变更。
 
@@ -1069,10 +1083,7 @@ ${prior_e2e_delta_stat:-"(无或未关联)"}
 - 最近一次 E2E 验收评论摘录:
 ${prev_e2e_snippet:-"(无 E2E 验收评论)"}
 
-## PR Diff 摘录
-\`\`\`diff
-${pr_diff_snippet:-"(空 diff)"}
-\`\`\`
+${pr_diff_section}
 
 ## 评审准则（务必遵守）
 1. 当前工作目录是 PR 最新提交（\`${head_sha}\`）的只读检出，请按需阅读完整源文件、调用点与相关单元测试以核实证据，不要轻信 PR 描述中的自我声明。你当前运行在离线 \`read-only\` 沙箱中，网络与 \`gh\` CLI 访问已被有意禁用；所有 GitHub PR/Issue/E2E 快照已由宿主机脚本通过 \`gh-state.sh\` 注入本提示词，**禁止在沙箱内执行 \`gh\` 命令**，也不要在 \`non_blocking_notes\` 中抱怨或记录沙箱禁止 \`gh\` 访问。

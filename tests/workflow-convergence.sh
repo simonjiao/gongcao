@@ -346,6 +346,10 @@ grep -Fq '只对照上一轮 `verification` 已写明的关闭条件' "$fixture/
 grep -Fq '严禁把 QA 脚手架自身可靠性当成产品 PR 阻塞项或 E2E 场景' "$fixture/last-prompt" || fail '评审 prompt 缺少 QA 自身可靠性边界约束'
 grep -Fq '严禁把一次性验收代码沉淀为长期维护 `qa/` 代码' "$fixture/last-prompt" || fail '评审 prompt 缺少一次性验收代码隔离约束'
 grep -Fq '严禁在功能 PR 中派生「针对 QA 的单元测试（QA-of-QA）」' "$fixture/last-prompt" || fail '评审 prompt 缺少禁止 QA 自身单测扩散约束'
+grep -Fq '## PR 累计变更文件摘要（复审轮次精简 context）' "$fixture/last-prompt" || fail '复审 prompt 未切换为精简文件摘要'
+if grep -Fq '## PR Diff 摘录' "$fixture/last-prompt"; then
+  fail '复审 prompt 仍注入了重复全量 PR Diff 摘录'
+fi
 jq -e '."capture-normalization".review_keys | length == 3' "$state_dir/reviews/pr-7/blocker-history.json" >/dev/null \
   || fail '跨周期根因轮次累计错误'
 
@@ -995,6 +999,10 @@ E2E_ROOT="$fixture/e2e-viewer-not-run" run_loop e2e
 assert_calls "$before_nr_pass" 'set-state pr 7 e2e-passed'
 assert_calls "$((before_nr_blk + 1))" 'set-state pr 7 blocked'
 grep -Fq '严禁为了把一次性性能造数、临时故障探针或 QA 脚手架自身容错/恢复逻辑固化到仓库' "$fixture/last-prompt" || fail 'E2E 提示词缺少禁止将一次性探针/QA容错退回 Dev 固化到仓库的约束'
+grep -Fq '## PR 变更文件摘要（按需查源码，省略全量 diff 摘录）' "$fixture/last-prompt" || fail 'E2E 提示词未裁剪全量 PR Diff 摘录'
+if grep -Fq '## PR Diff 摘录' "$fixture/last-prompt"; then
+  fail 'E2E 提示词仍注入了全量 PR Diff 摘录'
+fi
 grep -Fq 'QA_FIXTURE_MODE=viewer qa/e2e.py run --with-viewer' "$fixture/last-prompt" || fail 'E2E 运行入口缺少场景启动参数'
 grep -Fq 'QA_FIXTURE_MODE=viewer qa/e2e.py preflight --with-viewer' "$fixture/last-prompt" || fail 'E2E 预检缺少场景启动参数'
 
