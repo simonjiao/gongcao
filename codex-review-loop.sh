@@ -65,7 +65,7 @@ E2E_EVIDENCE_BRANCH="${E2E_EVIDENCE_BRANCH:-qa/e2e-evidence}"
 ALLOW_SKIP_E2E="${ALLOW_SKIP_E2E:-1}"     # 1=评审确认免 E2E 或已有祖先提交 E2E 通过时直接转 agy:e2e-skipped -> final-gate；0=一律转 agy:approved
 CODEX_MODEL="${CODEX_MODEL:-gpt-6.2-sol}" # 默认使用 GPT-6.2-Sol
 CODEX_REASONING_EFFORT="${CODEX_REASONING_EFFORT:-xhigh}" # 默认推理强度 xhigh
-CODEX_REREVIEW_REASONING_EFFORT="${CODEX_REREVIEW_REASONING_EFFORT:-medium}" # 第 2 轮及以上复审推理强度（避免 xhigh 过度深挖次生边界）
+CODEX_REREVIEW_REASONING_EFFORT="${CODEX_REREVIEW_REASONING_EFFORT:-high}" # 第 2 轮及以上复审推理强度（high 兼顾收敛速度与 E2E 前置缺陷拦截，减少 E2E 后被终审打回）
 CODEX_SANDBOX="${CODEX_SANDBOX:-read-only}"
 CODEX_TIMEOUT="${CODEX_TIMEOUT:-15m}"    # 单次 codex 评审超时上限，防止进程卡死
 MAX_DIFF_BYTES="${MAX_DIFF_BYTES:-60000}" # 嵌入 prompt 的 diff 最大字节数（超长截断，Codex 可在 worktree 中查完整 diff）
@@ -1102,7 +1102,7 @@ ${pr_diff_section}
 3.1 **E2E 路由裁定（\`e2e_decision\` 与 \`e2e_decision_reason\`）**（当 \`verdict == "request_changes"\` 时固定输出 \`run_e2e\`；当 \`verdict == "approve"\` 且开启 \`ALLOW_SKIP_E2E=1\` 时决定是否跳过 E2E 直达终审）：
    - \`run_e2e\`（默认保守选项）：涉及运行时代码/接口/数据库/前端交互/运行配置改动，且尚未针对当前运行时行为完成 E2E 验收（或上次 E2E 通过后的新改动影响了运行时行为）。
    - \`skip_not_needed\`：本次整个 PR 仅改动文档（\`docs/\`、\`*.md\`）、注释、纯单元测试、静态检查/格式化或构建元数据，完全不改变运行时行为，或原始 Issue 明确说明无需 E2E。
-   - \`skip_already_passed\`：本 PR 或关联 Issue **已经通过过 E2E 验收**（\`has_pass=true\` 且 \`is_ancestor=true\`），且自已通过 E2E 的提交（\`${prior_e2e_sha:-(无)}\`）之后无新增改动或增量改动全部为非运行时改动（文档、单测、命名整理、注释等），不破坏既有 E2E 结论，可直接进入 \`final-gate\` 避免重复 E2E。
+   - \`skip_already_passed\`：本 PR 或关联 Issue **已经通过过 E2E 验收**（\`has_pass=true\` 且 \`is_ancestor=true\`），且满足以下任一条件时可直接进入 \`final-gate\` 避免重复 E2E：① 自已通过 E2E 的提交（\`${prior_e2e_sha:-(无)}\`）之后无新增改动或增量改动全部为非运行时改动（文档、单测、命名整理、注释等）；或 ② Issue 正文中存在 **Owner 明确授权免重跑全量 E2E 的窄范围局部修订**，且本次增量严格落在该授权范围内并通过完整内部单测，不破坏既有 E2E 结论。
 4. **严格区分阻塞项与范围外建议（务实分级，禁止范围蔓延）**：
    - 仅将「违反原始 Issue 明确验收标准、真实运行崩溃（如空指针 / \`TypeError\`）、本次改动引入的真实数据正确性/安全回归、缺少关键内部单测、或对照上方宿主机实测变更规模与 PR 验证覆盖表存在明显的**重复/低价值测试膨胀、无正当理由超出生产/测试/QA 规模估算、为单一功能平行重造仓库既有机制、把一次性验收探针/造数沉淀为长期 \`qa/\` 代码、在功能 PR 中夹带通用 QA 运行时底座改造或新增非必要 QA 自身单测（\`qa/test_*\`）**」列入 \`blocking_issues\` 并返回 \`request_changes\`（指明应复用收拢或精简拆出的具体文件与范围）。
    - **首轮复用核查与缺陷优先（禁止因超规模提前早退）**：**安全、数据正确性、并发与状态机缺陷的优先级永远高于规模/复用**。当生产代码或测试/QA 增量超出 Issue 参考上限，或宿主机实测「最大新增文件」中出现体量较大的 \`[新建]\` 文件时，首轮评审应核查仓库是否已有同类模块/生命周期/夹具可复用扩展，发现平行重造时在首轮即以单一根因要求收拢复用；但**严禁在发现超规模或平行重造后就提前结束评审或略过其余文件**——diff 摘录被截断时必须在只读工作区用 \`git diff\` 覆盖全部变更文件，并在同一轮把所有真实功能/安全/数据缺陷与复用收拢项一并报出。

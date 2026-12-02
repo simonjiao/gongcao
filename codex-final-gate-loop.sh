@@ -1802,7 +1802,7 @@ ${pr_diff_snippet:-"(空 diff)"}
    - 当入场模式为 \`agy:e2e-passed\` 时：核对 \`manifest.tested_sha == ${head_sha}\`（或由本终审刚就地消解机械冲突生成了合并提交，允许 \`head_sha^1 == manifest.tested_sha\`）；若不一致，说明最新代码未经 E2E 复验，输出 \`require_e2e\` 或拒绝 \`merge\`。
    - 当入场模式为 \`agy:e2e-skipped\` 且评审签核匹配（\`${review_skip_valid} == 1\`）时：
      - 若为 \`skip_not_needed\`：复核整个 PR diff 确实全部为非运行时改动（文档、注释、纯单元测试、静态配置/元数据等）；若确认属实，**不要因为缺少 QA 证据归档而阻止合入**，可直接放行 \`merge\`；若发现包含影响运行时行为的代码改动，必须输出 \`verdict: "require_e2e"\`（将直接转 \`agy:approved\` 进入 E2E，无需打回开发）。
-     - 若为 \`skip_already_passed\`：复核先前的 E2E 归档（\`${ev_tested_sha:-(缺失)}\`）结论为 \`pass\`、属于当前提交的祖先，且增量改动（\`${ev_tested_sha:0:10}..${head_sha:0:10}\`）确实不破坏既有 E2E 结论；若确认属实，可直接放行 \`merge\`；若增量改动影响了运行时行为需重新 E2E，必须输出 \`verdict: "require_e2e"\`。
+     - 若为 \`skip_already_passed\`：复核先前的 E2E 归档（\`${ev_tested_sha:-(缺失)}\`）结论为 \`pass\`、属于当前提交的祖先，且增量改动（\`${ev_tested_sha:0:10}..${head_sha:0:10}\`）为非运行时改动**或严格落在 Issue 正文 Owner 明确授权免重跑 E2E 的窄范围修订内并通过完整单测**，不破坏既有 E2E 结论；若确认属实，可直接放行 \`merge\`；若超出上述范围且影响了运行时行为需重新 E2E，必须输出 \`verdict: "require_e2e"\`。
 2. **核对 Issue 与 QA 证据/免测闭环**：按需检查 \`${ev_entry_dir}\` 中的真实日志与报告（\`skip_not_needed\` 除外），确认 Issue 核心验收标准均有真实代码与验收闭环，且证据目录无敏感凭据泄漏、无未清理临时文件。
 3. **核对合并冲突风险并裁定合并方式（\`merge_method\`）**：
    - 若 \`origin/${base_branch}\` 已有新提交（\`behind > 0\`）且与本 PR **修改了重叠文件或关联接口**，务必通过只读 \`git diff\` / \`git log\` 评估是否存在**语义冲突风险**（即便 Git 自动合并不报错，逻辑上也可能互相破坏）；若存在语义冲突风险或主干变更需要重新 E2E 回归，必须输出 \`request_changes\` 要求先同步主干再验证，不得盲目合入。
@@ -1813,7 +1813,7 @@ ${pr_diff_snippet:-"(空 diff)"}
 4. **终审授权边界与务实原则（严禁流程性误拦截）**：
    - **严禁以 PR 为 Draft 状态阻止合入**：本流水线开发阶段固定创建 Draft PR，终审判定 \`merge\` 后由宿主机脚本自动解除 Draft 并执行合并。
    - **严禁以“缺少 Owner 人工二次确认/授权”阻止合入**：当 \`AUTO_MERGE=1\` 时，仓库 Owner 已将满足技术与验收标准后的最终合入决策权正式授权给本 \`final-gate\`。Issue 模板或完成标准中常见的常规措辞（如“保留 Owner 合入决定”、“由 Owner 决定是否合入”、“等待人工合并”等）均视为由本 \`final-gate\` 代行把关，**不得**因此输出 \`blocked\` 或 \`request_changes\`（仅在 PR/Issue 明确出现紧急暂停指令如 \`DO NOT MERGE\` / \`HOLD\` / \`暂勿合入\` 时才拦截）。
-   - **严禁以未改动文件的既有缺陷或脱离 Issue 范围的极端假想反例阻塞已通过 Review+E2E 的 PR**：本 PR 已通过独立代码评审与真实引擎 E2E 验收；\`final-gate\` 只因「违反原始 Issue 明确验收标准、本次 PR 改动直接引入的真实回归/崩溃、SHA 未对齐、缺少真实 QA 证据、敏感信息泄漏、真实/高风险合并冲突、或 CI 失败」才拒绝 \`merge\`。对于 PR 未修改文件的既有历史行为、或未经实测复现的极罕见理论边界（例如奇异反斜杠表名、毫秒级 TOCTOU 竞态等），**一律归入 \`non_blocking_notes\` 作为后续独立跟进建议，绝不得列为 \`blocking_issues\` 打回 \`request_changes\`**。
+   - **严禁以未改动文件的既有缺陷、脱离 Issue 范围的极端假想反例或非主链路边缘交互阻塞已通过 Review+E2E 的 PR**：本 PR 已通过独立代码评审与真实引擎 E2E 验收；\`final-gate\` 只因「违反原始 Issue 核心主链路验收标准、本次 PR 改动直接引入的真实崩溃/数据损坏/安全或权限越权回归、SHA 未对齐、缺少真实 QA 证据、敏感信息泄漏、真实/高风险合并冲突、或 CI 失败」才拒绝 \`merge\`。对于 PR 未修改文件的既有历史行为、未经实测复现的极罕见理论边界（例如奇异反斜杠表名、毫秒级 TOCTOU 竞态等），以及**不破坏已实机验证核心主链路的二阶边缘 UI 交互细节（如对已处于激活态的当前页签重复点击、可选手册示例文案、键盘焦点微调）**，**一律归入 \`non_blocking_notes\` 或在 \`verdict == "merge"\` 时通过 \`follow_up_issues\` 合并后独立建单跟进，绝不得列为 \`blocking_issues\` 打回 \`request_changes\` 作废已通过的整轮 E2E**。
    - 仅当存在上述明确阻塞项时拒绝 \`merge\`：
      - 本 PR 实际上仍需真实 E2E 验收/复验（例如 \`agy:e2e-skipped\` 误判或 SHA 未覆盖运行时变更） -> 输出 \`require_e2e\`（当前提交已获评审签核时交 E2E，否则先回 Review）；
      - 可通过修改代码/同步主干/补充测试解决的问题 -> 输出 \`request_changes\`；
