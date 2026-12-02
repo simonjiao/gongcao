@@ -910,6 +910,27 @@ assert_calls "$before_pf_e2e" codex-e2e
 assert_calls "$((before_pf_rev + 1))" 'set-state pr 7 in-review'
 grep -Fq "<!-- codex-e2e-handoff:${MOCK_SHA}:" "$fixture/e2e-comment" || fail '预检 exit 11 未写入 E2E 退回复审交接标记'
 
+# 16b. 宿主机预构建钩子（exit 0 注入产物摘要并跑 codex-e2e；exit 10 零 Token 退回 Dev；exit 20 跳过交由 Codex）
+prep_ok_e2e="$fixture/e2e-prep-ok"
+before_prep_e2e="$(grep -Fxc -- codex-e2e "$fixture/calls" || true)"
+E2E_ROOT="$prep_ok_e2e" E2E_PREPARE_CMD='echo "candidate_cache=/cache/abc"; echo "preflight=PASS"' run_loop e2e
+assert_calls "$((before_prep_e2e + 1))" codex-e2e
+grep -Fq 'candidate_cache=/cache/abc' "$prep_ok_e2e"/pr-7/prompt-*.md || fail '预构建 exit 0 摘要未注入 E2E prompt'
+grep -Fq '宿主机预构建与同 SHA 制品准备结果' "$prep_ok_e2e"/pr-7/prompt-*.md || fail 'E2E prompt 缺少预构建结果标题'
+
+prep_dev_e2e="$fixture/e2e-prep-dev"
+before_prep_cr="$(grep -Fxc -- 'set-state pr 7 changes-requested' "$fixture/calls" || true)"
+E2E_ROOT="$prep_dev_e2e" E2E_PREPARE_CMD='echo "maven verify failed"; exit 10' run_loop e2e
+assert_calls "$((before_prep_e2e + 1))" codex-e2e
+assert_calls "$((before_prep_cr + 1))" 'set-state pr 7 changes-requested'
+grep -Fq 'prepare-return_to_dev' "$fixture/e2e-comment" || fail '预构建 exit 10 未写入 prepare-return_to_dev'
+jq -e '.failure_stage == "prepare-build" and .reproducible_in_dev_sandbox == true' "$prep_dev_e2e"/pr-7/result-*.json >/dev/null || fail '预构建 exit 10 result 字段不符'
+
+prep_skip_e2e="$fixture/e2e-prep-skip"
+E2E_ROOT="$prep_skip_e2e" E2E_PREPARE_CMD='echo "skip prebuild for docs-only"; exit 20' run_loop e2e
+assert_calls "$((before_prep_e2e + 2))" codex-e2e
+grep -Fq 'skip prebuild for docs-only' "$prep_skip_e2e"/pr-7/prompt-*.md || fail '预构建 exit 20 跳过说明未注入 E2E prompt'
+
 # 资源清理失败保留 cleanup_failed 租约，并阻止下一次叠加启动 codex-e2e
 lease_e2e="$fixture/e2e-lease"
 before_lease_e2e="$(grep -Fxc -- codex-e2e "$fixture/calls" || true)"

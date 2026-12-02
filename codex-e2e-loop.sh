@@ -36,6 +36,7 @@ DATE_BIN="$(resolve_bin date)"
 SLEEP_BIN="$(resolve_bin sleep)"
 CAT_BIN="$(resolve_bin cat)"
 HEAD_BIN="$(resolve_bin head)"
+TAIL_BIN="$(resolve_bin tail)"
 CP_BIN="$(resolve_bin cp)"
 MV_BIN="$(resolve_bin mv)"
 RM_BIN="$(resolve_bin rm)"
@@ -80,6 +81,8 @@ MAX_TOTAL_E2E_ROUNDS="${MAX_TOTAL_E2E_ROUNDS:-6}" # 单 PR 生命周期硬性总
 MAX_E2E_CRASH_RETRIES="${MAX_E2E_CRASH_RETRIES:-2}" # 同 PR+SHA 连续异常退出重试上限，超过则切 blocked 防止无限叠实例
 E2E_RETRY_ON_TIMEOUT="${E2E_RETRY_ON_TIMEOUT:-0}"   # 超时（exit=124/137）是否自动重试（默认 0=不重试，超时后清理现场并立刻切 blocked）
 E2E_PREFLIGHT_CMD="${E2E_PREFLIGHT_CMD:-}" # 可选：拉起 Codex 前执行的宿主机轻量预检命令（0=通过, 10=return_to_dev, 11=return_to_review, 其他=blocked）
+E2E_PREPARE_CMD="${E2E_PREPARE_CMD:-}"     # 可选：预检通过后、启动 Codex E2E 前执行的宿主机预构建/制品准备命令（独立计时不挤占 CODEX_TIMEOUT；0=就绪并注入摘要, 20=跳过交由 Codex 处理, 10=构建失败退回 Dev, 其他=blocked）
+E2E_PREPARE_TIMEOUT="${E2E_PREPARE_TIMEOUT:-20m}" # 宿主机预构建钩子超时上限
 E2E_ON_CRASH_CLEANUP_CMD="${E2E_ON_CRASH_CLEANUP_CMD:-}" # 历史兼容：同 E2E_CLEANUP_CMD
 E2E_CLEANUP_CMD="${E2E_CLEANUP_CMD:-$E2E_ON_CRASH_CLEANUP_CMD}" # 可选：宿主机幂等资源清理命令（正常结束、崩溃超时、重启恢复与 stop 时触发）
 AUTO_REQUEUE_ISSUE="${AUTO_REQUEUE_ISSUE:-1}" # E2E 代码缺陷 fail 时是否将关联 Issue 切为 changes-requested
@@ -139,6 +142,9 @@ fi
 if [[ -z "$E2E_PREFLIGHT_CMD" && -x "${GONGCAO_HOME}/e2e/${REPO_SLUG}.preflight.sh" ]]; then
   E2E_PREFLIGHT_CMD="${GONGCAO_HOME}/e2e/${REPO_SLUG}.preflight.sh"
 fi
+if [[ -z "$E2E_PREPARE_CMD" && -x "${GONGCAO_HOME}/e2e/${REPO_SLUG}.prepare.sh" ]]; then
+  E2E_PREPARE_CMD="${GONGCAO_HOME}/e2e/${REPO_SLUG}.prepare.sh"
+fi
 if [[ -z "$E2E_CLEANUP_CMD" && -x "${GONGCAO_HOME}/e2e/${REPO_SLUG}.cleanup.sh" ]]; then
   E2E_CLEANUP_CMD="${GONGCAO_HOME}/e2e/${REPO_SLUG}.cleanup.sh"
 fi
@@ -165,7 +171,8 @@ printf '  工作主目录 : %s\n' "$GONGCAO_HOME"
 printf '  主仓库目录 : %s\n' "$REPO_ROOT"
 printf '  E2E 档案根 : %s\n' "$E2E_ROOT"
 printf '  E2E 环境档 : %s\n' "${E2E_ENV_FILE:-(按仓库自身文档)}"
-printf '  宿主机钩子 : preflight=%s | cleanup=%s\n' "${E2E_PREFLIGHT_CMD:-(无)}" "${E2E_CLEANUP_CMD:-(无)}"
+printf '  宿主机钩子 : preflight=%s | prepare=%s (%s) | cleanup=%s\n' \
+  "${E2E_PREFLIGHT_CMD:-(无)}" "${E2E_PREPARE_CMD:-(无)}" "$E2E_PREPARE_TIMEOUT" "${E2E_CLEANUP_CMD:-(无)}"
 printf '  证据归档   : %s (branch=%s, max=%sMB)\n' "$PUBLISH_EVIDENCE" "$E2E_EVIDENCE_BRANCH" "$MAX_EVIDENCE_FILE_MB"
 printf '  监听标签   : %s (MAX_E2E_ROUNDS=%s, MAX_REPEAT_E2E_STAGE=%s, MAX_TOTAL_E2E_ROUNDS=%s, MAX_E2E_CRASH_RETRIES=%s, E2E_RETRY_ON_TIMEOUT=%s, AUTO_REQUEUE_ISSUE=%s, DRY_RUN=%s)\n' \
   "$E2E_TARGET_LABEL" "$MAX_E2E_ROUNDS" "$MAX_REPEAT_E2E_STAGE" "$MAX_TOTAL_E2E_ROUNDS" "$MAX_E2E_CRASH_RETRIES" "$E2E_RETRY_ON_TIMEOUT" "$AUTO_REQUEUE_ISSUE" "$DRY_RUN"
@@ -1227,6 +1234,7 @@ EOF
   preflight_short_circuited="${preflight_short_circuited:-0}"
   cleanup_ok="${cleanup_ok:-true}"
   preflight_section=""
+  prepare_section=""
   e2e_wt=""
   if (( preflight_short_circuited == 0 )); then
     if ! e2e_wt="$(prepare_e2e_worktree "$pr_num" "$head_branch" "$head_sha")"; then
@@ -1296,6 +1304,78 @@ EOF
         preflight_short_circuited=1
       fi
     fi
+
+    # 若配置了宿主机预构建/制品准备钩子，在进入 Codex E2E 超时窗口前确定性同步源码并构建/复用同 SHA 制品缓存
+    if (( preflight_short_circuited == 0 )) && [[ -n "$E2E_PREPARE_CMD" ]]; then
+      prepare_out="${artifacts_dir}/prepare.log"
+      : > "$prepare_out"
+      prepare_start_sec=$SECONDS
+      printf '[%s] 执行宿主机 E2E 预构建钩子 PR #%s (sha=%s, timeout=%s)...\n' \
+        "$("$DATE_BIN" '+%F %T')" "$pr_num" "${head_sha:0:10}" "$E2E_PREPARE_TIMEOUT"
+      prepare_rc=0
+      PR_NUM="$pr_num" ISSUE_NUM="$issue_num" HEAD_SHA="$head_sha" \
+        HEAD_BRANCH="$head_branch" BASE_BRANCH="$base_branch" \
+        E2E_INSTANCE_ID="gongcao-pr-${pr_num}" E2E_WT="$e2e_wt" \
+        E2E_PLAN_FILE="$plan_file" PREPARE_OUT="$prepare_out" \
+        ARTIFACTS_DIR="$artifacts_dir" \
+        "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$E2E_PREPARE_TIMEOUT" \
+        bash -lc "$E2E_PREPARE_CMD" >>"$prepare_out" 2>&1 || prepare_rc=$?
+      prepare_elapsed=$((SECONDS - prepare_start_sec))
+      prepare_snippet="$("$TAIL_BIN" -c 4000 "$prepare_out" 2>/dev/null || true)"
+      if (( prepare_rc == 0 )); then
+        printf '[%s] 宿主机 E2E 预构建完成 PR #%s (%ds)，进入 Codex 验收...\n' \
+          "$("$DATE_BIN" '+%F %T')" "$pr_num" "$prepare_elapsed"
+        if [[ -n "$prepare_snippet" ]]; then
+          prepare_section=$'\n\n'"## 宿主机预构建与同 SHA 制品准备结果（已就绪，可直接复用，勿重复全量构建）"$'\n''```text'$'\n'"${prepare_snippet}"$'\n''```'
+        fi
+      elif (( prepare_rc == 20 )); then
+        printf '[%s] 宿主机 E2E 预构建钩子跳过 PR #%s (%ds)，交由 Codex 按常规流程准备...\n' \
+          "$("$DATE_BIN" '+%F %T')" "$pr_num" "$prepare_elapsed"
+        if [[ -n "$prepare_snippet" ]]; then
+          prepare_section=$'\n\n'"## 宿主机预构建钩子说明（已跳过）"$'\n''```text'$'\n'"${prepare_snippet}"$'\n''```'
+        fi
+      else
+        printf '[%s] 宿主机 E2E 预构建失败 PR #%s (exit=%d, %ds)，零 Token 短路...\n' \
+          "$("$DATE_BIN" '+%F %T')" "$pr_num" "$prepare_rc" "$prepare_elapsed" >&2
+        prepare_verdict="blocked"
+        prepare_title="宿主机 E2E 预构建失败（环境或超时异常）"
+        prepare_repro="宿主机执行预构建钩子 E2E_PREPARE_CMD（exit=${prepare_rc}, timeout=${E2E_PREPARE_TIMEOUT}, elapsed=${prepare_elapsed}s）"
+        prepare_expected="宿主机预构建与同 SHA 制品准备成功（exit=0）后进入 Codex E2E 验收"
+        prepare_reproducible="false"
+        if (( prepare_rc == 10 )); then
+          prepare_verdict="return_to_dev"
+          prepare_title="宿主机 E2E 预构建/容器 CI 编译或测试失败"
+          prepare_expected="修复导致同 SHA 容器 CI / 制品构建失败的代码或测试问题，使预构建通过"
+          prepare_reproducible="true"
+        fi
+        "$JQ_BIN" -n \
+          --arg verdict "$prepare_verdict" \
+          --arg title "$prepare_title" \
+          --arg repro "$prepare_repro" \
+          --arg obs "${prepare_snippet:-(无预构建输出)}" \
+          --arg exp "$prepare_expected" \
+          --arg rep "$prepare_reproducible" \
+          '{
+            verdict: $verdict,
+            summary: ($title + "（宿主机预构建零 Token 短路，未消耗 Codex E2E 验收窗口）。"),
+            environment: "宿主机 E2E 预构建钩子",
+            failure_stage: "prepare-build",
+            reproducible_in_dev_sandbox: ($rep == "true"),
+            scenarios: [],
+            failure_details: [{
+              id: ("prepare-" + $verdict),
+              title: $title,
+              reproduction: $repro,
+              observed: $obs,
+              expected: $exp,
+              closure_criteria: $exp
+            }],
+            evidence_paths: ["prepare.log"],
+            remaining_risks: []
+          }' > "$result_file"
+        preflight_short_circuited=1
+      fi
+    fi
   fi
 
   pr_diff_stat="$("$GIT_BIN" -C "$e2e_wt" diff --stat "origin/${base_branch}...HEAD" 2>/dev/null || true)"
@@ -1341,7 +1421,7 @@ EOF
 ${pr_body:-"(empty)"}
 
 ## 关联 Issue 要求
-${issue_section}${env_file_section}${required_checks_section}${preflight_section}${failure_history_section}
+${issue_section}${env_file_section}${required_checks_section}${preflight_section}${prepare_section}${failure_history_section}
 
 ## PR 变更文件摘要（按需查源码，省略全量 diff 摘录）
 \`\`\`text
