@@ -95,6 +95,7 @@ DATE_BIN="$(resolve_bin date)"
 SLEEP_BIN="$(resolve_bin sleep)"
 TEE_BIN="$(resolve_bin tee)"
 CAT_BIN="$(resolve_bin cat)"
+HEAD_BIN="$(resolve_bin head)"
 FLOCK_BIN="$(resolve_bin flock)"
 RM_BIN="$(resolve_bin rm)"
 MV_BIN="$(resolve_bin mv)"
@@ -147,6 +148,7 @@ MAX_EVIDENCE_RETRIES="${MAX_EVIDENCE_RETRIES:-1}" # 返工缺少逐项阻塞关�
 MAX_SHRINK_RETRIES="${MAX_SHRINK_RETRIES:-1}"   # 改动超出参考预算或 QA 默认自查阈值时触发一次同会话去重/复用自查的次数上限
 HARD_SIZE_MULTIPLIER_PCT="${HARD_SIZE_MULTIPLIER_PCT:-150}" # Issue 显式预算的硬上限倍率百分比（默认 150=1.5x；0 关闭硬拦）
 MAX_HARD_SHRINK_RETRIES="${MAX_HARD_SHRINK_RETRIES:-1}"     # 超过显式预算硬上限时续接原会话按精确缺口压缩的重试次数上限（仍超则转 blocked 拒建 PR）
+MAX_WORKTREE_RETRIES="${MAX_WORKTREE_RETRIES:-3}"           # 连续准备 worktree 失败次数上限（达到后带 git 诊断转 blocked，防止 60s 无限空转）
 MAX_QUOTA_RETRIES="${MAX_QUOTA_RETRIES:-6}"     # 触发 429/RESOURCE_EXHAUSTED 配额限流或可重试 API 报错时的自动等待重试次数上限
 QUOTA_RETRY_BUFFER_SEC="${QUOTA_RETRY_BUFFER_SEC:-15}" # 配额重置倒计时额外缓冲秒数
 QUOTA_DEFAULT_WAIT_SEC="${QUOTA_DEFAULT_WAIT_SEC:-120}" # 未解析出 Resets in 时的默认冷却等待秒数
@@ -604,6 +606,7 @@ ensure_worktree() {
   local issue_num="$1"
   local branch="$2"
   local base_ref="$3"
+  local err_file="${4:-}"
   local wt_dir="${WORKTREE_ROOT}/issue-${issue_num}"
 
   # 使用文件锁保护主仓库 fetch/worktree 操作，防止与 review/e2e/cleanup 循环并发冲突
@@ -616,12 +619,34 @@ ensure_worktree() {
     fi
 
     if [[ ! -e "${wt_dir}/.git" ]]; then
+      local wt_rc=0
+      if [[ -n "$err_file" ]]; then
+        : > "$err_file"
+      fi
       if "$GIT_BIN" -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/${branch}"; then
-        "$GIT_BIN" -C "$REPO_ROOT" worktree add "$wt_dir" "$branch" >&2
+        if [[ -n "$err_file" ]]; then
+          "$GIT_BIN" -C "$REPO_ROOT" worktree add "$wt_dir" "$branch" 2>"$err_file" >&2 || wt_rc=$?
+        else
+          "$GIT_BIN" -C "$REPO_ROOT" worktree add "$wt_dir" "$branch" >&2 || wt_rc=$?
+        fi
       elif "$GIT_BIN" -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/origin/${branch}"; then
-        "$GIT_BIN" -C "$REPO_ROOT" worktree add --track -b "$branch" "$wt_dir" "origin/${branch}" >&2
+        if [[ -n "$err_file" ]]; then
+          "$GIT_BIN" -C "$REPO_ROOT" worktree add --track -b "$branch" "$wt_dir" "origin/${branch}" 2>"$err_file" >&2 || wt_rc=$?
+        else
+          "$GIT_BIN" -C "$REPO_ROOT" worktree add --track -b "$branch" "$wt_dir" "origin/${branch}" >&2 || wt_rc=$?
+        fi
       else
-        "$GIT_BIN" -C "$REPO_ROOT" worktree add -b "$branch" "$wt_dir" "$base_ref" >&2
+        if [[ -n "$err_file" ]]; then
+          "$GIT_BIN" -C "$REPO_ROOT" worktree add -b "$branch" "$wt_dir" "$base_ref" 2>"$err_file" >&2 || wt_rc=$?
+        else
+          "$GIT_BIN" -C "$REPO_ROOT" worktree add -b "$branch" "$wt_dir" "$base_ref" >&2 || wt_rc=$?
+        fi
+      fi
+      if (( wt_rc != 0 )); then
+        if [[ -n "$err_file" && -s "$err_file" ]]; then
+          "$CAT_BIN" "$err_file" >&2
+        fi
+        exit "$wt_rc"
       fi
     fi
   ) 9>"$REPO_GIT_LOCK" || return 1
@@ -2181,13 +2206,59 @@ while true; do
   pr_base_branch="$(strip_origin_prefix "$base_ref")"
 
   printf '[%s] 准备 Issue #%s 的独立 worktree (base=%s, branch=%s)...\n' "$("$DATE_BIN" '+%F %T')" "$number" "$base_ref" "$branch"
-  if ! wt_dir="$(ensure_worktree "$number" "$branch" "$base_ref")"; then
+  wt_prep_fail_file="${session_dir}/worktree-prep-failures.txt"
+  wt_prep_err_file="${session_dir}/worktree-prep-err-${run_ts}.log"
+  if ! wt_dir="$(ensure_worktree "$number" "$branch" "$base_ref" "$wt_prep_err_file")"; then
+    wt_fail_cnt=0
+    if [[ -s "$wt_prep_fail_file" ]]; then
+      IFS= read -r _raw_wt_fail < "$wt_prep_fail_file" || true
+      [[ "$_raw_wt_fail" =~ ^[0-9]+$ ]] && wt_fail_cnt="$_raw_wt_fail"
+    fi
+    wt_fail_cnt=$((wt_fail_cnt + 1))
+    printf '%d\n' "$wt_fail_cnt" > "$wt_prep_fail_file"
+    wt_err_diag=""
+    if [[ -s "$wt_prep_err_file" ]]; then
+      wt_err_diag="$("$HEAD_BIN" -c 1000 "$wt_prep_err_file" 2>/dev/null || true)"
+    fi
+    max_wt_retries=3
+    [[ "$MAX_WORKTREE_RETRIES" =~ ^[0-9]+$ ]] && (( MAX_WORKTREE_RETRIES > 0 )) && max_wt_retries="$MAX_WORKTREE_RETRIES"
+    if (( wt_fail_cnt >= max_wt_retries )); then
+      wt_block_msg="宿主机连续 ${wt_fail_cnt} 次准备独立 worktree 失败（branch=\`${branch}\`），已暂停自动开发以避免无限空转："
+      if [[ -n "$wt_err_diag" ]]; then
+        wt_block_msg+=$'\n\n'"\`\`\`text"$'\n'"${wt_err_diag}"$'\n'"\`\`\`"
+      fi
+      printf '%s\n' "$wt_block_msg" > "$blocked_file"
+      printf '[%s] 错误：Issue #%s 连续 %d/%d 次准备 worktree 失败，自动切为 %sblocked。\n' \
+        "$("$DATE_BIN" '+%F %T')" "$number" "$wt_fail_cnt" "$max_wt_retries" "$LABEL_PREFIX" >&2
+      existing_pr_url=""
+      if [[ "$GH_SYNC_ENABLED" == "1" ]]; then
+        existing_pr_lookup="$(gh_state find-pr "$branch" 2>/dev/null || true)"
+        existing_pr_num="${existing_pr_lookup%%$'\t'*}"
+        existing_pr_url="${existing_pr_lookup#*$'\t'}"
+        post_status_comment issue "$number" "blocked" "$branch" "" "$existing_pr_url" "$wt_block_msg"
+        gh_state set-state issue "$number" blocked || true
+        if [[ -n "$existing_pr_num" ]]; then
+          post_status_comment pr "$existing_pr_num" "blocked" "$branch" "" "$existing_pr_url" "$wt_block_msg"
+          gh_state set-state pr "$existing_pr_num" blocked || true
+        fi
+      fi
+      finish_iso="$("$DATE_BIN" --iso-8601=seconds)"
+      write_session_meta "$meta_file" "$number" "$title" "$url" "$state" "$labels" \
+        "$branch" "$wt_dir_expected" "" "${existing_pr_url:-}" "blocked" "$finish_iso"
+      printf '[%s] [%s-dev] Issue #%s -> %sblocked (%ds) %s\n' \
+        "$("$DATE_BIN" '+%F %T')" "$DEV_ENGINE" "$number" "$LABEL_PREFIX" "$((SECONDS - task_start_sec))" "${existing_pr_url:-$branch}" >> "$ACTIVITY_LOG"
+      "$RM_BIN" -f -- "$wt_prep_fail_file" 2>/dev/null || true
+      release_issue_lock
+      "$SLEEP_BIN" 5
+      continue
+    fi
     release_issue_lock
-    printf '[%s] 警告：为 Issue #%s 准备 worktree 失败，%ss 后重试...\n' \
-      "$("$DATE_BIN" '+%F %T')" "$number" "$POLL_INTERVAL" >&2
+    printf '[%s] 警告：为 Issue #%s 准备 worktree 失败（第 %d/%d 次），%ss 后重试...\n' \
+      "$("$DATE_BIN" '+%F %T')" "$number" "$wt_fail_cnt" "$max_wt_retries" "$POLL_INTERVAL" >&2
     "$SLEEP_BIN" "$POLL_INTERVAL"
     continue
   fi
+  "$RM_BIN" -f -- "$wt_prep_fail_file" "$wt_prep_err_file" 2>/dev/null || true
   if ! is_placeholder_or_legacy_branch "$branch"; then
     printf '%s\n' "$branch" > "$branch_name_file"
   fi

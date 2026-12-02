@@ -1233,4 +1233,15 @@ if grep -Fq 'old-noise' "$fixture/prompt-1.txt"; then
 fi
 rm -f "$fixture/changes-issues.json" "$fixture/review-comment.md"
 
+# 21. 连续准备 worktree 失败（例如目标分支被其他临时 worktree 占用）达到 MAX_WORKTREE_RETRIES 时带 git 诊断转 blocked，防止 60s 无限空转
+mkdir -p "$state_dir/sessions/issue-41"
+printf 'feat/occupied-branch\n' > "$state_dir/sessions/issue-41/branch_name"
+git -C "$fixture/repo" worktree add -q -b feat/occupied-branch "$fixture/occupied-wt" main
+set_issue 41 "分支被外部临时worktree占用" "需求正文-41"
+MAX_WORKTREE_RETRIES=2 run_dev_loop codex 2
+assert_calls 1 'set-state issue 41 blocked'
+grep -Fq '宿主机连续 2 次准备独立 worktree 失败' "$state_dir/sessions/issue-41/blocked.md" || fail '21 blocked.md 缺少连续 worktree 失败说明'
+grep -Fq 'already used by worktree' "$state_dir/sessions/issue-41/blocked.md" || fail '21 blocked.md 缺少 git 原始错误诊断'
+git -C "$fixture/repo" worktree remove --force "$fixture/occupied-wt" >/dev/null 2>&1 || true
+
 printf 'issue loop tests passed\n'
