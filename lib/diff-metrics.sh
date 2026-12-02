@@ -69,6 +69,11 @@ is_qa_test_path() {
   return 1
 }
 
+# 过滤掉中途复核/返工追加的「剩余/增量预计」行，避免把已有 PR 之上的剩余增量估算误判为整单累计硬上限
+filter_total_budget_text() {
+  printf '%s' "${1:-}" | grep -viE '(剩余[[:space:]]*(生产|产品|部署|内部测试|测试|长期[[:space:]]*QA|QA|代码|增量)|增量预计|本轮增量|返工增量)' || true
+}
+
 # 从 Issue 正文中提取「生产代码 / 生产约 / 生产参考」行数估算上限（提取不到返回 0）
 parse_issue_prod_budget() {
   local text="${1:-}"
@@ -78,6 +83,7 @@ parse_issue_prod_budget() {
     return
   fi
 
+  text="$(filter_total_budget_text "$text")"
   match="$(printf '%s' "$text" | grep -oiE '((^|[^a-zA-Z0-9_])prod(uction)?([[:space:]]+code)?([[:space:]]+budget)?|生产代码|生产参考|生产规模|生产新增|生产约|产品代码)[^0-9\n]{0,12}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
   if [[ -z "$match" ]]; then
     printf '0'
@@ -103,6 +109,7 @@ parse_issue_test_budget() {
     return
   fi
 
+  text="$(filter_total_budget_text "$text")"
   match="$(printf '%s' "$text" | grep -oiE '(必要测试|内部测试|单元测试|测试代码|测试规模|test budget|tests?)[^0-9\n]{0,12}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
   if [[ -z "$match" ]]; then
     printf '0'
@@ -313,6 +320,7 @@ parse_issue_qa_budget() {
     return
   fi
 
+  text="$(filter_total_budget_text "$text")"
   match="$(printf '%s' "$text" | grep -oiE '((^|[^a-zA-Z0-9_])(qa|e2e)[[:space:]]+(driver|script|budget)|QA[[:space:]]*(驱动|入口|脚本|估算|预算|参考|约)|长期[[:space:]]*QA[[:space:]]*(约|估算|预算|参考))[:：约 ]{0,6}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
   if [[ -z "$match" ]]; then
     printf '0'

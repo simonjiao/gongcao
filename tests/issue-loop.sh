@@ -664,6 +664,8 @@ bash -euo pipefail -c '
   [[ "$(parse_issue_qa_budget "QA 驱动 40–80 行")" == "80" ]]
   [[ "$(parse_issue_qa_budget "qa budget: 60-120 lines")" == "120" ]]
   [[ "$(parse_issue_qa_budget "长期 QA >50 行核对覆盖必要性，>150 行或明显超过产品增量专项审查，并非硬上限")" == "0" ]]
+  [[ "$(parse_issue_prod_budget "剩余生产代码预计 0–30 行（仅发现缺口时），PR 已有 +95 生产代码")" == "0" ]]
+  [[ "$(parse_issue_qa_budget "增量预计部署代码 10–30 行，既有预检测试 10–25 行，长期 QA 约 0–10 行")" == "0" ]]
 
   sample_repo="'"$fixture"'/metrics-unit-repo"
   git init -q -b main "$sample_repo"
