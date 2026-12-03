@@ -44,7 +44,7 @@ if [[ -z "$REPO_ARG" || "$REPO_ARG" == "-h" || "$REPO_ARG" == "--help" ]]; then
   POLL_INTERVAL      默认 60
   BASE_BRANCH        可选基准分支
   DEV_ENGINE         开发执行器 agy 或 codex，默认 agy
-  DEV_CONCURRENCY    Dev 并发 worker 数量，默认 1（设为 2+ 在 dev 窗口自动分屏启动多个并行 worker）
+  DEV_CONCURRENCY    Dev 并发 worker 数量，默认 2（设为 1 可退回单 worker；设为 2+ 在 dev 窗口自动分屏启动多个并行 worker）
   MAX_INFLIGHT_PRS   可选：下游在途 PR 背压上限（默认 0 不限；仅限流新 todo，changes-requested 返工不受限）
   E2E_ENV_FILE       可选：项目私有 E2E 环境说明文件路径
   E2E_PREFLIGHT_CMD  可选：宿主机 E2E 轻量预检命令（exit 0=通过，10=退Dev，11=退Review，其他=blocked）
@@ -161,7 +161,7 @@ case "$ACTION" in
     done
 
     # 窗口 0：dev（支持 DEV_CONCURRENCY 并发 worker 分屏）
-    dev_concurrency="${DEV_CONCURRENCY:-1}"
+    dev_concurrency="${DEV_CONCURRENCY:-2}"
     if ! [[ "$dev_concurrency" =~ ^[0-9]+$ ]] || (( dev_concurrency < 1 )); then
       printf '错误：DEV_CONCURRENCY=%q 无效，须为正整数。\n' "$dev_concurrency" >&2
       exit 2
