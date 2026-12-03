@@ -9,10 +9,16 @@ repo_slug="${REPO//\//__}"
 repo_slug="${repo_slug//[^a-zA-Z0-9._-]/_}"
 REPO_DIR="${REPO_DIR:-${REPOS_ROOT:-$GONGCAO_HOME/repos}/$repo_slug}"
 STATE_ROOT="${STATE_ROOT:-${STATE_BASE:-$GONGCAO_HOME/state}/$repo_slug}"
+ACTIVITY_LOG="${ACTIVITY_LOG:-$STATE_ROOT/activity.log}"
 POLL_INTERVAL="${POLL_INTERVAL:-60}"
 DRY_RUN="${DRY_RUN:-0}"
 LABEL_PREFIX="${LABEL_PREFIX:-agy:}"
 RELEASE_ACCEPTANCE_RUNNER="${RELEASE_ACCEPTANCE_RUNNER:-}"
+
+log_activity() {
+  mkdir -p -- "${ACTIVITY_LOG%/*}"
+  printf '[%s] [release] %s\n' "$(date '+%F %T')" "$1" >> "$ACTIVITY_LOG"
+}
 
 gh_state() {
   GONGCAO_HOME="$GONGCAO_HOME" REPO="$REPO" REPO_DIR="$REPO_DIR" LABEL_PREFIX="$LABEL_PREFIX" DRY_RUN="$DRY_RUN" \
@@ -24,13 +30,16 @@ report_release_progress() {
 }
 
 prepare_release() (
-  local handoff="$1" dir="${1%/*}" sha base issue pr source ci report report_tmp digest message
+  local handoff="$1" dir="${1%/*}" sha short_sha base issue pr source ci report report_tmp digest message blocked_reason
+  local start_sec="$SECONDS" was_announced=0
   flock -n 9 || return 0
   if [[ -f "$dir/announced" ]] \
     && [[ -z "$RELEASE_ACCEPTANCE_RUNNER" || -f "$dir/acceptance-run.log" || -f "$dir/blocked.txt" ]]; then
     return 0
   fi
+  [[ -f "$dir/announced" ]] && was_announced=1
   sha="$(jq -er '.sha | select(test("^[0-9a-f]{40}$"))' "$handoff")" || return 1
+  short_sha="${sha:0:12}"
   issue="$(jq -er '.issue | select(type == "number" and . > 0)' "$handoff")" || return 1
   pr="$(jq -er '.pr | select(type == "number" and . > 0)' "$handoff")" || return 1
   base="$(jq -er '.base | strings' "$handoff")" || return 1
@@ -62,14 +71,17 @@ prepare_release() (
       mv -- "$ci" "$(mktemp -d "$dir/ci-interrupted.XXXXXX")/container-ci" || return 1
     fi
     printf 'Issue #%s：开始构建合入提交 %s\n' "$issue" "$sha"
+    log_activity "PR #$pr (Issue #$issue) -> building ($short_sha)"
     if ! (cd "$source" && bash qa/ci/run.sh --sha "$sha" --output "$ci") >>"$dir/build.log" 2>&1; then
       printf '%s\n' '容器 CI 失败，保留原始记录待复核。' > "$dir/blocked.txt"
     fi
   fi
 
   if [[ -s "$dir/blocked.txt" ]]; then
-    report_release_progress "$issue" "封版 PR #$pr 的发布候选准备受阻。$(<"$dir/blocked.txt")" || return 1
+    blocked_reason="$(tr '\r\n' ' ' < "$dir/blocked.txt" | sed 's/[[:space:]]*$//')"
+    report_release_progress "$issue" "封版 PR #$pr 的发布候选准备受阻。$blocked_reason" || return 1
     gh_state set-state issue "$issue" blocked || return 1
+    log_activity "PR #$pr (Issue #$issue) -> blocked (${LABEL_PREFIX}blocked, $((SECONDS - start_sec))s) $blocked_reason"
     : > "$dir/announced"
     return
   fi
@@ -92,12 +104,17 @@ prepare_release() (
   if [[ -n "$RELEASE_ACCEPTANCE_RUNNER" && ! -f "$dir/acceptance-run.log" ]]; then
     if (cd "$source" && "$RELEASE_ACCEPTANCE_RUNNER" "$report" "$ci" "$dir") >"$dir/acceptance-run.log" 2>&1; then
       printf 'Issue #%s：发布验收入口已结束，结果见真实验收报告。\n' "$issue"
+      log_activity "PR #$pr (Issue #$issue) -> acceptance-done ($((SECONDS - start_sec))s) $short_sha"
     else
       printf 'Issue #%s：验收入口报错，已保存诊断与候选。\n' "$issue" >&2
+      log_activity "PR #$pr (Issue #$issue) -> acceptance-error ($((SECONDS - start_sec))s) $short_sha"
     fi
   fi
   printf -v message '封版 PR #%s 已接续本地容器 CI，候选提交为 `%s`。已保存原包和发布报告，正式发布依据最终原包的场景证据及所有者 GO。' "$pr" "$sha"
   report_release_progress "$issue" "$message" || return 1
+  if (( was_announced == 0 )); then
+    log_activity "PR #$pr (Issue #$issue) -> candidate-ready (${LABEL_PREFIX}release-pending, $((SECONDS - start_sec))s) $short_sha"
+  fi
   : > "$dir/announced"
 ) 9>"${1%/*}/release.lock"
 

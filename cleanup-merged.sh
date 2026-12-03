@@ -170,11 +170,14 @@ run_cleanup_pass() {
         if ! release_issue_json="$(gh_state get-issue "$release_issue")"; then
           continue
         fi
-        if "$JQ_BIN" -e '(.state | ascii_upcase) == "OPEN"' >/dev/null <<<"$release_issue_json" \
-          && { ! gh_state set-state issue "$release_issue" release-pending \
-            || ! queue_release_handoff "$release_issue" "$pr_num" "$merge_sha" "$base_branch"; }; then
-          printf '警告：PR #%s 的发布交接未写入，下次清理重试。\n' "$pr_num" >&2
-          continue
+        if "$JQ_BIN" -e '(.state | ascii_upcase) == "OPEN"' >/dev/null <<<"$release_issue_json"; then
+          if ! gh_state set-state issue "$release_issue" release-pending \
+            || ! queue_release_handoff "$release_issue" "$pr_num" "$merge_sha" "$base_branch"; then
+            printf '警告：PR #%s 的发布交接未写入，下次清理重试。\n' "$pr_num" >&2
+            continue
+          fi
+          printf '[%s] [cleanup] PR #%s (Issue #%s) release-handoff -> %srelease-pending (%s)\n' \
+            "$("$DATE_BIN" '+%F %T')" "$pr_num" "$release_issue" "$LABEL_PREFIX" "${merge_sha:0:12}" >> "$ACTIVITY_LOG"
         fi
       fi
     fi

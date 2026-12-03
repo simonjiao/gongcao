@@ -71,6 +71,7 @@ dir="$STATE_ROOT/releases/issue-66/$merge_sha"
 jq -e --arg sha "$merge_sha" '.issue == 66 and .pr == 7 and .sha == $sha' "$dir/handoff.json" >/dev/null
 grep -Fxq 'set-state issue 66 release-pending' "$fixture/calls"
 grep -Fxq 'set-state issue 67 done' "$fixture/calls"
+grep -Fq "[cleanup] PR #7 (Issue #66) release-handoff -> agy:release-pending (${merge_sha:0:12})" "$STATE_ROOT/activity.log"
 if grep -Fxq 'set-state issue 66 done' "$fixture/calls"; then
   printf '%s\n' 'FAIL 发布 Issue 被封版合入收口' >&2
   exit 1
@@ -81,9 +82,12 @@ jq -e --arg sha "$merge_sha" '
   .candidate_sha == $sha and .decision == "NO-GO" and .guide.status == "NOT_RUN" and .scenarios.V01.status == "BLOCKED"
 ' "$dir/acceptance.json" >/dev/null
 grep -Fq "$merge_sha" "$fixture/comments"
+grep -Fq "[release] PR #7 (Issue #66) -> building (${merge_sha:0:12})" "$STATE_ROOT/activity.log"
+grep -Fq "[release] PR #7 (Issue #66) -> candidate-ready (agy:release-pending," "$STATE_ROOT/activity.log"
 bash "$fixture/workflow/cleanup-merged.sh" --once
 bash "$fixture/workflow/release-loop.sh" --once
 [[ "$(grep -Fxc build "$fixture/calls")" == "1" ]]
+[[ "$(grep -Fc "[release] PR #7 (Issue #66) -> candidate-ready" "$STATE_ROOT/activity.log")" == "1" ]]
 
 cat > "$fixture/acceptance" <<'EOF'
 #!/usr/bin/bash
@@ -95,4 +99,26 @@ chmod +x "$fixture/acceptance"
 RELEASE_ACCEPTANCE_RUNNER="$fixture/acceptance" bash "$fixture/workflow/release-loop.sh" --once
 RELEASE_ACCEPTANCE_RUNNER="$fixture/acceptance" bash "$fixture/workflow/release-loop.sh" --once
 [[ "$(grep -Fxc acceptance "$fixture/calls")" == "1" ]]
+[[ "$(grep -Fc "[release] PR #7 (Issue #66) -> acceptance-done" "$STATE_ROOT/activity.log")" == "1" ]]
+[[ "$(grep -Fc "[release] PR #7 (Issue #66) -> candidate-ready" "$STATE_ROOT/activity.log")" == "1" ]]
+
+# 容器 CI 失败时也应写入 blocked 事件到 activity.log 且幂等不重复
+cat > "$REPO_DIR/qa/ci/run.sh" <<'EOF'
+#!/usr/bin/bash
+exit 1
+EOF
+git -C "$REPO_DIR" add qa/ci/run.sh
+git -C "$REPO_DIR" -c user.name=Test -c user.email=test@example.invalid commit -qm break-ci
+fail_sha="$(git -C "$REPO_DIR" rev-parse HEAD)"
+DRY_RUN=0 MKDIR_BIN=mkdir JQ_BIN=jq queue_release_handoff 68 9 "$fail_sha" main
+bash "$fixture/workflow/release-loop.sh" --once
+bash "$fixture/workflow/release-loop.sh" --once
+grep -Fxq 'set-state issue 68 blocked' "$fixture/calls"
+[[ "$(grep -Fc "[release] PR #9 (Issue #68) -> blocked (agy:blocked," "$STATE_ROOT/activity.log")" == "1" ]]
+
+# 确认新增 [release]/[cleanup] 日志行与 eval-metrics.jq 解析兼容
+jq -Rs -L "$repo_dir/lib" '
+  include "eval-metrics";
+  split("\n") | map(rtrimstr("\r") | select(length > 0) | parse_activity_line) | length >= 5
+' "$STATE_ROOT/activity.log" | grep -Fxq 'true'
 printf '%s\n' 'release handoff tests passed'
