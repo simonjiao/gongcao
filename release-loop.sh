@@ -14,6 +14,9 @@ POLL_INTERVAL="${POLL_INTERVAL:-60}"
 DRY_RUN="${DRY_RUN:-0}"
 LABEL_PREFIX="${LABEL_PREFIX:-agy:}"
 RELEASE_ACCEPTANCE_RUNNER="${RELEASE_ACCEPTANCE_RUNNER:-}"
+if [[ -z "$RELEASE_ACCEPTANCE_RUNNER" && -x "${GONGCAO_HOME}/e2e/${repo_slug}.release-acceptance.sh" ]]; then
+  RELEASE_ACCEPTANCE_RUNNER="${GONGCAO_HOME}/e2e/${repo_slug}.release-acceptance.sh"
+fi
 
 log_activity() {
   mkdir -p -- "${ACTIVITY_LOG%/*}"
@@ -102,16 +105,44 @@ prepare_release() (
   fi
 
   if [[ -n "$RELEASE_ACCEPTANCE_RUNNER" && ! -f "$dir/acceptance-run.log" ]]; then
-    if (cd "$source" && "$RELEASE_ACCEPTANCE_RUNNER" "$report" "$ci" "$dir") >"$dir/acceptance-run.log" 2>&1; then
+    log_activity "PR #$pr (Issue #$issue) -> acceptance-running ($short_sha)"
+    printf '[%s] Issue #%s：启动发布验收入口 %s...\n' "$(date '+%F %T')" "$issue" "$RELEASE_ACCEPTANCE_RUNNER"
+    if (
+      cd "$source" && \
+      REPO="$REPO" \
+      GONGCAO_HOME="$GONGCAO_HOME" \
+      STATE_ROOT="$STATE_ROOT" \
+      LABEL_PREFIX="$LABEL_PREFIX" \
+      ISSUE_NUM="$issue" \
+      PR_NUM="$pr" \
+      CANDIDATE_SHA="$sha" \
+      BASE_BRANCH="$base" \
+      GONGCAO_SCRIPT_DIR="$SCRIPT_DIR" \
+      "$RELEASE_ACCEPTANCE_RUNNER" "$report" "$ci" "$dir"
+    ) >"$dir/acceptance-run.log" 2>&1; then
       printf 'Issue #%s：发布验收入口已结束，结果见真实验收报告。\n' "$issue"
       log_activity "PR #$pr (Issue #$issue) -> acceptance-done ($((SECONDS - start_sec))s) $short_sha"
     else
       printf 'Issue #%s：验收入口报错，已保存诊断与候选。\n' "$issue" >&2
-      log_activity "PR #$pr (Issue #$issue) -> acceptance-error ($((SECONDS - start_sec))s) $short_sha"
+      if [[ -s "$dir/blocked.txt" ]]; then
+        blocked_reason="$(tr '\r\n' ' ' < "$dir/blocked.txt" | sed 's/[[:space:]]*$//')"
+      else
+        blocked_reason='发布验收入口执行失败，已保留原始诊断日志 acceptance-run.log 待复核。'
+        printf '%s\n' "$blocked_reason" > "$dir/blocked.txt"
+      fi
+      report_release_progress "$issue" "封版 PR #$pr（候选 \`$sha\`）的发布验收受阻：$blocked_reason" || return 1
+      gh_state set-state issue "$issue" blocked || return 1
+      log_activity "PR #$pr (Issue #$issue) -> acceptance-error (${LABEL_PREFIX}blocked, $((SECONDS - start_sec))s) $blocked_reason"
+      : > "$dir/announced"
+      return
     fi
   fi
-  printf -v message '封版 PR #%s 已接续本地容器 CI，候选提交为 `%s`。已保存原包和发布报告，正式发布依据最终原包的场景证据及所有者 GO。' "$pr" "$sha"
-  report_release_progress "$issue" "$message" || return 1
+  if [[ -s "$dir/acceptance-summary.md" ]]; then
+    report_release_progress "$issue" "$(<"$dir/acceptance-summary.md")" || return 1
+  else
+    printf -v message '封版 PR #%s 已接续本地容器 CI，候选提交为 `%s`。已保存原包和发布报告，正式发布依据最终原包的场景证据及所有者 GO。' "$pr" "$sha"
+    report_release_progress "$issue" "$message" || return 1
+  fi
   if (( was_announced == 0 )); then
     log_activity "PR #$pr (Issue #$issue) -> candidate-ready (${LABEL_PREFIX}release-pending, $((SECONDS - start_sec))s) $short_sha"
   fi
@@ -130,6 +161,8 @@ run_pass() {
 if [[ "${1:-}" == "--once" ]]; then
   run_pass
 else
+  printf '[%s] 启动 release-loop (repo=%s, interval=%ss, runner=%s)\n' \
+    "$(date '+%F %T')" "$REPO" "$POLL_INTERVAL" "${RELEASE_ACCEPTANCE_RUNNER:-(none)}"
   while true; do
     run_pass
     sleep "$POLL_INTERVAL"

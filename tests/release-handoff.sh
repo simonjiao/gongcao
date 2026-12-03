@@ -93,14 +93,36 @@ cat > "$fixture/acceptance" <<'EOF'
 #!/usr/bin/bash
 set -euo pipefail
 [[ -f "$1" && -f "$2/candidate.json" && -f "$3/handoff.json" ]]
+[[ "$ISSUE_NUM" == "66" && "$PR_NUM" == "7" ]]
 printf '%s\n' acceptance >> "$TEST_DIR/calls"
+printf '%s\n' '### Owner GO 审阅摘要（fixture）' > "$3/acceptance-summary.md"
 EOF
 chmod +x "$fixture/acceptance"
 RELEASE_ACCEPTANCE_RUNNER="$fixture/acceptance" bash "$fixture/workflow/release-loop.sh" --once
 RELEASE_ACCEPTANCE_RUNNER="$fixture/acceptance" bash "$fixture/workflow/release-loop.sh" --once
 [[ "$(grep -Fxc acceptance "$fixture/calls")" == "1" ]]
+[[ "$(grep -Fc "[release] PR #7 (Issue #66) -> acceptance-running" "$STATE_ROOT/activity.log")" == "1" ]]
 [[ "$(grep -Fc "[release] PR #7 (Issue #66) -> acceptance-done" "$STATE_ROOT/activity.log")" == "1" ]]
 [[ "$(grep -Fc "[release] PR #7 (Issue #66) -> candidate-ready" "$STATE_ROOT/activity.log")" == "1" ]]
+grep -Fq '### Owner GO 审阅摘要（fixture）' "$fixture/comments"
+
+# 自动发现 ~/.gongcao/e2e/<repo_slug>.release-acceptance.sh 且失败时切 blocked 并写 activity.log
+mkdir -p "$GONGCAO_HOME/e2e"
+cat > "$GONGCAO_HOME/e2e/example__fixture.release-acceptance.sh" <<'EOF'
+#!/usr/bin/bash
+set -euo pipefail
+printf '%s\n' 'mock zapto RDP disconnected' > "$3/blocked.txt"
+exit 1
+EOF
+chmod +x "$GONGCAO_HOME/e2e/example__fixture.release-acceptance.sh"
+git -C "$REPO_DIR" -c user.name=Test -c user.email=test@example.invalid commit --allow-empty -qm auto-runner
+auto_sha="$(git -C "$REPO_DIR" rev-parse HEAD)"
+DRY_RUN=0 MKDIR_BIN=mkdir JQ_BIN=jq queue_release_handoff 69 10 "$auto_sha" main
+bash "$fixture/workflow/release-loop.sh" --once
+bash "$fixture/workflow/release-loop.sh" --once
+grep -Fxq 'set-state issue 69 blocked' "$fixture/calls"
+[[ "$(grep -Fc "[release] PR #10 (Issue #69) -> acceptance-error (agy:blocked," "$STATE_ROOT/activity.log")" == "1" ]]
+rm -f "$GONGCAO_HOME/e2e/example__fixture.release-acceptance.sh"
 
 # 容器 CI 失败时也应写入 blocked 事件到 activity.log 且幂等不重复
 cat > "$REPO_DIR/qa/ci/run.sh" <<'EOF'
