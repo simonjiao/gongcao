@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # 检查开发/评审流水线所需的全部命令，并一律使用绝对路径调用
-# 用法：check-deps.sh [--engine agy|codex]（默认 agy）
+# 用法：check-deps.sh [--engine codex|agy]（默认 codex）
 
-CHECK_ENGINE="${DEV_ENGINE:-agy}"
+CHECK_ENGINE="${DEV_ENGINE:-codex}"
 while (( $# > 0 )); do
   case "$1" in
     --engine)

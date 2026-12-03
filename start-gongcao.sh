@@ -43,7 +43,7 @@ if [[ -z "$REPO_ARG" || "$REPO_ARG" == "-h" || "$REPO_ARG" == "--help" ]]; then
   DRY_RUN            默认 0（设为 1 可全链路演练）
   POLL_INTERVAL      默认 60
   BASE_BRANCH        可选基准分支
-  DEV_ENGINE         开发执行器 agy 或 codex，默认 agy
+  DEV_ENGINE         开发执行器 codex 或 agy，默认 codex
   DEV_CONCURRENCY    Dev 并发 worker 数量，默认 2（设为 1 可退回单 worker；设为 2+ 在 dev 窗口自动分屏启动多个并行 worker）
   MAX_INFLIGHT_PRS   可选：下游在途 PR 背压上限（默认 0 不限；仅限流新 todo，changes-requested 返工不受限）
   E2E_ENV_FILE       可选：项目私有 E2E 环境说明文件路径
@@ -58,8 +58,8 @@ if [[ -z "$REPO_ARG" || "$REPO_ARG" == "-h" || "$REPO_ARG" == "--help" ]]; then
   ./codex-issue-loop.sh login    # 使用 Codex 开发时（~/.gongcao/codex）
   ./codex-review-loop.sh login   # 评审/E2E/终审共用（~/.gongcao/codex-review）
 
-使用 Codex 处理 Issue:
-  DEV_ENGINE=codex ./start-gongcao.sh simonjiao/airdb
+使用 agy 处理 Issue:
+  DEV_ENGINE=agy ./start-gongcao.sh simonjiao/airdb
 EOF
   exit 2
 fi
@@ -115,7 +115,7 @@ case "$ACTION" in
     ;;
 
   start)
-    dev_engine="${DEV_ENGINE:-agy}"
+    dev_engine="${DEV_ENGINE:-codex}"
     case "$dev_engine" in
       agy|codex) ;;
       *)
