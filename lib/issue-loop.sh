@@ -2454,7 +2454,7 @@ while true; do
    - **验证覆盖与复用表（\`verification_matrix\`）**：只要本轮新增或修改了任何内部测试或 \`qa/\` 文件，必须在 \`verification_matrix\` 中逐项列出 \`target\`（验证目标）、\`existing_entry\`（已有测试/QA 入口及源码断言）、\`gap\`（现有覆盖缺口）、\`action\`（\`REUSE\` / \`EXTEND\` / \`NEW\`）与 \`rationale\`（为何必要、少了会漏掉什么）；未改动测试与 \`qa/\` 时返回 \`[]\`。
    - **代码/测试/QA 规模与范围说明（\`size_justification\`）**：若生产代码新增超出 Issue 参考预算、测试增量超出 Issue 估算（或超过生产代码 1.5 倍且 > 80 行）、\`qa/\` 驱动新增超过 150 行（或超过生产代码增量）、功能 PR 中新增了 \`qa/test_*\` 等 QA 自身单测、或触及通用 QA 运行时/基础设施文件，应先核查并去重复用（优先收回一次性验收探针/造数及非必要 QA 单测、消除平行实现或收敛重复夹具）；确属必要时必须在 \`size_justification\` 中逐项说明理由，否则留空 \`""\`。
    - **E2E 已通过子场景防回归说明（\`e2e_regression_guard\`）**：当本轮为 E2E 返工、上方列出了「上轮 E2E 已通过子场景」且改动了 \`qa/\` 文件时，必须在 \`e2e_regression_guard\` 中说明为何不会阻断已通过子场景/清理模式及本地验证结果；其他情况留空 \`""\`。
-   - 仅内部测试超过规模上限且验证完成时，返回 \`completed\`，在 \`size_justification\` 逐文件说明复用尝试、保留的断言及删减会漏掉的回归，交由独立 Review 裁定。遇到其他无法处理的阻塞时，设置 \`status\` 为 \`blocked\`，在 \`blocked_reason\` 中说明阻塞原因和所需的人工输入（\`blocker_resolutions\` 与 \`verification_matrix\` 可为空数组 \`[]\`，\`size_justification\` 与 \`e2e_regression_guard\` 可为空 \`""\`）。
+   - 仅内部测试、长期 QA 中的一项或两项超过规模上限且验证完成时，返回 \`completed\`，在 \`size_justification\` 逐文件说明复用尝试、保留的断言及删减会漏掉的回归，交由独立 Review 裁定。遇到其他无法处理的阻塞时，设置 \`status\` 为 \`blocked\`，在 \`blocked_reason\` 中说明阻塞原因和所需的人工输入（\`blocker_resolutions\` 与 \`verification_matrix\` 可为空数组 \`[]\`，\`size_justification\` 与 \`e2e_regression_guard\` 可为空 \`""\`）。
    - \`commit_message\` 可填写一行简明的提交消息。按以下要求填写 \`branch_name\`，无需命名时留空。${branch_prompt_line}
 6. GitHub 的读写均由外层脚本执行，请使用上面的 Issue 和反馈信息。
 EOF
@@ -2591,7 +2591,7 @@ EOF
     is_hard_size_error=0
     missing_evidence=""
     hard_breaches=""
-    test_budget_review=""
+    coverage_budget_review=""
     if "$run_attempt" {dev_lock_fd}>&- {issue_lock_fd}>&- 2>"$attempt_stderr_file" | "$TEE_BIN" "$attempt_events_file" >> "$events_file"; then
       if [[ "$DEV_ENGINE" == "codex" ]] && ! validate_codex_result "$attempt_result_file"; then
         printf 'Codex 返回的开发结果缺失或无效：%s\n' "$attempt_result_file" >> "$attempt_stderr_file"
@@ -2617,20 +2617,20 @@ EOF
         fi
         result_status="$("$JQ_BIN" -r '.status // ""' "$attempt_result_file" 2>/dev/null || true)"
         hard_breaches="$(evaluate_hard_size_breaches "$JQ_BIN" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget" "$HARD_SIZE_MULTIPLIER_PCT")"
-        test_only_breach=0
-        if [[ -n "$hard_breaches" && -z "$(evaluate_hard_size_breaches "$JQ_BIN" "$live_metrics_json" missing "$issue_prod_budget" "$issue_qa_budget" "$HARD_SIZE_MULTIPLIER_PCT")" ]]; then
-          test_only_breach=1
+        coverage_only_breach=0
+        if [[ -n "$hard_breaches" && -z "$(evaluate_hard_size_breaches "$JQ_BIN" "$live_metrics_json" missing "$issue_prod_budget" missing "$HARD_SIZE_MULTIPLIER_PCT")" ]]; then
+          coverage_only_breach=1
         fi
         if [[ "$result_status" == "blocked" ]]; then
-          # 仅测试超限时给 Dev 一次澄清/精简机会。其他阻塞或再次主动阻塞按原结果处理。
-          if (( ! test_only_breach || hard_shrink_retries >= max_hard_shrink_retries )); then
+          # 仅内部测试或长期 QA 超限时给 Dev 一次澄清/精简机会。其他阻塞或再次主动阻塞按原结果处理。
+          if (( ! coverage_only_breach || hard_shrink_retries >= max_hard_shrink_retries )); then
             hard_breaches=""
           fi
-        elif (( test_only_breach && hard_shrink_retries >= max_hard_shrink_retries )); then
-          test_budget_review="$hard_breaches"
+        elif (( coverage_only_breach && hard_shrink_retries >= max_hard_shrink_retries )); then
+          coverage_budget_review="$hard_breaches"
           hard_breaches=""
           if ! "$JQ_BIN" -e '.size_justification | strings | test("\\S")' "$attempt_result_file" >/dev/null; then
-            missing_verify_part+=$'\n内部测试超限，请在 size_justification 中逐文件说明复用尝试和保留覆盖的理由。'
+            missing_verify_part+=$'\n测试或长期 QA 超限，请在 size_justification 中逐文件说明复用尝试和保留覆盖的理由。'
           fi
         fi
         if [[ -n "$missing_blocker_part" || -n "$missing_verify_part" || -n "$missing_e2e_guard_part" ]]; then
@@ -2648,7 +2648,7 @@ EOF
           last_hard_size_breach="$hard_breaches"
           is_hard_size_error=1
           attempt_rc=1
-        elif [[ -z "$test_budget_review" ]] && (( shrink_retries < max_shrink_retries )) && should_trigger_shrink_pass "$attempt_result_file" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget"; then
+        elif [[ -z "$coverage_budget_review" ]] && (( shrink_retries < max_shrink_retries )) && should_trigger_shrink_pass "$attempt_result_file" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget"; then
           printf '宿主机实测代码/测试/QA 变更触发软自查阈值，将触发一次同会话去重与复用精简自查。\n' >> "$attempt_stderr_file"
           is_shrink_pass=1
           attempt_rc=1
@@ -2714,7 +2714,7 @@ EOF
       printf '[%s] 警告：Issue #%s 第 %d 次执行超过 Issue 显式预算硬上限，3s 后续接原会话 (%s) 按精确缺口精简（第 %d/%d 次）...\n' \
         "$("$DATE_BIN" '+%F %T')" "$number" "$attempt" "${current_session_id:-new}" "$hard_shrink_retries" "$max_hard_shrink_retries" >&2
       live_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget")"
-      current_prompt="宿主机硬规模门禁拦截：当前 worktree 相对 ${base_ref} 的变更已超过 Issue 显式预算的 ${HARD_SIZE_MULTIPLIER_PCT}% 硬上限，仅填写 \`size_justification\` 无法通过："$'\n'"${hard_breaches}"$'\n\n'"${live_metrics_md}"$'\n\n'"请保留当前 worktree 中有效修复并执行实质性去重与复用收敛（不要执行 git commit/push）："$'\n'"1. 优先核查「最大新增文件（Top 3）」（尤其是 \`[新建]\` 文件），复用仓库既有模块、消除平行实现、抽取轻量共用 helper，并将重复的测试/夹具分支合并为表驱动或参数化用例。"$'\n'"2. **禁止通过删减 Issue 明确要求的必需验收覆盖、删除关键边界断言或压缩代码可读性来凑行数**。"$'\n'"3. 若精简到硬上限以内并重跑受影响测试全部通过，请按 JSON Schema 返回更新后的 \`completed\` 结果；若仅内部测试仍超限且验证通过，返回 completed 并在 size_justification 中逐文件说明复用尝试及必需覆盖，由独立 Review 裁定。若有独立于测试规模的真实阻塞，或生产或长期 QA 仍超硬上限且无法安全精简，返回 \`status=\"blocked\"\` 并在 \`blocked_reason\` 中逐文件说明原因，交由人工调整预算。"
+      current_prompt="宿主机硬规模门禁拦截：当前 worktree 相对 ${base_ref} 的变更已超过 Issue 显式预算的 ${HARD_SIZE_MULTIPLIER_PCT}% 硬上限，仅填写 \`size_justification\` 无法通过："$'\n'"${hard_breaches}"$'\n\n'"${live_metrics_md}"$'\n\n'"请保留当前 worktree 中有效修复并执行实质性去重与复用收敛（不要执行 git commit/push）："$'\n'"1. 优先核查「最大新增文件（Top 3）」（尤其是 \`[新建]\` 文件），复用仓库既有模块、消除平行实现、抽取轻量共用 helper，并将重复的测试/夹具分支合并为表驱动或参数化用例。"$'\n'"2. **禁止通过删减 Issue 明确要求的必需验收覆盖、删除关键边界断言或压缩代码可读性来凑行数**。"$'\n'"3. 若精简到硬上限以内并重跑受影响测试全部通过，请按 JSON Schema 返回更新后的 \`completed\` 结果；若超限项仅涉及内部测试或长期 QA且验证通过，返回 completed 并在 size_justification 中逐文件说明复用尝试及必需覆盖，由独立 Review 裁定。若有独立于测试和 QA 规模的真实阻塞，或生产代码仍超硬上限且无法安全精简，返回 \`status=\"blocked\"\` 并在 \`blocked_reason\` 中逐文件说明原因，交由人工调整预算。"
       if [[ -z "$current_session_id" ]]; then
         current_prompt="${prompt}"$'\n\n'"${current_prompt}"
       fi
@@ -2884,8 +2884,8 @@ EOF
             "\n\n#### E2E 已通过子场景防回归说明\n" + .e2e_regression_guard
           else "" end)
       ' "$attempt_result_file" > "$summary_file"
-      if [[ -n "$test_budget_review" ]]; then
-        printf '\n\n#### 内部测试超限待独立评审\n%s\n' "$test_budget_review" >> "$summary_file"
+      if [[ -n "$coverage_budget_review" ]]; then
+        printf '\n\n#### 测试与 QA 覆盖规模复核\n%s\n' "$coverage_budget_review" >> "$summary_file"
       fi
       "$JQ_BIN" -r '.blocked_reason | select(length > 0)' "$attempt_result_file" > "$blocked_file"
       "$JQ_BIN" -r '.commit_message' "$attempt_result_file" > "$commit_msg_file"

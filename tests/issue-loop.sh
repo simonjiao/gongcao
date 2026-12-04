@@ -264,6 +264,8 @@ case "$mode" in
     if (( count == 1 )); then
       seq 1 200 | sed 's/^/test_case_/' > tests/oversized.test.ts
       if [[ "$mode" == "test-size-self-blocked" ]]; then
+        mkdir -p qa
+        seq 1 20 > qa/check.py
         printf '{"status":"blocked","summary":"","blocked_reason":"内部测试超限","commit_message":"","branch_name":""}\n' > "$out_file"
         exit 0
       fi
@@ -1194,7 +1196,7 @@ run_dev_loop codex 1 env MAX_INFLIGHT_PRS=2
 assert_calls 1 'set-state issue 38 in-review'
 rm -f "$fixture/inflight-prs.json" "$fixture/changes-issues.json"
 
-# 19. 两档规模门禁：未写 QA 预算超 150 只触发软自查且不强求压到 150 以下；仅内部测试超过显式硬上限，精简后仍超则交独立评审
+# 19. 两档规模门禁：未写 QA 预算超 150 只触发软自查且不强求压到 150 以下；内部测试或长期 QA 超过显式硬上限，精简后仍超则交独立评审
 # 19a. 纯 QA 基准单（含 “长期 QA >50 行核对，>150 行专项审查” 模板句但不构成显式 QA 预算）-> 触发 1 次软自查，自查后仍 170 行正常放行
 printf 'qa-soft-self-check' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
@@ -1219,14 +1221,14 @@ grep -Fq '禁止通过删减 Issue 明确要求的必需验收覆盖' "$fixture/
 grep -Fq '硬上限（165 行），至少还需精简 33 行' "$state_dir/sessions/issue-40/pr-body.md" || fail '19b PR 未记录精简后的实测缺口'
 grep -Fq '仍然保留 198 行测试' "$state_dir/sessions/issue-40/pr-body.md" || fail '19b PR 缺少 Dev 超限理由'
 
-# 19c. Dev 首次主动报告测试预算阻塞，经同会话澄清并提交完整证据后仍可送审。
+# 19c. 内部测试和长期 QA 同时超限，Dev 首次主动报告测试预算阻塞，经同会话澄清并提交完整证据后仍可送审。
 printf 'test-size-self-blocked' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 48 "内部测试超限主动阻塞" "生产代码：280 行，内部测试：110 行"
+set_issue 48 "内部测试与 QA 超限主动阻塞" "生产代码：280 行，内部测试：110 行，长期 QA 预算：10 行"
 run_dev_loop codex 2
 assert_calls 1 'set-state issue 48 in-review'
 [[ "$(<"$fixture/codex-count")" == "2" ]] || fail '19c 主动报阻塞后应重试一次'
-grep -Fq '内部测试超限待独立评审' "$state_dir/sessions/issue-48/pr-body.md" || fail '19c 未携带超限争议送审'
+grep -Fq 'QA 维护入口/驱动新增 +20 行' "$state_dir/sessions/issue-48/pr-body.md" || fail '19c 未携带超限争议送审'
 
 # 19d. 同时超出生产预算时，精简后仍超则保留 blocked。
 printf 'mixed-size-blocked' > "$fixture/codex-mode"
@@ -1235,6 +1237,14 @@ set_issue 47 "生产和测试同时超限" "生产代码：10 行，内部测试
 run_dev_loop codex 2
 assert_calls 1 'set-state issue 47 blocked'
 grep -Fq '生产代码新增 +20 行' "$state_dir/sessions/issue-47/blocked.md" || fail '19d 混合超限未记录生产预算阻塞'
+
+# 19e. 仅长期 QA 超限时，PR 同样携带实测行数进入独立评审。
+printf 'qa-soft-self-check' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+set_issue 50 "长期 QA 必要覆盖" "长期 QA 预算：100 行"
+run_dev_loop codex 2
+assert_calls 1 'set-state issue 50 in-review'
+grep -Fq 'QA 维护入口/驱动新增 +170 行' "$state_dir/sessions/issue-50/pr-body.md" || fail '19e PR 未记录长期 QA 复核依据'
 
 # 缺失预算、全体格式错误、部分已声明预算损坏均在调用 agent 前拦截。
 for budget_case in '没有规模说明' '生产代码粗估 BE 220–360、FE 100–180 行，内部测试 80–150、长期 QA 0–50、文档 25–45 行。' '生产代码：320–540 行，内部测试：待定' '生产代码：0 行' '生产代码：0 行，内部测试：0 行，长期 QA 预算：0 行'; do
