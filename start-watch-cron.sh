@@ -20,7 +20,7 @@ set -euo pipefail
 #    每次触发先在本地运行 lib/watch-events.py --repo OWNER/REPO LOG CURSOR COMMAND [ARG ...]。
 #    LOG 为 activity.log，CURSOR 为本巡检专用的游标文件。无新事件只写一行日志；
 #    有新事件时才调用 COMMAND，其标准输入为新增记录，成功退出后推进游标。
-#    COMMAND 负责把巡检 prompt 和新增记录交给选定的 Agent（例如 codex exec -）。
+#    COMMAND 负责把巡检 prompt 和新增记录交给选定的 Agent；Codex 使用下述 codex-check 将新增告警发送到当前对话。
 #    antigravity_schedule_args 是 Antigravity 专用参数映射；按时直接触发模型会产生空闲轮次开销。
 #    当前环境缺少调度能力时说明限制；切换 Agent 前先与用户确认。
 #
@@ -41,12 +41,13 @@ SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
 usage() {
   cat >&2 <<'EOF'
 用法:
-  start-watch-cron.sh <owner/repo> [guide|prompt|json|check] [选项]
+  start-watch-cron.sh <owner/repo> [guide|prompt|json|check|codex-check] [选项]
 
 子命令:
   guide    (默认) 输出供其他 Agent 阅读并启动 cron job 的完整调用规范与渲染后的 Prompt
   prompt   仅输出渲染后的巡检 Prompt 纯文本（便于直接传入 schedule / cron 工具）
   json     输出机器可读的 JSON（包含 cron_expression、exact_timing、paths、prompt 等）
+  codex-check  通过 CODEX_THREAD_ID 将新增阻塞或无人持锁告警送入指定对话
   check    执行一次只读快照检查（读取 activity.log 尾部与本地 crash_count；加 --with-gh 核对 GitHub）
 
 选项:
@@ -98,7 +99,7 @@ while (( $# > 0 )); do
       usage
       exit 0
       ;;
-    guide|prompt|json|check)
+    guide|prompt|json|check|codex-check)
       if [[ -n "$ACTION" ]]; then
         printf '错误：重复指定子命令 %s（已指定 %s）\n' "$1" "$ACTION" >&2
         exit 2
@@ -398,10 +399,16 @@ tmux 会话       : ${SESSION_NAME}
 activity.log    : ${ACTIVITY_LOG}
 E2E hook 目录   : ${E2E_HOOK_DIR}
 
-=== Agent 启动方式 ===
+=== Codex 当前对话 ===
+在启动巡检的对话中保存 CODEX_THREAD_ID，并在定时任务的环境中显式传入该值。
+按 ${CRON_EXPR} 执行 "$SCRIPT_DIR/start-watch-cron.sh" "$REPO_ARG" codex-check --exclude-issues "${EXCLUDED_ISSUES}" $([[ "$AUTO_CANCEL" == 0 ]] && printf '%s' '--no-auto-cancel')
+正常进展只记日志；新增阻塞或无人持锁时用 codex queue --resume 入队。同一持续告警只提醒一次。
+自动取消开启时，调度器收到最后一行 WATCH_QUEUE_EMPTY 后停止。
+
+=== 其他 Agent 启动方式 ===
 1. 调度器按 ${CRON_EXPR} 执行本地事件检查：
    python3 "${SCRIPT_DIR}/lib/watch-events.py" --repo "${REPO_ARG}" --exclude-issues "${EXCLUDED_ISSUES}" "${ACTIVITY_LOG}" "${STATE_ROOT}/watch-cron.cursor" <巡检命令及参数>
-2. 每轮查询开放的 agy:in-progress Issue，并检查本机对应的 Dev worker 锁。发现无人处理的 Issue 时触发巡检 Agent。无新增事件时只记录一行日志。有事件时，巡检命令将下方完整 Prompt 和标准输入中的新增记录交给当前 Agent。Codex 可通过 \`codex exec -\` 接收。
+2. 每轮查询开放的 agy:in-progress Issue，并检查本机对应的 Dev worker 锁。发现无人处理的 Issue 时触发巡检 Agent。无新增事件时只记录一行日志。有事件时，巡检命令将下方完整 Prompt 和标准输入中的新增记录交给当前 Agent。
 3. 巡检命令成功后更新游标。调度器按上方配置处理运行次数和取消条件。
 
 [PROMPT START]
@@ -488,6 +495,14 @@ case "$ACTION" in
     ;;
   json)
     render_json
+    ;;
+  codex-check)
+    : "${CODEX_THREAD_ID:?请在调度器中传入启动巡检对话的 CODEX_THREAD_ID}"
+    watch_dir="$STATE_ROOT/watch-cron"
+    mkdir -p -- "$watch_dir"
+    args=(--repo "$REPO_ARG" --codex-thread "$CODEX_THREAD_ID" --exclude-issues "$(IFS=,; echo "${EXCLUDED_LIST[*]}")")
+    if (( AUTO_CANCEL )); then args+=(--notify-empty); fi
+    exec python3 "$SCRIPT_DIR/lib/watch-events.py" "${args[@]}" "$ACTIVITY_LOG" "$watch_dir/thread-alerts.json"
     ;;
   check)
     run_check
