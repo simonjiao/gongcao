@@ -1249,4 +1249,35 @@ grep -Fq '宿主机连续 2 次准备独立 worktree 失败' "$state_dir/session
 grep -Fq 'already used by worktree' "$state_dir/sessions/issue-41/blocked.md" || fail '21 blocked.md 缺少 git 原始错误诊断'
 git -C "$fixture/repo" worktree remove --force "$fixture/occupied-wt" >/dev/null 2>&1 || true
 
+# Exercise the AirDB Dev handoff through the normal worker entry point.
+export REPO=simonjiao/airdb
+state_dir="$GONGCAO_HOME/state/simonjiao__airdb"
+mkdir -p "$fixture/repo/qa"
+cat > "$fixture/repo/qa/dev-lite.sh" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+case "$1" in
+  up)
+    jq -n --arg sha "$(git rev-parse HEAD)" --arg dir "$PWD" --arg id "$DEV_LITE_ID" \
+      '{phase:"READY",sourceHead:$sha,worktree:$dir,instance:$id,dirty:false,
+        backendChangesPending:false,frontendDependenciesPending:(env.MOCK_LITE_PENDING == "1")}'
+    ;;
+  destroy) exit 0 ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$fixture/repo/qa/dev-lite.sh"
+git -C "$fixture/repo" add qa/dev-lite.sh
+git -C "$fixture/repo" commit -qm 'fixture: dev lite'
+git -C "$fixture/repo" push -q origin main
+set_issue 42 "Dev Lite 通过" "验证开发交接"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 42 in-review'
+grep -Fq 'Dev Lite 通过' "$state_dir/sessions/issue-42/pr-body.md" || fail 'PR 缺少 Dev Lite 结果'
+set_issue 43 "Dev Lite 有待构建改动" "验证阻塞交接"
+run_dev_loop codex 1 env MOCK_LITE_PENDING=1
+assert_calls 1 'set-state issue 43 blocked'
+assert_calls 0 'set-state issue 43 in-review'
+[[ ! -e "$state_dir/sessions/issue-43/pr-body.md" ]] || fail '轻量 QA 未通过仍准备了 PR'
+
 printf 'issue loop tests passed\n'

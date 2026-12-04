@@ -7,6 +7,7 @@ SCRIPT_DIR="$(cd -- "${BASH_SOURCE[0]%/*}/.." && pwd)"
 GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
 source "$SCRIPT_DIR/lib/release-handoff.sh"
 source "$SCRIPT_DIR/lib/diff-metrics.sh"
+source "$SCRIPT_DIR/lib/dev-lite-gate.sh"
 GONGCAO_HOME="${GONGCAO_HOME:-${HOME}/.gongcao}"
 
 # 解析所需命令的绝对路径（一律全路径调用）
@@ -1097,6 +1098,19 @@ sync_worktree_with_remote() {
   return 1
 }
 
+check_dev_handoff() {
+  (( dev_lite_required == 1 )) || return 0
+  local sha report
+  dev_lite_note="无法读取 Dev Lite 待验证提交。"
+  sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD)" || return 1
+  report="${session_dir}/dev-lite-${run_ts}-${sha}.json"
+  if ! run_dev_lite_gate "$wt_dir" "$number" "$report" "$sha" 2>"${report%.json}.log"; then
+    dev_lite_note="Dev Lite 未通过，候选 \`${sha}\`。请查看 Dev 会话日志 \`${report%.json}.log\`。"
+    return 1
+  fi
+  dev_lite_note="Dev Lite 通过，候选 \`${sha}\`。已通过 \`qa/dev-lite.sh up\` 实测 MySQL 夹具、Flyway、经前端代理登录及会话和 Source API。"
+}
+
 # 推送分支并在遭遇 non-fast-forward 时按 2x2 拓扑规则自动收敛：
 # 返回码：0=推送成功；2=远端内容冲突且未超上限（应自动回队列 changes-requested 续跑原 Dev 解冲突）；1=阻塞（权限/保护分支/网络耗尽/多提交 force-push 冲突/超上限）
 push_branch_with_conflict_handling() {
@@ -1232,6 +1246,10 @@ push_branch_with_conflict_handling() {
   fi
 
   if (( converged == 1 )); then
+    if ! check_dev_handoff; then
+      printf '%s\n' "$dev_lite_note" > "$diag_file"
+      return 1
+    fi
     if "$GIT_BIN" -C "$wt_dir" push -u origin "$branch" 2>"$push_err_file"; then
       local new_pushed_sha=""
       new_pushed_sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD 2>/dev/null || true)"
@@ -2453,6 +2471,13 @@ EOF
   fi
 
   qa_handoff_rule='**目标 QA 环境的预检和实测都交给独立 E2E。** 若沙箱缺少仅在 QA 环境使用的浏览器、窗口管理器、引擎或权限，用本地测试核对入口及分支，记录目标环境的启动参数、命令和预期结果。代码修复与本地检查完成后返回 `completed`，仅缺这些实机结果无需标记 `blocked`，也不得将替身测试写成实机通过。'
+  dev_lite_required=0
+  if [[ "$REPO_SLUG" == "simonjiao__airdb" ]] || {
+    [[ -z "$REPO" ]] && [[ "$("$GIT_BIN" -C "$wt_dir" remote get-url origin)" =~ github\.com[:/]simonjiao/airdb(\.git)?/?$ ]]
+  }; then
+    dev_lite_required=1
+    qa_handoff_rule='Dev 负责改动相关的定向验证，在摘要记录操作、预期、实际结果和仍需全量 QA 的部分。开发代码提交后，Dev worker 在本工作树执行 qa/dev-lite.sh up，检查真实 MySQL、Flyway、登录和平台 API，记录候选 SHA。轻量 QA 通过后才交给 Review。真实引擎和跨系统流程由独立 QA 在固定候选上验收。'
+  fi
   prompt="$("$CAT_BIN" <<EOF
 请处理以下 GitHub Issue：
 
@@ -2964,7 +2989,11 @@ EOF
             fi
           fi
 
-          if [[ "$GH_SYNC_ENABLED" == "1" && "$AUTO_PUSH_PR" == "1" ]]; then
+          dev_lite_note=""
+          if ! check_dev_handoff; then
+            final_status="blocked"
+            status_detail="$dev_lite_note"
+          elif [[ "$GH_SYNC_ENABLED" == "1" && "$AUTO_PUSH_PR" == "1" ]]; then
             push_diag_file="${session_dir}/push-diag-${run_ts}.txt"
             push_conflicts_file="${session_dir}/push-conflicts-${run_ts}.txt"
             push_rc=0
@@ -2980,7 +3009,7 @@ EOF
               "$CAT_BIN" > "$pr_body_file" <<EOF
 ## Summary
 
-${summary_text:-"Automated changes for issue #${number}."}
+${summary_text:-"Automated changes for issue #${number}."}${dev_lite_note:+$'\n\n'${dev_lite_note}}
 
 ## 变更规模（宿主机实测）
 ${final_metrics_md}
@@ -3009,6 +3038,7 @@ EOF
               status_detail="$("$CAT_BIN" "$push_diag_file" 2>/dev/null || printf '本地已自动生成 %s 个提交，但 `git push origin %s` 失败，请人工检查权限或远端冲突。' "$commits_ahead" "$branch")"
             fi
           else
+            summary_text+="${dev_lite_note:+$'\n\n'${dev_lite_note}}"
             final_status="in-review"
             status_detail="本地 worktree 已自动生成 ${commits_ahead} 个提交（未启用自动推送/建 PR）。${summary_text:+$'\n\n'"### 摘要"$'\n'"${summary_text}"}"
           fi
