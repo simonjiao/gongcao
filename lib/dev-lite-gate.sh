@@ -15,11 +15,7 @@ run_dev_lite_gate() (
     return 1
   fi
   local check_rc=0
-  "$JQ_BIN" -es --arg head "$sha" --arg worktree "$PWD" --arg instance "$DEV_LITE_ID" '
-    length == 1 and (.[0] | .phase == "READY" and .sourceHead == $head and .worktree == $worktree
-    and .instance == $instance and .dirty == false
-    and .backendChangesPending == false and .frontendDependenciesPending == false)
-  ' "$report" >/dev/null || {
+  dev_lite_report_ready "$report" "$sha" "$DEV_LITE_ID" "$PWD" || {
     printf 'Dev Lite report did not confirm READY for clean candidate %s. See %s\n' "$sha" "$report" >&2
     check_rc=1
   }
@@ -47,6 +43,35 @@ run_dev_lite_cases() (
     -e DEV_LITE_URL=http://127.0.0.1:15173 "${docker_env[@]}" node:24-bookworm-slim \
     sh -ec 'cat > /tmp/cases.mjs; exec node --test --test-timeout=120000 --test-reporter=tap /tmp/cases.mjs' \
     < "$cases" > "$tap" || return 1
+  dev_lite_tap_passed "$tap"
+)
+
+dev_lite_tap_passed() {
+  local tap="$1"
   grep -Eq '^# pass [1-9][0-9]*$' "$tap" && grep -qx '# fail 0' "$tap" &&
     ! grep -Eq '^# (skipped|todo|cancelled) [1-9][0-9]*$' "$tap"
+}
+
+# Select the latest attempt for this exact candidate, including incomplete attempts.
+dev_lite_review_cases() (
+  local dir="$1" issue="$2" sha="$3" report cases tap
+  local LC_ALL=C
+  shopt -s nullglob
+  local -a reports=("$dir"/dev-lite-*-"$sha".json)
+  (( ${#reports[@]} )) || return 1
+  report="${reports[-1]}"
+  cases="${report%-"$sha".json}.test.mjs"
+  tap="${report%.json}.tap"
+  [[ -s "$cases" && -s "$tap" ]] && dev_lite_tap_passed "$tap" || return 1
+  dev_lite_report_ready "$report" "$sha" "gongcao-dev-$issue" || return 1
+  printf '%s\n' "$cases"
 )
+
+dev_lite_report_ready() {
+  "$JQ_BIN" -es --arg head "$2" --arg instance "$3" --arg worktree "${4:-}" '
+    length == 1 and (.[0] | .phase == "READY" and .sourceHead == $head
+    and ($worktree == "" or .worktree == $worktree)
+    and .instance == $instance and .dirty == false
+    and .backendChangesPending == false and .frontendDependenciesPending == false)
+  ' "$1" >/dev/null
+}

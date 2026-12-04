@@ -2479,7 +2479,7 @@ EOF
   }; then
     dev_lite_required=1
     qa_handoff_rule='Dev 负责改动相关的定向验证，在摘要记录操作、预期、实际结果和仍需全量 QA 的部分。开发代码提交后，Dev worker 在本工作树执行 qa/dev-lite.sh up，检查真实 MySQL、Flyway、登录和平台 API，记录候选 SHA。轻量 QA 通过后才交给 Review。真实引擎和跨系统流程由独立 QA 在固定候选上验收。'
-    qa_handoff_rule+=$'\n   - 依据本次 diff 和 Issue 验收条件设计可执行 Lite 用例，将独立 ES 模块写入 $TMPDIR/dev-lite.test.mjs。使用 node:test 和 node:assert/strict，命名说明前置条件、操作及预期，针对受影响的业务行为断言实际响应，并覆盖相关的边界或失败路径。摘要中说明与改动的对应关系及 Lite 覆盖边界。\n   - 用例在候选 Lite 实例旁的 Node 24 容器运行，使用 fetch(process.env.DEV_LITE_URL + 路径)，认证读取 WORKSPACE_USER、WORKSPACE_PASSWORD 或 QA_CATALOG_VIEWER_USER、QA_CATALOG_VIEWER_PASSWORD，MySQL 只读夹具可用 SOURCE_PASSWORD。仅使用本实例，勿打印凭据。宿主机会执行并保存 TAP 结果；缺少用例或验证失败均退回 Dev。'
+    qa_handoff_rule+=$'\n   - 依据本次 diff 和 Issue 验收条件设计可执行 Lite 用例，将独立 ES 模块写入 $TMPDIR/dev-lite.test.mjs。使用 node:test 和 node:assert/strict，命名说明前置条件、操作及预期，针对受影响的业务行为断言实际响应，并覆盖相关的边界或失败路径。逐项对照验收条件、Review 阻塞项及 E2E 失败场景，说明单测与 Lite 的用例名、触发条件和关键断言。返工时覆盖原失败分支（含实际异常类型及包装方式），检查旧实现会在对应断言失败。只有真实环境可复现的部分注明原因并交接 E2E。\n   - 用例在候选 Lite 实例旁的 Node 24 容器运行，使用 fetch(process.env.DEV_LITE_URL + 路径)，认证读取 WORKSPACE_USER、WORKSPACE_PASSWORD 或 QA_CATALOG_VIEWER_USER、QA_CATALOG_VIEWER_PASSWORD，MySQL 只读夹具可用 SOURCE_PASSWORD。仅使用本实例，勿打印凭据。宿主机会执行并保存 TAP 结果；缺少用例或验证失败均退回 Dev。'
     if [[ -s "$session_dir/dev-lite-rework.md" ]]; then
       qa_handoff_rule+=$'\n   - 上轮轻量 QA 返工反馈：'"$(<"$session_dir/dev-lite-rework.md")"
     fi

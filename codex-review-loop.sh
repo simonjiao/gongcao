@@ -9,6 +9,7 @@ SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_S
 GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
 source "$SCRIPT_DIR/lib/release-handoff.sh"
 source "$SCRIPT_DIR/lib/diff-metrics.sh"
+source "$SCRIPT_DIR/lib/dev-lite-gate.sh"
 
 # 解析所需命令的绝对路径（包含 linuxbrew 路径以定位 codex）
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
@@ -513,6 +514,11 @@ render_review_markdown() {
     + "| 评审模型 | `" + $model + "` |\n"
     + "| 评审时间 | " + $now + " |\n\n"
     + "#### 总结\n" + .summary + "\n\n"
+    + (if any(.requirements_coverage[]?; has("lite_test_review")) then
+        "#### 单测与 Dev Lite 用例复核\n"
+        + ([.requirements_coverage[] | "- " + (.id | esc) + " · 单测：" + (.unit_test_review | esc)
+            + " · Dev Lite：" + (.lite_test_review | esc)] | join("\n")) + "\n\n"
+      else "" end)
     + "#### Issue 要求覆盖核查\n"
     + (if (.requirements_coverage | length) > 0 then
         "| 编号 | 要求 | 状态 | 需实测 | 放行去向 | 证据 / 依据 |\n| --- | --- | --- | --- | --- | --- |\n"
@@ -1049,6 +1055,28 @@ EOF
     pr_diff_section="## PR Diff 摘录"$'\n'"\`\`\`diff"$'\n'"${pr_diff_snippet:-"(空 diff)"}"$'\n'"\`\`\`"
   fi
 
+  lite_review_section=""
+  lite_review_state=unused
+  if [[ "$REPO_SLUG" == simonjiao__airdb ]] || {
+    [[ -z "$REPO" ]] && [[ "$("$GIT_BIN" -C "$REPO_ROOT" remote get-url origin)" =~ github\.com[:/]simonjiao/airdb(\.git)?/?$ ]]
+  }; then
+    lite_review_state=missing
+    lite_review_section="当前候选缺少可核对的 Dev Lite 用例或成功 TAP。给出 request_changes，请 Dev 对当前 SHA 重跑并交接证据。"
+    if [[ -n "$issue_num" ]] && lite_cases="$(dev_lite_review_cases "${SESSIONS_ROOT:-$STATE_ROOT/sessions}/issue-$issue_num" "$issue_num" "$head_sha")"; then
+      lite_review_state=ready
+      lite_tap="${lite_cases%.test.mjs}-$head_sha.tap"
+      lite_review_section="当前 SHA 的 Dev Lite 源文件为 $lite_cases，宿主机 TAP 为 $lite_tap。逐个读取用例、断言和 TAP。"
+    fi
+    lite_review_section+=$'\n逐项从 Issue、diff、历轮阻塞和 E2E 失败记录独立列出要验证的行为，含失败路径。核对候选单测源码与 Lite 用例的前置条件、实际调用和断言，说明旧实现会在哪条断言失败。将核对结果写入每项 requirements_coverage 的 unit_test_review 和 lite_test_review，以及相关 previous_blocker_dispositions 的 evidence；引用测试文件、用例名和断言。某层无法覆盖时写明原因和其他层证据。仅实机可验的部分关联具体 E2E 场景，仍须验证本地可复现部分。缺断言、mock 绕开被修分支或缺少本地可做的回归用例时，给出 request_changes 和具体补测条件。'
+    "$JQ_BIN" '
+      .properties.requirements_coverage.items |= (
+        .required += ["unit_test_review", "lite_test_review"]
+        | .properties += {unit_test_review: {type:"string"}, lite_test_review: {type:"string"}}
+      )
+    ' "$schema_file" > "$schema_file.tmp"
+    mv -- "$schema_file.tmp" "$schema_file"
+  fi
+
   "$CAT_BIN" > "$prompt_file" <<EOF
 你是一名独立、严谨的代码评审者（Independent Reviewer）。请严格依据原始 Issue 要求，评审以下 Pull Request 的实际代码变更。
 
@@ -1064,6 +1092,8 @@ ${pr_body:-"(empty)"}
 
 ## 关联 Issue 要求
 ${issue_section}${e2e_handoff_section}${final_gate_e2e_section}${e2e_baseline_section}${prev_review_section}${blocker_history_section}${rereview_delta_section}
+
+${lite_review_section}
 
 ## 变更规模与测试/QA 复核信号（宿主机实测）
 ${review_metrics_md}
@@ -1163,6 +1193,7 @@ EOF
   codex_rc=0
   if "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "$ENV_BIN" "TMPDIR=${review_tmpdir}" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
     if [[ -s "$verdict_file" ]] && "$JQ_BIN" -e -L "$SCRIPT_DIR" \
+      --arg lite_review "$lite_review_state" \
       --argjson prev_ids "$prev_blocker_ids_json" \
       --arg prior_pass "$prior_e2e_has_pass" \
       --arg prior_anc "$prior_e2e_is_ancestor" '
@@ -1241,6 +1272,10 @@ EOF
       and (.e2e_plan == null or ((.e2e_plan | length) == (.e2e_checks | length)))
       and (.previous_blocker_dispositions | valid_dispositions($curr_ids; $verdict))
       and (.requirements_coverage | valid_requirements($verdict; $e2e_dec; $plan_ids))
+      and (if $lite_review != "unused" and $verdict == "approve" then
+             $lite_review == "ready" and (.requirements_coverage | length > 0 and
+               all((.unit_test_review | nonblank) and (.lite_test_review | nonblank)))
+           else true end)
       and (.requires_human_decision | type == "boolean")
       and ([.blocking_issues[].id] | all(type == "string" and test("^[a-z0-9][a-z0-9-]*$")) and length == (unique | length))
       and (.blocking_issues | all(.verification | nonblank))
