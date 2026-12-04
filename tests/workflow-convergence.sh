@@ -163,7 +163,7 @@ while [[ "$1" != "-o" ]]; do shift; done
 cat > "$MOCK_DIR/last-prompt"
 case "$2" in
   */verdict-*)
-    [[ "${invocation[*]:0:3}" == "-a never exec" ]] || { echo 'Missing explicit review approval policy' >&2; exit 95; }
+    [[ "${invocation[*]:0:3}" == 'exec -c approval_policy="never"' ]] || { echo 'Missing explicit review approval policy' >&2; exit 95; }
     printf '%s\n' codex-review >> "$MOCK_DIR/calls"
     printf '%s\n' "${TMPDIR:-}" >> "$MOCK_DIR/review-tmpdir.log"
     [[ -n "${TMPDIR:-}" && -d "${TMPDIR:-}" ]] || { printf 'Missing review TMPDIR\n' >&2; exit 96; }
