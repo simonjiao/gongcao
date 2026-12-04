@@ -16,15 +16,13 @@ set -euo pipefail
 #      ./start-watch-cron.sh <owner/repo> json [--cron "*/5 * * * *"] [--exclude-issues "405"]
 #
 # 3. 调用当前 Agent 运行时的定时任务 / Cron 工具注册周期巡检：
-#    - Antigravity (`schedule` tool):
-#        CronExpression = json.cron_expression     # 默认 "*/5 * * * *"
-#        ExactTiming    = json.exact_timing        # 默认 false（保留 jitter 避免负载尖峰）
-#        IsDaemon       = json.is_daemon           # 默认 false（任务清零后随对话结束或自动取消）
-#        MaxIterations  = json.max_iterations      # 仅在 > 0 时传入
-#        Prompt         = json.prompt              # 原样传入生成的完整巡检 Prompt
-#      取消方式：队列清零后调用 `manage_task(Action="kill", TaskId="<cron_task_id>")`。
-#    - 其他支持 Cron 的 Agent（如 Claude Code `CronCreate` 等）：
-#        使用相同的 `cron_expression` 与 `prompt` 创建周期任务，并在队列清零后取消对应任务 ID。
+#    使用 json.cron_expression 和 json.prompt，并按配置处理自动取消、运行次数等选项。
+#    每次触发先在本地运行 lib/watch-events.py --repo OWNER/REPO LOG CURSOR COMMAND [ARG ...]。
+#    LOG 为 activity.log，CURSOR 为本巡检专用的游标文件。无新事件只写一行日志；
+#    有新事件时才调用 COMMAND，其标准输入为新增记录，成功退出后推进游标。
+#    COMMAND 负责把巡检 prompt 和新增记录交给选定的 Agent（例如 codex exec -）。
+#    antigravity_schedule_args 是 Antigravity 专用参数映射；按时直接触发模型会产生空闲轮次开销。
+#    当前环境缺少调度能力时说明限制；切换 Agent 前先与用户确认。
 #
 # 4. 启动后立即做一次低开销基线确认：
 #    - 优先直接读取 json.activity_log（如使用 read_file 工具）查看最新状态；
@@ -241,7 +239,8 @@ gongcao 仓库目录：${SCRIPT_DIR}
 
 执行步骤与纪律：
 1. 【低开销本地优先】每次触发先直接读取本地 ${ACTIVITY_LOG} 尾部增量（优先使用文件读取工具，避免不必要的终端命令或权限弹窗）；仅在发现新增 agy:blocked、疑似卡死、或所有在途 PR 已合入需要收尾核对时，再查询 GitHub（gh pr list / gh issue list）。
-2. 【正常推进零打扰】若无新增 agy:blocked 且无需收尾核对，不做额外排查或命令操作，仅输出一行简短状态汇报（包含时间、当前在途 PR/Issue 阶段或最新 activity.log 进展）。
+   - 收到无人处理的 agy:in-progress 事件时，复核 Issue 仍开放且标签未变，检查对应 Issue 锁及关联 PR。已有 worker 或 PR 正在推进则记录现状；确认开发中断且应继续时，将 agy:in-progress 改回 agy:todo，由 Dev worker 重新领取，并报告处理结果。
+2. 【正常推进零打扰】若无无人处理事件、无新增 agy:blocked 且无需收尾核对，不做额外排查或命令操作，仅输出一行简短状态汇报（包含时间、当前在途 PR/Issue 阶段或最新 activity.log 进展）。
 3. 【agy:blocked 根因定位与控制面解阻】若任意 open PR 或在途受管 Issue 出现 agy:blocked：
    - 先读本地日志定位根因：${STATE_ROOT}/e2e/pr-*/、${STATE_ROOT}/reviews/pr-*/、${STATE_ROOT}/final-gate/pr-*/、${STATE_ROOT}/sessions/issue-*/、${STATE_ROOT}/releases/，必要时再查 GitHub PR/Issue 评论。
    - 严禁直接替代 gongcao workflow 执行业务代码修改、手工跑测试、git push 或代跑 E2E；严禁削弱合法测试断言、安全门禁或验收标准。
@@ -400,14 +399,10 @@ activity.log    : ${ACTIVITY_LOG}
 E2E hook 目录   : ${E2E_HOOK_DIR}
 
 === Agent 启动方式 ===
-1. 在 Antigravity 中，直接调用 schedule 工具并传入以下参数（或先运行 \`$0 ${REPO_ARG} json\` 解析 \`antigravity_schedule_args\`）：
-   - CronExpression: "${CRON_EXPR}"
-   - ExactTiming: ${exact_str}
-   - IsDaemon: ${daemon_str}
-   - MaxIterations: ${max_str}（仅在为正整数时传入）
-   - Prompt: 见下方 [PROMPT START] 与 [PROMPT END] 之间的完整文本
-2. 在其他支持 Cron / 定时触发的 Agent 中，使用相同的 5 字段 cron 表达式与 Prompt 注册周期巡检。
-3. 队列清零后，取消已注册的定时任务并输出最终闭环报告。
+1. 调度器按 ${CRON_EXPR} 执行本地事件检查：
+   python3 "${SCRIPT_DIR}/lib/watch-events.py" --repo "${REPO_ARG}" --exclude-issues "${EXCLUDED_ISSUES}" "${ACTIVITY_LOG}" "${STATE_ROOT}/watch-cron.cursor" <巡检命令及参数>
+2. 每轮查询开放的 agy:in-progress Issue，并检查本机对应的 Dev worker 锁。发现无人处理的 Issue 时触发巡检 Agent。无新增事件时只记录一行日志。有事件时，巡检命令将下方完整 Prompt 和标准输入中的新增记录交给当前 Agent。Codex 可通过 \`codex exec -\` 接收。
+3. 巡检命令成功后更新游标。调度器按上方配置处理运行次数和取消条件。
 
 [PROMPT START]
 EOF
