@@ -2195,7 +2195,7 @@ while true; do
 
   # 检测上一轮是否处于 blocked 状态：解除 blocked 后清空旧会话 ID，避免过期阻塞记忆导致 agent 重复自阻塞
   prev_session_was_blocked=0
-  if [[ -s "$blocked_file" ]]; then
+  if [[ -s "$blocked_file" ]] && "$GREP_BIN" -q '[^[:space:]]' "$blocked_file"; then
     prev_session_was_blocked=1
   elif [[ -s "$meta_file" ]] && "$JQ_BIN" -e '.status == "blocked"' "$meta_file" >/dev/null 2>&1; then
     prev_session_was_blocked=1
@@ -2863,7 +2863,7 @@ EOF
             "\n\n#### E2E 已通过子场景防回归说明\n" + .e2e_regression_guard
           else "" end)
       ' "$attempt_result_file" > "$summary_file"
-      "$JQ_BIN" -r '.blocked_reason' "$attempt_result_file" > "$blocked_file"
+      "$JQ_BIN" -r '.blocked_reason | select(length > 0)' "$attempt_result_file" > "$blocked_file"
       "$JQ_BIN" -r '.commit_message' "$attempt_result_file" > "$commit_msg_file"
       proposed_branch="$("$JQ_BIN" -r '.branch_name | split("\n")[0] // ""' "$attempt_result_file")"
     elif [[ -n "$last_hard_size_breach" ]]; then
@@ -2937,7 +2937,7 @@ EOF
     else
       status_detail="Agent 执行异常退出，已停止推进并保留 worktree 与会话记录；排查或补充信息后将标签改回 \`${LABEL_PREFIX}todo\` 可自动续接原会话。${blocked_reason:+$'\n\n'"### 阻塞原因"$'\n'"${blocked_reason}"}${summary_text:+$'\n\n'"### 摘要"$'\n'"${summary_text}"}"
     fi
-  elif [[ -n "$blocked_reason" ]]; then
+  elif [[ "$blocked_reason" =~ [^[:space:]] ]]; then
     (( merge_in_progress == 1 )) && "$GIT_BIN" -C "$wt_dir" merge --abort >/dev/null 2>&1 || true
     (( cherry_pick_in_progress == 1 )) && "$GIT_BIN" -C "$wt_dir" cherry-pick --abort >/dev/null 2>&1 || true
     final_status="blocked"

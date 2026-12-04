@@ -1301,8 +1301,12 @@ set_issue 44 "Lite 业务断言失败" "修复后重新验证"
 run_dev_loop codex 1 env MOCK_CASE_FAIL=1
 assert_calls 1 'set-state issue 44 changes-requested'
 assert_calls 0 'set-state issue 44 in-review'
+[[ ! -s "$state_dir/sessions/issue-44/blocked.md" ]] || fail '空阻塞原因应写成空文件'
+printf ' \t\n' > "$state_dir/sessions/issue-44/blocked.md"
+: > "$fixture/codex-args.log"
 jq 'map(.labels=[{name:"agy:changes-requested"}])' "$fixture/issues.json" > "$fixture/changes-issues.json"
 run_dev_loop codex 1
+grep -Fq 'resume thread-abc-123' "$fixture/codex-args.log" || fail '空白 blocked.md 不应清空返工会话'
 assert_calls 1 'set-state issue 44 in-review'
 grep -Fq '上轮轻量 QA 返工反馈' "$state_dir/sessions/issue-44/prompt.md" || fail 'Dev did not receive Lite failure diagnostics'
 rm "$fixture/changes-issues.json"
