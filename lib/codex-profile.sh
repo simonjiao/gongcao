@@ -28,5 +28,5 @@ init_codex_review_profile() {
   esac
 
   CODEX_PROFILE_DIR="$(cd -- "$profile_dir" && pwd -P)"
-  CODEX_CMD=("$env_bin" "CODEX_HOME=$CODEX_PROFILE_DIR" "$CODEX_BIN")
+  CODEX_CMD=("$env_bin" "CODEX_HOME=$CODEX_PROFILE_DIR" "$CODEX_BIN" --disable apps)
 }

@@ -158,10 +158,13 @@ if [[ "${CODEX_HOME:-}" != "$expected_home" ]]; then
   printf 'Unexpected CODEX_HOME=%q (expected %q)\n' "${CODEX_HOME:-}" "$expected_home" >&2
   exit 97
 fi
+[[ " $* " == *" --disable apps "* ]] || exit 95
+worker_args=" $* "
 while [[ "$1" != "-o" ]]; do shift; done
 cat > "$MOCK_DIR/last-prompt"
 case "$2" in
   */verdict-*)
+    [[ "$worker_args" == *" -s read-only "* && "$worker_args" == *" -a never "* ]] || exit 95
     printf '%s\n' codex-review >> "$MOCK_DIR/calls"
     printf '%s\n' "${TMPDIR:-}" >> "$MOCK_DIR/review-tmpdir.log"
     [[ -n "${TMPDIR:-}" && -d "${TMPDIR:-}" ]] || { printf 'Missing review TMPDIR\n' >&2; exit 96; }
@@ -182,6 +185,7 @@ case "$2" in
     fi
     ;;
   */decision-*)
+    [[ "$worker_args" == *" -s read-only "* && "$worker_args" == *" -a never "* ]] || exit 95
     printf '%s\n' codex-final >> "$MOCK_DIR/calls"
     cat "$MOCK_DIR/decision.json" > "$2"
     ;;

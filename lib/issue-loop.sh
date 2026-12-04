@@ -85,6 +85,7 @@ else
   if [[ "$DEV_ACTION" == "login" ]]; then
     exec "${dev_command[@]}" login
   fi
+  dev_command+=(--disable apps -c sandbox_workspace_write.network_access=false)
 fi
 "${SCRIPT_DIR}/check-deps.sh" --engine "$DEV_ENGINE"
 

@@ -118,6 +118,7 @@ prepare_release() (
       CANDIDATE_SHA="$sha" \
       BASE_BRANCH="$base" \
       GONGCAO_SCRIPT_DIR="$SCRIPT_DIR" \
+      GONGCAO_RELEASE_PATH="$PATH" PATH="$SCRIPT_DIR/lib/release-bin:$PATH" \
       "$RELEASE_ACCEPTANCE_RUNNER" "$report" "$ci" "$dir"
     ) >"$dir/acceptance-run.log" 2>&1; then
       printf 'Issue #%s：发布验收入口已结束，结果见真实验收报告。\n' "$issue"

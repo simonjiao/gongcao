@@ -7,6 +7,7 @@ trap 'rm -rf -- "$fixture"' EXIT
 mkdir -p "$fixture/workflow/lib" "$fixture/repo/qa/ci" "$fixture/repo/docs/acceptance/release" "$fixture/repo/scripts"
 cp "$repo_dir"/{cleanup-merged,release-loop}.sh "$fixture/workflow/"
 cp "$repo_dir/lib/release-handoff.sh" "$fixture/workflow/lib/"
+cp -r "$repo_dir/lib/release-bin" "$fixture/workflow/lib/"
 source "$repo_dir/lib/release-handoff.sh"
 
 export STATE_ROOT="$fixture/state" REPO_DIR="$fixture/repo" REPO=example/fixture GONGCAO_HOME="$fixture/home" TEST_DIR="$fixture"
@@ -89,11 +90,19 @@ bash "$fixture/workflow/release-loop.sh" --once
 [[ "$(grep -Fxc build "$fixture/calls")" == "1" ]]
 [[ "$(grep -Fc "[release] PR #7 (Issue #66) -> candidate-ready" "$STATE_ROOT/activity.log")" == "1" ]]
 
+mkdir -p "$fixture/bin"
+cat > "$fixture/bin/codex" <<'EOF'
+#!/usr/bin/bash
+[[ "$*" == "--disable apps exec -" ]]
+EOF
+chmod +x "$fixture/bin/codex"
+export PATH="$fixture/bin:$PATH"
 cat > "$fixture/acceptance" <<'EOF'
 #!/usr/bin/bash
 set -euo pipefail
 [[ -f "$1" && -f "$2/candidate.json" && -f "$3/handoff.json" ]]
 [[ "$ISSUE_NUM" == "66" && "$PR_NUM" == "7" ]]
+codex exec -
 printf '%s\n' acceptance >> "$TEST_DIR/calls"
 printf '%s\n' '### Owner GO 审阅摘要（fixture）' > "$3/acceptance-summary.md"
 EOF
