@@ -73,7 +73,7 @@ CODEX_REASONING_EFFORT="${CODEX_REASONING_EFFORT:-xhigh}" # 默认推理强度 x
 # E2E 需要启服务、访问本地数据库/端口/浏览器等；默认使用 danger-full-access 且免交互确认
 CODEX_E2E_SANDBOX="${CODEX_E2E_SANDBOX:-danger-full-access}"
 CODEX_E2E_BYPASS_APPROVALS="${CODEX_E2E_BYPASS_APPROVALS:-1}" # 1=传 --dangerously-bypass-approvals-and-sandbox；0=仅传 -s "$CODEX_E2E_SANDBOX"
-CODEX_TIMEOUT="${CODEX_TIMEOUT:-30m}"        # 单次 E2E 验收超时上限，防止环境挂死
+CODEX_TIMEOUT="${CODEX_TIMEOUT:-40m}"        # 单次 E2E 验收超时上限，防止环境挂死
 MAX_DIFF_BYTES="${MAX_DIFF_BYTES:-40000}"    # 嵌入 prompt 的 diff 最大字节数
 MAX_E2E_ROUNDS="${MAX_E2E_ROUNDS:-3}"        # 最大连续 E2E fail 打回轮数（pass 后清零，blocked 环境受阻不计入），超过则切 blocked
 MAX_REPEAT_E2E_STAGE="${MAX_REPEAT_E2E_STAGE:-2}" # 同一 failure_stage 连续 return_to_dev 达到此次数时直接短路切 blocked（防离线 Dev 盲猜）

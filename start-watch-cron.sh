@@ -72,7 +72,7 @@ usage() {
   # 3. 附带临时收尾规则（例如 PR 过 E2E 后把临时超时恢复默认值）
   ./start-watch-cron.sh simonjiao/airdb prompt \
     --exclude-issues 405 \
-    --extra-note "当 PR #559 通过 E2E 且 e2e.1 空闲时，将临时 CODEX_TIMEOUT=90m 恢复为默认 30m"
+    --extra-note "当 PR #559 通过 E2E 且 e2e.1 空闲时，将临时 CODEX_TIMEOUT=90m 恢复为默认 40m"
 
   # 4. 执行一次只读本地 + GitHub 快照检查
   ./start-watch-cron.sh simonjiao/airdb check --exclude-issues 405 --with-gh

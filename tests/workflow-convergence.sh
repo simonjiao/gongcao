@@ -1213,7 +1213,7 @@ grep -Fq '提关闭条件时尊重预算' "$fixture/last-prompt" || fail 'Review
 grep -Fq '不因“只看增量”而放过真实漏洞' "$fixture/last-prompt" || fail 'Review 提示词缺少复审真实严重漏洞豁免规则'
 rm -f "$fixture/issue.json"
 
-# 21. E2E 超时（exit=124）默认不重试，清理现场后立刻切 blocked（防止反复白跑 30m 卡死队列）
+# 21. E2E 超时（exit=124）默认不重试，清理现场后立刻切 blocked（防止反复超时 卡死队列）
 cp "$fixture/original-comment" "$fixture/review-comment"
 jq -n --arg sha "$MOCK_SHA" '[{number: 7, title:"Fixture timeout", body:"Closes #42", url:"https://example.invalid/pull/7",
   headRefName:"main", baseRefName:"main", headRefOid:$sha, mergeable:"MERGEABLE", updatedAt:"e2e-timeout-1"}]' > "$fixture/pr.json"
