@@ -79,14 +79,14 @@ parse_issue_prod_budget() {
   local text="${1:-}"
   local match="" nums="" upper="0" n=""
   if [[ -z "$text" ]]; then
-    printf '0'
+    printf '%s' "${2:-0}"
     return
   fi
 
   text="$(filter_total_budget_text "$text")"
-  match="$(printf '%s' "$text" | grep -oiE '((^|[^a-zA-Z0-9_])prod(uction)?([[:space:]]+code)?([[:space:]]+budget)?|生产代码|生产参考|生产规模|生产新增|生产约|产品代码)[^0-9\n]{0,12}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
+  match="$(printf '%s' "$text" | grep -oiE '((^|[^a-zA-Z0-9_])prod(uction)?([[:space:]]+code)?([[:space:]]+budget)?|生产代码|生产参考|生产规模|生产新增|生产约|产品代码)[^0-9，,；;。、]{0,12}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
   if [[ -z "$match" ]]; then
-    printf '0'
+    printf '%s' "${2:-0}"
     return
   fi
 
@@ -105,14 +105,14 @@ parse_issue_test_budget() {
   local text="${1:-}"
   local match="" nums="" upper="0" n=""
   if [[ -z "$text" ]]; then
-    printf '0'
+    printf '%s' "${2:-0}"
     return
   fi
 
   text="$(filter_total_budget_text "$text")"
-  match="$(printf '%s' "$text" | grep -oiE '(必要测试|内部测试|单元测试|测试代码|测试规模|test budget|tests?)[^0-9\n]{0,12}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
+  match="$(printf '%s' "$text" | grep -oiE '(必要测试|内部测试|单元测试|测试代码|测试规模|test budget|tests?)[^0-9，,；;。、]{0,12}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
   if [[ -z "$match" ]]; then
-    printf '0'
+    printf '%s' "${2:-0}"
     return
   fi
 
@@ -124,6 +124,25 @@ parse_issue_test_budget() {
     fi
   done <<<"$nums"
   printf '%s' "$upper"
+}
+
+# Dev 启动前校验。缺少整单预算或某项显式估算无法解析时，由宿主机报告 blocked。
+issue_budget_error() {
+  local body="$1" prod="$2" tests="$3" qa="$4"
+  local missing="" text
+  text="$(filter_total_budget_text "$body")"
+  if [[ "$prod" == missing && "$tests" == missing && "$qa" == missing ]]; then
+    missing="未识别到生产代码、内部测试或长期 QA 的有效整单预算"
+  else
+    local declaration='[[:space:]]*([:：]|(粗估|估算|预算|参考|约)|[0-9])'
+    if [[ "$prod" == missing && "$text" =~ (生产代码|生产规模|生产参考|生产新增|生产约|产品代码|production[[:space:]]+code[[:space:]]+budget)${declaration} ]]; then missing+=" 生产代码"; fi
+    if [[ "$tests" == missing && "$text" =~ (内部测试|必要测试|测试规模|单元测试|测试代码|test[[:space:]]+budget)${declaration} ]]; then missing+=" 内部测试"; fi
+    if [[ "$qa" == missing && "$text" =~ (长期[[:space:]]*QA|QA[[:space:]]*(驱动|入口|预算)|qa[[:space:]]+budget)${declaration} ]]; then missing+=" 长期QA"; fi
+    [[ -z "$missing" ]] || missing="无法解析已声明的预算：${missing# }"
+  fi
+  if [[ -n "$missing" ]]; then
+    printf '%s。请在 Issue 正文逐项写整单新增行数，例如「生产代码：320–540 行」「内部测试：80–150 行」「长期 QA 预算：0–50 行」，再交回 Dev。' "$missing"
+  fi
 }
 
 # 计算相对 base_ref 的分类增删行数统计（输出紧凑 JSON）
@@ -167,11 +186,11 @@ compute_diff_metrics() {
 
   local numstat_out="" added_out="" af=""
   if [[ "$target" == "WORKTREE" ]]; then
-    numstat_out="$("$git_bin" -C "$wt" diff --numstat "$compare_base" 2>/dev/null || true)"
-    added_out="$("$git_bin" -C "$wt" diff --diff-filter=A --name-only "$compare_base" 2>/dev/null || true)"
+    numstat_out="$("$git_bin" -C "$wt" -c core.quotePath=false diff --numstat "$compare_base" 2>/dev/null || true)"
+    added_out="$("$git_bin" -C "$wt" -c core.quotePath=false diff --diff-filter=A --name-only "$compare_base" 2>/dev/null || true)"
   else
-    numstat_out="$("$git_bin" -C "$wt" diff --numstat "${compare_base}..${target}" 2>/dev/null || true)"
-    added_out="$("$git_bin" -C "$wt" diff --diff-filter=A --name-only "${compare_base}..${target}" 2>/dev/null || true)"
+    numstat_out="$("$git_bin" -C "$wt" -c core.quotePath=false diff --numstat "${compare_base}..${target}" 2>/dev/null || true)"
+    added_out="$("$git_bin" -C "$wt" -c core.quotePath=false diff --diff-filter=A --name-only "${compare_base}..${target}" 2>/dev/null || true)"
   fi
   while IFS= read -r af; do
     [[ -z "$af" ]] && continue
@@ -316,14 +335,14 @@ parse_issue_qa_budget() {
   local text="${1:-}"
   local match="" nums="" upper="0" n=""
   if [[ -z "$text" ]]; then
-    printf '0'
+    printf '%s' "${2:-0}"
     return
   fi
 
   text="$(filter_total_budget_text "$text")"
   match="$(printf '%s' "$text" | grep -oiE '((^|[^a-zA-Z0-9_])(qa|e2e)[[:space:]]+(driver|script|budget)|QA[[:space:]]*(驱动|入口|脚本|估算|预算|参考|约)|长期[[:space:]]*QA[[:space:]]*(约|估算|预算|参考))[:：约 ]{0,6}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
   if [[ -z "$match" ]]; then
-    printf '0'
+    printf '%s' "${2:-0}"
     return
   fi
 
@@ -388,21 +407,21 @@ evaluate_size_review_triggers() {
     ' <<<"$metrics_json" 2>/dev/null || true
 }
 
-# 硬规模门禁：仅对 Issue 显式给出参考/估算预算的维度（prod/test/qa > 0）检查是否超出硬倍率上限（默认 150% = 1.5x）；
+# 硬规模门禁：仅对 Issue 显式给出参考/估算预算的维度（包含显式 0 行；missing 表示该项未指定）检查是否超出硬倍率上限（默认 150% = 1.5x）；
 # 未写显式预算的维度（如纯 QA 单未写 QA 行数预算）绝不做一刀切硬拦，仅走软自查与说明。
 # 注：纯 QA 单（prod.added == 0）的 QA 驱动预算仅统计长期 QA 驱动本身（扣除 qa_test 自身单测），避免 QA 驱动与 QA 单测重复挤压同一上限；
 # 功能 PR（prod.added > 0）仍按 .qa.added 合并统计，防止在功能 PR 中借 qa/test_* 绕过 QA 预算。
 evaluate_hard_size_breaches() {
   local jq_bin="$1"
   local metrics_json="$2"
-  local test_budget="${3:-0}"
-  local prod_budget="${4:-0}"
-  local qa_budget="${5:-0}"
+  local test_budget="${3:-missing}"
+  local prod_budget="${4:-missing}"
+  local qa_budget="${5:-missing}"
   local mult_pct="${6:-${HARD_SIZE_MULTIPLIER_PCT:-150}}"
 
-  [[ "$test_budget" =~ ^[0-9]+$ ]] || test_budget=0
-  [[ "$prod_budget" =~ ^[0-9]+$ ]] || prod_budget=0
-  [[ "$qa_budget" =~ ^[0-9]+$ ]] || qa_budget=0
+  [[ "$test_budget" =~ ^[0-9]+$ ]] || test_budget=-1
+  [[ "$prod_budget" =~ ^[0-9]+$ ]] || prod_budget=-1
+  [[ "$qa_budget" =~ ^[0-9]+$ ]] || qa_budget=-1
   [[ "$mult_pct" =~ ^[0-9]+$ ]] || mult_pct=150
 
   if (( mult_pct <= 0 )); then
@@ -419,15 +438,15 @@ evaluate_hard_size_breaches() {
     def qa_effective: (if .prod.added == 0 then (.qa.added - (.qa_test.added // 0)) else .qa.added end);
     def qa_test_note: (if .prod.added == 0 and ((.qa_test.added // 0) > 0) then "（不含 QA 自身单测 +" + ((.qa_test.added // 0) | tostring) + " 行）" else "" end);
     [
-      (if $prod_budget > 0 and (.prod.added > cap($prod_budget)) then
+      (if $prod_budget >= 0 and (.prod.added > cap($prod_budget)) then
         (cap($prod_budget)) as $c
         | "- 生产代码新增 +" + (.prod.added | tostring) + " 行，超过 Issue 参考上限（" + ($prod_budget | tostring) + " 行）的 " + ($mult_pct | tostring) + "% 硬上限（" + ($c | tostring) + " 行），至少还需精简 " + ((.prod.added - $c) | tostring) + " 行"
       else empty end),
-      (if $test_budget > 0 and (.test.added > cap($test_budget)) then
+      (if $test_budget >= 0 and (.test.added > cap($test_budget)) then
         (cap($test_budget)) as $c
         | "- 内部测试新增 +" + (.test.added | tostring) + " 行，超过 Issue 估算上限（" + ($test_budget | tostring) + " 行）的 " + ($mult_pct | tostring) + "% 硬上限（" + ($c | tostring) + " 行），至少还需精简 " + ((.test.added - $c) | tostring) + " 行"
       else empty end),
-      (if $qa_budget > 0 and (qa_effective > cap($qa_budget)) then
+      (if $qa_budget >= 0 and (qa_effective > cap($qa_budget)) then
         (cap($qa_budget)) as $c
         | "- QA 维护入口/驱动新增 +" + (qa_effective | tostring) + " 行" + qa_test_note + "，超过 Issue QA 估算上限（" + ($qa_budget | tostring) + " 行）的 " + ($mult_pct | tostring) + "% 硬上限（" + ($c | tostring) + " 行），至少还需精简 " + ((qa_effective - $c) | tostring) + " 行"
       else empty end)

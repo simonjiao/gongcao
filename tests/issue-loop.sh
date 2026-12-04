@@ -338,7 +338,7 @@ PATH="$fixture/bin-no-agy:/usr/bin:/bin" bash "$fixture/workflow/check-deps.sh" 
 printf 'complete' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
 : > "$fixture/codex-tmpdir.log"
-set_issue 10 "测试正常开发" "完整需求描述-10"
+set_issue 10 "测试正常开发" "完整需求描述-10；生产参考 2000 行"
 run_dev_loop codex 1 env CODEX_REASONING_EFFORT=""
 assert_calls 1 'set-state issue 10 in-review'
 if grep -Fq 'model_reasoning_effort' "$fixture/codex-args.log"; then
@@ -356,7 +356,7 @@ grep -Fq '不派生 QA 自身单元测试' "$fixture/prompt-1.txt" || fail 'code
 printf 'schema-retry' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
 : > "$fixture/codex-args.log"
-set_issue 11 "测试 Schema 自动重试" "完整需求描述-11"
+set_issue 11 "测试 Schema 自动重试" "完整需求描述-11；生产参考 2000 行"
 run_dev_loop codex 2
 assert_calls 1 'set-state issue 11 in-review'
 [[ "$(<"$fixture/codex-count")" == "2" ]] || fail 'Schema 重试次数不符合预期'
@@ -365,7 +365,7 @@ grep -Fq 'resume thread-abc-123' "$fixture/codex-args.log" || fail 'Schema 重�
 # 4. Codex 返回 status=blocked -> 标为 blocked 且不创建 PR
 printf 'blocked' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 12 "测试主动阻塞" "完整需求描述-12"
+set_issue 12 "测试主动阻塞" "完整需求描述-12；生产参考 2000 行"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 12 blocked'
 if grep -Fq 'ensure-pr 12 ' "$fixture/calls"; then
@@ -375,7 +375,7 @@ fi
 # 5. 超时重试 -> 续接原会话并使用精简提示词（不重复粘贴原 Issue 正文）
 printf 'timeout-then-ok' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 13 "测试超时续接" "UNIQUE_ISSUE_BODY_MARKER_13"
+set_issue 13 "测试超时续接" "UNIQUE_ISSUE_BODY_MARKER_13；生产参考 2000 行"
 run_dev_loop codex 2
 assert_calls 1 'set-state issue 13 in-review'
 grep -Fq 'UNIQUE_ISSUE_BODY_MARKER_13' "$fixture/prompt-1.txt" || fail '首轮提示词缺少 Issue 正文'
@@ -386,7 +386,7 @@ fi
 # 6. Codex 英文时长限流（try again in 10 minutes）-> 写入 codex 独立冷却文件且不阻塞 agy
 printf 'quota-worded' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 14 "测试按引擎隔离冷却" "完整需求描述-14"
+set_issue 14 "测试按引擎隔离冷却" "完整需求描述-14；生产参考 2000 行"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 14 todo'
 [[ -s "$state_dir/quota_reset_until.codex" ]] || fail '未写入按引擎隔离的 quota_reset_until.codex'
@@ -446,7 +446,7 @@ expected_ff_parent="$(git -C "$fixture/peer" rev-parse HEAD)"
 
 printf 'complete' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 15 "测试干净落后快进" "需求-15"
+set_issue 15 "测试干净落后快进" "需求-15；生产参考 2000 行"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 15 in-review'
 git -C "$state_dir/worktrees/issue-15" merge-base --is-ancestor "$expected_ff_parent" HEAD \
@@ -466,7 +466,7 @@ printf 'd1\n' >> "$fixture/peer/dirty.txt" && git -C "$fixture/peer" commit -qam
 git -C "$fixture/peer" push -q origin feat/sync-dirty
 
 printf '0\n' > "$fixture/codex-count"
-set_issue 16 "测试脏树保护" "需求-16"
+set_issue 16 "测试脏树保护" "需求-16；生产参考 2000 行"
 REMOTE_CONFLICT_STRATEGY=block run_dev_loop codex 1
 assert_calls 1 'set-state issue 16 blocked'
 [[ "$(<"$fixture/codex-count")" == "0" ]] || fail 'REMOTE_CONFLICT_STRATEGY=block 脏树落后场景不应启动 Codex'
@@ -488,14 +488,14 @@ git -C "$fixture/peer" commit -qam 'remote-diverge'
 git -C "$fixture/peer" push -q origin feat/sync-diverge
 
 printf '0\n' > "$fixture/codex-count"
-set_issue 17 "测试分叉保护" "需求-17"
+set_issue 17 "测试分叉保护" "需求-17；生产参考 2000 行"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 17 blocked'
 [[ "$(<"$fixture/codex-count")" == "0" ]] || fail '历史分叉场景不应启动 Codex'
 
 # 10. ready-for-agent 标签等同 agy:todo：仅带 ready-for-agent 的 Issue 可被认领，并与 agy:todo 合并去重按编号 FIFO 执行
 printf '[]\n' > "$fixture/issues.json"
-jq -n '[{number:18, title:"仅带ready-for-agent", body:"需求-18", url:"https://example.invalid/issues/18", state:"OPEN", labels:[{name:"ready-for-agent"}]}]' \
+jq -n '[{number:18, title:"仅带ready-for-agent", body:"需求-18；生产参考 2000 行", url:"https://example.invalid/issues/18", state:"OPEN", labels:[{name:"ready-for-agent"}]}]' \
   > "$fixture/ready-issues.json"
 printf 'complete' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
@@ -560,7 +560,7 @@ jq -e '
 
 # 12. 评审返工：Issue 正文先于返工清单 + 缺少逐项证据时续接原会话补齐 + 兼容旧版评论与 approve 评论
 printf '[]\n' > "$fixture/issues.json"
-jq -n '[{number:19, title:"测试返工逐项证据", body:"UNIQUE_ISSUE_19_BODY", url:"https://example.invalid/issues/19", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
+jq -n '[{number:19, title:"测试返工逐项证据", body:"UNIQUE_ISSUE_19_BODY；生产参考 2000 行", url:"https://example.invalid/issues/19", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
   > "$fixture/changes-issues.json"
 cat > "$fixture/review-comment.md" <<'EOF'
 ### Codex 独立评审报告
@@ -685,18 +685,21 @@ bash -euo pipefail -c '
   jq -e ".prod.added == 261 and .top_files[0].path == \"new_large.py\" and .top_files[0].is_new == true and .top_files[0].added == 260 and .top_files[1].path == \"existing.py\" and .top_files[1].is_new == false" <<<"$m_json" >/dev/null
   trig="$(evaluate_size_review_triggers jq "$m_json" 0 200)"
   grep -Fq "生产代码新增 +261 行，超出 Issue 参考上限 200 行" <<<"$trig"
-  hard_ok="$(evaluate_hard_size_breaches jq "$m_json" 0 200 0 150)"
+  hard_ok="$(evaluate_hard_size_breaches jq "$m_json" missing 200 missing 150)"
   [[ -z "$hard_ok" ]]
-  hard_hit="$(evaluate_hard_size_breaches jq "$m_json" 0 160 0 150)"
+  hard_hit="$(evaluate_hard_size_breaches jq "$m_json" missing 160 missing 150)"
   grep -Fq "硬上限（240 行），至少还需精简 21 行" <<<"$hard_hit"
   qa_only_json="{\"prod\":{\"added\":0,\"deleted\":0,\"files\":0},\"test\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa\":{\"added\":260,\"deleted\":0,\"files\":1},\"qa_test\":{\"added\":0,\"deleted\":0,\"files\":0},\"docs\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa_infra_files\":[],\"qa_test_files\":[],\"top_files\":[],\"test_or_qa_changed\":true}"
-  [[ -z "$(evaluate_hard_size_breaches jq "$qa_only_json" 0 0 0 150)" ]]
-  grep -Fq "硬上限（150 行），至少还需精简 110 行" <<<"$(evaluate_hard_size_breaches jq "$qa_only_json" 0 0 100 150)"
+  [[ -z "$(evaluate_hard_size_breaches jq "$qa_only_json" missing missing missing 150)" ]]
+  grep -Fq "硬上限（150 行），至少还需精简 110 行" <<<"$(evaluate_hard_size_breaches jq "$qa_only_json" missing missing 100 150)"
   qa_only_split_json="{\"prod\":{\"added\":0,\"deleted\":0,\"files\":0},\"test\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa\":{\"added\":223,\"deleted\":0,\"files\":6},\"qa_test\":{\"added\":102,\"deleted\":0,\"files\":2},\"docs\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa_infra_files\":[],\"qa_test_files\":[\"qa/test_environment.py\",\"qa/test-browser-runtime.cjs\"],\"top_files\":[],\"test_or_qa_changed\":true}"
-  [[ -z "$(evaluate_hard_size_breaches jq "$qa_only_split_json" 0 0 100 150)" ]]
+  [[ -z "$(evaluate_hard_size_breaches jq "$qa_only_split_json" missing missing 100 150)" ]]
   grep -Fq "QA 维护入口/驱动新增 +121 行（不含 QA 自身单测 +102 行），超出 Issue QA 估算上限 100 行" <<<"$(evaluate_size_review_triggers jq "$qa_only_split_json" 0 0 100)"
   feat_with_qa_test_json="{\"prod\":{\"added\":50,\"deleted\":0,\"files\":1},\"test\":{\"added\":10,\"deleted\":0,\"files\":1},\"qa\":{\"added\":223,\"deleted\":0,\"files\":6},\"qa_test\":{\"added\":102,\"deleted\":0,\"files\":2},\"docs\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa_infra_files\":[],\"qa_test_files\":[\"qa/test_environment.py\"],\"top_files\":[],\"test_or_qa_changed\":true}"
-  grep -Fq "硬上限（150 行），至少还需精简 73 行" <<<"$(evaluate_hard_size_breaches jq "$feat_with_qa_test_json" 0 0 100 150)"
+  grep -Fq "硬上限（150 行），至少还需精简 73 行" <<<"$(evaluate_hard_size_breaches jq "$feat_with_qa_test_json" missing missing 100 150)"
+  [[ "$(parse_issue_prod_budget "生产代码：0 行" missing)" == 0 ]]
+  [[ "$(parse_issue_prod_budget "生产代码：待定，内部测试：80 行" missing)" == missing ]]
+  grep -Fq "硬上限（0 行）" <<<"$(evaluate_hard_size_breaches jq "$m_json" missing 0 missing 150)"
   qa_bloat_json="{\"prod\":{\"added\":80,\"deleted\":0,\"files\":1},\"test\":{\"added\":20,\"deleted\":0,\"files\":1},\"qa\":{\"added\":120,\"deleted\":0,\"files\":2},\"qa_test\":{\"added\":60,\"deleted\":0,\"files\":1},\"docs\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa_infra_files\":[],\"qa_test_files\":[\"qa/test_environment.py\"],\"top_files\":[],\"test_or_qa_changed\":true}"
   qa_bloat_trig="$(evaluate_size_review_triggers jq "$qa_bloat_json" 0 0 0)"
   grep -Fq "QA 维护入口/驱动新增 +120 行已超过生产代码增量（+80 行）" <<<"$qa_bloat_trig"
@@ -736,7 +739,7 @@ bash -euo pipefail -c '
 
 # 14. E2E 返工回归保护门禁：注入上轮 E2E 已通过子场景保护清单，改动 qa/ 缺少 e2e_regression_guard 时自动 resume 补齐
 printf '[]\n' > "$fixture/issues.json"
-jq -n '[{number:21, title:"测试 E2E 回归保护门禁", body:"UNIQUE_ISSUE_21_BODY", url:"https://example.invalid/issues/21", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
+jq -n '[{number:21, title:"测试 E2E 回归保护门禁", body:"UNIQUE_ISSUE_21_BODY；生产参考 2000 行", url:"https://example.invalid/issues/21", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
   > "$fixture/changes-issues.json"
 cat > "$fixture/e2e-comment.md" <<'EOF'
 ### Codex 独立 E2E 验收报告
@@ -770,7 +773,7 @@ rm -f "$fixture/changes-issues.json" "$fixture/e2e-comment.md"
 
 # 15. E2E return_to_dev（codex-e2e-meta）触发 Dev 注入阻塞清单、blocker_resolutions 强校验与原会话补齐
 printf '[]\n' > "$fixture/issues.json"
-jq -n '[{number:22, title:"测试E2E退回关闭校验", body:"UNIQUE_ISSUE_22_BODY", url:"https://example.invalid/issues/22", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
+jq -n '[{number:22, title:"测试E2E退回关闭校验", body:"UNIQUE_ISSUE_22_BODY；生产参考 2000 行", url:"https://example.invalid/issues/22", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
   > "$fixture/changes-issues.json"
 cat > "$fixture/review-comment.md" <<'EOF'
 <!-- codex-review-meta:{"head_sha":"abc123","verdict":"approve","e2e_decision":"run_e2e","e2e_reused_sha":"","e2e_checks":["E1"],"blocking_issues":[]} -->
@@ -834,7 +837,7 @@ remote_17a="$(git -C "$fixture/peer" rev-parse HEAD)"
 
 printf 'complete' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 34 "落后脏树无冲突恢复" "需求-34"
+set_issue 34 "落后脏树无冲突恢复" "需求-34；生产参考 2000 行"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 34 in-review'
 git -C "$state_dir/worktrees/issue-34" merge-base --is-ancestor "$remote_17a" HEAD \
@@ -860,7 +863,7 @@ git -C "$fixture/peer" push -q origin feat/rc-dirty-conf
 
 printf 'resolve-conflict' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 24 "落后脏树冲突交Dev" "需求-24"
+set_issue 24 "落后脏树冲突交Dev" "需求-24；生产参考 2000 行"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 24 in-review'
 grep -Fq '必须先解决的 Git 远端分支同步冲突' "$fixture/prompt-1.txt" || fail '16b 未注入远端同步冲突提示'
@@ -886,7 +889,7 @@ remote_16c="$(git -C "$fixture/peer" rev-parse HEAD)"
 
 printf 'complete' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 25 "正常双边分叉无冲突合并" "需求-25"
+set_issue 25 "正常双边分叉无冲突合并" "需求-25；生产参考 2000 行"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 25 in-review'
 git -C "$state_dir/worktrees/issue-25" merge-base --is-ancestor "$remote_16c" HEAD \
@@ -912,7 +915,7 @@ remote_16d="$(git -C "$fixture/peer" rev-parse HEAD)"
 
 printf 'resolve-conflict' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 26 "正常双边分叉冲突交Dev" "需求-26"
+set_issue 26 "正常双边分叉冲突交Dev" "需求-26；生产参考 2000 行"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 26 in-review'
 grep -Fq 'conflict.txt' "$fixture/prompt-1.txt" || fail '16d 提示词未列出冲突文件 conflict.txt'
@@ -941,7 +944,7 @@ new_16e="$(git -C "$fixture/peer" rev-parse HEAD)"
 
 printf 'complete' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 27 "远端force-push无本地增量对齐" "需求-27"
+set_issue 27 "远端force-push无本地增量对齐" "需求-27；生产参考 2000 行"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 27 in-review'
 [[ ! -f "$state_dir/worktrees/issue-27/dropped.txt" ]] || fail '16e 错误复活了远端 force-push 删除的 dropped.txt'
@@ -970,7 +973,7 @@ new_16f1="$(git -C "$fixture/peer" rev-parse HEAD)"
 
 printf 'complete' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 28 "远端force-push精准移植单提交" "需求-28"
+set_issue 28 "远端force-push精准移植单提交" "需求-28；生产参考 2000 行"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 28 in-review'
 [[ ! -f "$state_dir/worktrees/issue-28/drop2.txt" ]] || fail '16f-1 错误复活了远端删除的 drop2.txt'
@@ -996,7 +999,7 @@ new_16f2="$(git -C "$fixture/peer" rev-parse HEAD)"
 
 printf 'resolve-conflict' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 29 "远端force-push单提交冲突交Dev" "需求-29"
+set_issue 29 "远端force-push单提交冲突交Dev" "需求-29；生产参考 2000 行"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 29 in-review'
 grep -Fq 'fp-conf.txt' "$fixture/prompt-1.txt" || fail '16f-2 未把 force-push 冲突文件注入 Dev 提示词'
@@ -1022,7 +1025,7 @@ git -C "$fixture/peer" commit -q --amend -am 'fp-multi-amended'
 git -C "$fixture/peer" push -q --force origin feat/rc-fp-multi
 
 printf '0\n' > "$fixture/codex-count"
-set_issue 30 "远端force-push多提交冲突阻断" "需求-30"
+set_issue 30 "远端force-push多提交冲突阻断" "需求-30；生产参考 2000 行"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 30 blocked'
 [[ "$(<"$fixture/codex-count")" == "0" ]] || fail '16g 多提交 force-push 冲突不应盲目启动 Codex'
@@ -1052,7 +1055,7 @@ chmod +x "$fixture/race-hook.sh"
 
 printf 'push-race-clean' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 31 "推送期无冲突自动合并重推" "需求-31"
+set_issue 31 "推送期无冲突自动合并重推" "需求-31；生产参考 2000 行"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 31 in-review'
 [[ -f "$state_dir/worktrees/issue-31/remote-race.txt" && -f "$state_dir/worktrees/issue-31/local-race.txt" ]] \
@@ -1085,7 +1088,7 @@ chmod +x "$fixture/race-hook.sh"
 
 printf 'push-race-clean' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 32 "推送期远端force-push自动移植重推" "需求-32"
+set_issue 32 "推送期远端force-push自动移植重推" "需求-32；生产参考 2000 行"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 32 in-review'
 [[ ! -f "$state_dir/worktrees/issue-32/pf-drop.txt" ]] || fail '16h-2 推送期 force-push 移植错误复活了 pf-drop.txt'
@@ -1113,7 +1116,7 @@ chmod +x "$fixture/race-hook.sh"
 
 printf 'push-race-conflict' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 33 "推送期内容冲突回队列与超限阻断" "需求-33"
+set_issue 33 "推送期内容冲突回队列与超限阻断" "需求-33；生产参考 2000 行"
 MAX_REMOTE_CONFLICT_RETRIES=1 run_dev_loop codex 1
 assert_calls 1 'set-state issue 33 changes-requested'
 jq -e '.remote_conflict_retries == 1' "$state_dir/sessions/issue-33/remote-sync.json" >/dev/null \
@@ -1121,7 +1124,7 @@ jq -e '.remote_conflict_retries == 1' "$state_dir/sessions/issue-33/remote-sync.
 
 # 第 2 轮从 changes-requested 自动接回解第 1 轮冲突，但在推送前远端再次并发修改同一文件 -> 超过上限 1 次，转 blocked
 printf '[]\n' > "$fixture/issues.json"
-jq -n '[{number:33, title:"推送期内容冲突回队列与超限阻断", body:"需求-33", url:"https://example.invalid/issues/33", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
+jq -n '[{number:33, title:"推送期内容冲突回队列与超限阻断", body:"需求-33；生产参考 2000 行", url:"https://example.invalid/issues/33", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
   > "$fixture/changes-issues.json"
 MAX_REMOTE_CONFLICT_RETRIES=1 run_dev_loop codex 1
 assert_calls 1 'set-state issue 33 blocked'
@@ -1130,8 +1133,8 @@ rm -f "$fixture/changes-issues.json" "$fixture/race-hook.sh"
 # 18. 多 worker 并发（DEV_CONCURRENCY=2 + claim.lock + issue-<N>.lock 防重抢 + 下游背压 MAX_INFLIGHT_PRS）
 # 18a. 两个 worker 并发认领 #35 与 #36：验证真实并行重叠执行且每单仅认领/推进一次
 jq -n '[
-  {number:35, title:"并发单A", body:"需求-35", url:"https://example.invalid/issues/35", state:"OPEN", labels:[{name:"agy:todo"}]},
-  {number:36, title:"并发单B", body:"需求-36", url:"https://example.invalid/issues/36", state:"OPEN", labels:[{name:"agy:todo"}]}
+  {number:35, title:"并发单A", body:"需求-35；生产参考 2000 行", url:"https://example.invalid/issues/35", state:"OPEN", labels:[{name:"agy:todo"}]},
+  {number:36, title:"并发单B", body:"需求-36；生产参考 2000 行", url:"https://example.invalid/issues/36", state:"OPEN", labels:[{name:"agy:todo"}]}
 ]' > "$fixture/issues.json"
 printf 'concurrent-pair' > "$fixture/codex-mode"
 rm -f "$fixture/started-issue-35" "$fixture/started-issue-36" "$fixture/concurrent-overlap"
@@ -1171,12 +1174,12 @@ assert_calls 1 'set-state issue 36 in-review'
 jq -n '[{number:201},{number:202}]' > "$fixture/inflight-prs.json"
 printf 'complete' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
-set_issue 37 "背压暂缓的新todo" "需求-37"
+set_issue 37 "背压暂缓的新todo" "需求-37；生产参考 2000 行"
 run_dev_loop codex 1 env MAX_INFLIGHT_PRS=2
 [[ "$(<"$fixture/codex-count")" == "0" ]] || fail '18c 下游背压已满时不应认领新 todo'
 grep -Fq '下游背压' "$fixture/loop.log" || fail '18c 未记录下游背压暂停日志'
 
-jq -n '[{number:38, title:"背压下仍优先处理返工", body:"需求-38", url:"https://example.invalid/issues/38", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
+jq -n '[{number:38, title:"背压下仍优先处理返工", body:"需求-38；生产参考 2000 行", url:"https://example.invalid/issues/38", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
   > "$fixture/changes-issues.json"
 run_dev_loop codex 1 env MAX_INFLIGHT_PRS=2
 assert_calls 1 'set-state issue 38 in-review'
@@ -1187,7 +1190,7 @@ rm -f "$fixture/inflight-prs.json" "$fixture/changes-issues.json"
 printf 'qa-soft-self-check' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
 : > "$fixture/codex-args.log"
-set_issue 39 "纯QA基准单软自查放行" "长期 QA >50 行核对覆盖必要性，>150 行或明显超过产品增量专项审查，并非硬上限。"
+set_issue 39 "纯QA基准单软自查放行" "长期 QA >50 行核对覆盖必要性，>150 行或明显超过产品增量专项审查，并非硬上限。；生产参考 2000 行"
 run_dev_loop codex 2
 assert_calls 1 'set-state issue 39 in-review'
 [[ "$(<"$fixture/codex-count")" == "2" ]] || fail '19a 未写 QA 预算超 150 行应触发 1 次软自查'
@@ -1209,6 +1212,16 @@ if grep -Fq 'ensure-pr 40 ' "$fixture/calls"; then
 fi
 grep -Fq '提交前硬规模门禁未通过' "$state_dir/sessions/issue-40/blocked.md" || fail '19b blocked.md 未记录硬规模门禁拦截原因'
 
+# 缺失预算、全体格式错误、部分已声明预算损坏均在调用 agent 前拦截。
+for budget_case in '没有规模说明' '生产代码粗估 BE 220–360、FE 100–180 行，内部测试 80–150、长期 QA 0–50、文档 25–45 行。' '生产代码：320–540 行，内部测试：待定'; do
+  set_issue 49 "规模解析失败" "$budget_case"
+  printf '0\n' > "$fixture/codex-count"
+  run_dev_loop codex 1
+  [[ "$(<"$fixture/codex-count")" == 0 ]] || fail '预算无效时不应启动 agent'
+  grep -Fq '请在 Issue 正文逐项写整单新增行数' "$state_dir/sessions/issue-49/blocked.md" || fail '预算无效未记录阻塞原因'
+done
+assert_calls 3 'set-state issue 49 blocked'
+
 # 20. 解除 blocked 后自动清空旧 codex_session_id，且返工 prompt 裁剪评审中的非阻塞建议与历次评审折叠表
 printf 'complete' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
@@ -1226,7 +1239,7 @@ cat > "$fixture/review-comment.md" <<'EOF'
 </details>
 <!-- codex-review-meta:{"head_sha":"abc123","verdict":"request_changes","blocking_issues":[{"id":"fix-core-check","severity":"major","location":"src/app.py:10","verification":"核验核心边界"}]} -->
 EOF
-jq -n '[{number:40, title:"解除blocked与返工裁剪测试", body:"需求正文-40", url:"https://example.invalid/issues/40", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
+jq -n '[{number:40, title:"解除blocked与返工裁剪测试", body:"需求正文-40；生产参考 2000 行", url:"https://example.invalid/issues/40", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
   > "$fixture/changes-issues.json"
 run_dev_loop codex 1
 if grep -Fq 'resume thread-abc-123' "$fixture/codex-args.log"; then
@@ -1245,7 +1258,7 @@ rm -f "$fixture/changes-issues.json" "$fixture/review-comment.md"
 mkdir -p "$state_dir/sessions/issue-41"
 printf 'feat/occupied-branch\n' > "$state_dir/sessions/issue-41/branch_name"
 git -C "$fixture/repo" worktree add -q -b feat/occupied-branch "$fixture/occupied-wt" main
-set_issue 41 "分支被外部临时worktree占用" "需求正文-41"
+set_issue 41 "分支被外部临时worktree占用" "需求正文-41；生产参考 2000 行"
 MAX_WORKTREE_RETRIES=2 run_dev_loop codex 2
 assert_calls 1 'set-state issue 41 blocked'
 grep -Fq '宿主机连续 2 次准备独立 worktree 失败' "$state_dir/sessions/issue-41/blocked.md" || fail '21 blocked.md 缺少连续 worktree 失败说明'
@@ -1286,18 +1299,18 @@ chmod +x "$fixture/repo/qa/dev-lite.sh"
 git -C "$fixture/repo" add qa/dev-lite.sh
 git -C "$fixture/repo" commit -qm 'fixture: dev lite'
 git -C "$fixture/repo" push -q origin main
-set_issue 42 "Dev Lite 通过" "验证开发交接"
+set_issue 42 "Dev Lite 通过" "验证开发交接；生产参考 2000 行"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 42 in-review'
 grep -Fq 'Dev Lite 通过' "$state_dir/sessions/issue-42/pr-body.md" || fail 'PR 缺少 Dev Lite 结果'
-set_issue 43 "Dev Lite 有待构建改动" "验证阻塞交接"
+set_issue 43 "Dev Lite 有待构建改动" "验证阻塞交接；生产参考 2000 行"
 run_dev_loop codex 1 env MOCK_LITE_PENDING=1
 assert_calls 1 'set-state issue 43 changes-requested'
 assert_calls 0 'set-state issue 43 blocked'
 assert_calls 0 'set-state issue 43 in-review'
 [[ ! -e "$state_dir/sessions/issue-43/pr-body.md" ]] || fail '轻量 QA 未通过仍准备了 PR'
 
-set_issue 44 "Lite 业务断言失败" "修复后重新验证"
+set_issue 44 "Lite 业务断言失败" "修复后重新验证；生产参考 2000 行"
 run_dev_loop codex 1 env MOCK_CASE_FAIL=1
 assert_calls 1 'set-state issue 44 changes-requested'
 assert_calls 0 'set-state issue 44 in-review'
@@ -1310,7 +1323,7 @@ grep -Fq 'resume thread-abc-123' "$fixture/codex-args.log" || fail '空白 block
 assert_calls 1 'set-state issue 44 in-review'
 grep -Fq '上轮轻量 QA 返工反馈' "$state_dir/sessions/issue-44/prompt.md" || fail 'Dev did not receive Lite failure diagnostics'
 rm "$fixture/changes-issues.json"
-set_issue 45 "Dev 漏交 Lite 用例" "要求实际运行用例"
+set_issue 45 "Dev 漏交 Lite 用例" "要求实际运行用例；生产参考 2000 行"
 run_dev_loop codex 1 env MOCK_NO_CASES=1
 assert_calls 1 'set-state issue 45 changes-requested'
 assert_calls 0 'set-state issue 45 in-review'

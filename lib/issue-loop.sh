@@ -2290,19 +2290,28 @@ while true; do
   remote_sync_note_file="${session_dir}/remote-sync-note-${run_ts}.txt"
   : > "$conflict_list_file"
   : > "$remote_sync_note_file"
-  if ! sync_worktree_with_remote "$wt_dir" "$branch" "$session_dir" "$number" "$run_ts" "$wt_sync_diag_file" "$conflict_list_file" "$remote_sync_note_file"; then
+  issue_test_budget="$(parse_issue_test_budget "$body" missing)"
+  issue_prod_budget="$(parse_issue_prod_budget "$body" missing)"
+  issue_qa_budget="$(parse_issue_qa_budget "$body" missing)"
+  preflight_error="$(issue_budget_error "$body" "$issue_prod_budget" "$issue_test_budget" "$issue_qa_budget")"
+  if [[ -z "$preflight_error" ]] && ! sync_worktree_with_remote "$wt_dir" "$branch" "$session_dir" "$number" "$run_ts" "$wt_sync_diag_file" "$conflict_list_file" "$remote_sync_note_file"; then
     wt_sync_reason="$("$CAT_BIN" "$wt_sync_diag_file" 2>/dev/null || printf '工作树与远端提交不一致')"
-    printf '[%s] 错误：Issue #%s 工作树对账失败：%s\n' "$("$DATE_BIN" '+%F %T')" "$number" "$wt_sync_reason" >&2
+    preflight_error="宿主机工作树与候选提交对账失败，已保留本地现场并暂停自动开发："$'\n\n'"- ${wt_sync_reason}"
+  fi
+  if [[ -n "$preflight_error" ]]; then
+    printf '%s\n' "$preflight_error" > "$blocked_file"
+    printf '[%s] Issue #%s 开发前检查阻塞：%s\n' "$("$DATE_BIN" '+%F %T')" "$number" "$preflight_error" >&2
+    existing_pr_url=""
     if [[ "$GH_SYNC_ENABLED" == "1" ]]; then
       existing_pr_lookup="$(gh_state find-pr "$branch" 2>/dev/null || true)"
       existing_pr_num="${existing_pr_lookup%%$'\t'*}"
       existing_pr_url="${existing_pr_lookup#*$'\t'}"
       post_status_comment issue "$number" "blocked" "$branch" "" "$existing_pr_url" \
-        "宿主机工作树与候选提交对账失败，已保留本地现场并暂停自动开发："$'\n\n'"- ${wt_sync_reason}"
+        "$preflight_error"
       gh_state set-state issue "$number" blocked || true
       if [[ -n "$existing_pr_num" ]]; then
         post_status_comment pr "$existing_pr_num" "blocked" "$branch" "" "$existing_pr_url" \
-          "宿主机工作树与候选提交对账失败，已保留本地现场并暂停自动开发："$'\n\n'"- ${wt_sync_reason}"
+          "$preflight_error"
         gh_state set-state pr "$existing_pr_num" blocked || true
       fi
     fi
@@ -2582,9 +2591,6 @@ EOF
     is_hard_size_error=0
     missing_evidence=""
     hard_breaches=""
-    issue_test_budget="$(parse_issue_test_budget "$body")"
-    issue_prod_budget="$(parse_issue_prod_budget "$body")"
-    issue_qa_budget="$(parse_issue_qa_budget "$body")"
     if "$run_attempt" {dev_lock_fd}>&- {issue_lock_fd}>&- 2>"$attempt_stderr_file" | "$TEE_BIN" "$attempt_events_file" >> "$events_file"; then
       if [[ "$DEV_ENGINE" == "codex" ]] && ! validate_codex_result "$attempt_result_file"; then
         printf 'Codex 返回的开发结果缺失或无效：%s\n' "$attempt_result_file" >> "$attempt_stderr_file"
