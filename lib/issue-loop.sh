@@ -1104,15 +1104,17 @@ check_dev_handoff() {
   dev_lite_note="无法读取 Dev Lite 待验证提交。"
   sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD)" || return 1
   report="${session_dir}/dev-lite-${run_ts}-${sha}.json"
-  if ! run_dev_lite_gate "$wt_dir" "$number" "$report" "$sha" 2>"${report%.json}.log"; then
-    dev_lite_note="Dev Lite 未通过，候选 \`${sha}\`。请查看 Dev 会话日志 \`${report%.json}.log\`。"
+  if ! run_dev_lite_gate "$wt_dir" "$number" "$report" "$sha" "$dev_lite_cases" 2>"${report%.json}.log"; then
+    dev_lite_note="Dev Lite 未通过，候选 \`${sha}\`。已退回 Dev。请核对本轮用例 \`${dev_lite_cases}\`、测试输出 \`${report%.json}.tap\`（如已执行）和日志 \`${report%.json}.log\`。"
+    printf '%s\n' "$dev_lite_note" > "$session_dir/dev-lite-rework.md"
     return 1
   fi
-  dev_lite_note="Dev Lite 通过，候选 \`${sha}\`。已通过 \`qa/dev-lite.sh up\` 实测 MySQL 夹具、Flyway、经前端代理登录及会话和 Source API。"
+  "$RM_BIN" -f "$session_dir/dev-lite-rework.md"
+  dev_lite_note="Dev Lite 通过，候选 \`${sha}\`。已通过 \`qa/dev-lite.sh up\` 实测 MySQL 夹具、Flyway、经前端代理登录及会话和 Source API；本次改动的 Lite 用例通过。"$'\n'"$("$GREP_BIN" -E '^ok [0-9]+( |$)' "${report%.json}.tap" || true)"
 }
 
 # 推送分支并在遭遇 non-fast-forward 时按 2x2 拓扑规则自动收敛：
-# 返回码：0=推送成功；2=远端内容冲突且未超上限（应自动回队列 changes-requested 续跑原 Dev 解冲突）；1=阻塞（权限/保护分支/网络耗尽/多提交 force-push 冲突/超上限）
+# 返回码：0=推送成功；2=可返工的远端冲突或收敛后的 Dev Lite 失败（回 changes-requested）；1=阻塞（权限/保护分支/网络耗尽/多提交 force-push 冲突/超上限）
 push_branch_with_conflict_handling() {
   local wt_dir="$1"
   local branch="$2"
@@ -1248,7 +1250,7 @@ push_branch_with_conflict_handling() {
   if (( converged == 1 )); then
     if ! check_dev_handoff; then
       printf '%s\n' "$dev_lite_note" > "$diag_file"
-      return 1
+      return 2
     fi
     if "$GIT_BIN" -C "$wt_dir" push -u origin "$branch" 2>"$push_err_file"; then
       local new_pushed_sha=""
@@ -2477,6 +2479,10 @@ EOF
   }; then
     dev_lite_required=1
     qa_handoff_rule='Dev 负责改动相关的定向验证，在摘要记录操作、预期、实际结果和仍需全量 QA 的部分。开发代码提交后，Dev worker 在本工作树执行 qa/dev-lite.sh up，检查真实 MySQL、Flyway、登录和平台 API，记录候选 SHA。轻量 QA 通过后才交给 Review。真实引擎和跨系统流程由独立 QA 在固定候选上验收。'
+    qa_handoff_rule+=$'\n   - 依据本次 diff 和 Issue 验收条件设计可执行 Lite 用例，将独立 ES 模块写入 $TMPDIR/dev-lite.test.mjs。使用 node:test 和 node:assert/strict，命名说明前置条件、操作及预期，针对受影响的业务行为断言实际响应，并覆盖相关的边界或失败路径。摘要中说明与改动的对应关系及 Lite 覆盖边界。\n   - 用例在候选 Lite 实例旁的 Node 24 容器运行，使用 fetch(process.env.DEV_LITE_URL + 路径)，认证读取 WORKSPACE_USER、WORKSPACE_PASSWORD 或 QA_CATALOG_VIEWER_USER、QA_CATALOG_VIEWER_PASSWORD，MySQL 只读夹具可用 SOURCE_PASSWORD。仅使用本实例，勿打印凭据。宿主机会执行并保存 TAP 结果；缺少用例或验证失败均退回 Dev。'
+    if [[ -s "$session_dir/dev-lite-rework.md" ]]; then
+      qa_handoff_rule+=$'\n   - 上轮轻量 QA 返工反馈：'"$(<"$session_dir/dev-lite-rework.md")"
+    fi
   fi
   prompt="$("$CAT_BIN" <<EOF
 请处理以下 GitHub Issue：
@@ -2818,6 +2824,12 @@ EOF
     break
   done
 
+  if (( dev_lite_required == 1 && run_ok == 1 )); then
+    dev_lite_cases="$session_dir/dev-lite-${run_ts}.test.mjs"
+    if [[ -f "$dev_tmpdir/dev-lite.test.mjs" && ! -L "$dev_tmpdir/dev-lite.test.mjs" ]]; then
+      "$MV_BIN" -- "$dev_tmpdir/dev-lite.test.mjs" "$dev_lite_cases"
+    fi
+  fi
   "$RM_BIN" -rf -- "$dev_tmpdir" 2>/dev/null || true
 
   final_session_id="$current_session_id"
@@ -2991,7 +3003,7 @@ EOF
 
           dev_lite_note=""
           if ! check_dev_handoff; then
-            final_status="blocked"
+            final_status="changes-requested"
             status_detail="$dev_lite_note"
           elif [[ "$GH_SYNC_ENABLED" == "1" && "$AUTO_PUSH_PR" == "1" ]]; then
             push_diag_file="${session_dir}/push-diag-${run_ts}.txt"

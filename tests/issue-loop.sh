@@ -128,6 +128,9 @@ printf '{"type":"thread.started","thread_id":"thread-abc-123"}\n'
 mode="$(<"$MOCK_DIR/codex-mode")"
 case "$mode" in
   complete)
+    if [[ "$REPO" == simonjiao/airdb && "${MOCK_NO_CASES:-0}" != 1 ]]; then
+      printf '%s\n' "import test from 'node:test'; test('changed API returns expected value', () => {});" > "$TMPDIR/dev-lite.test.mjs"
+    fi
     printf 'change-%s\n' "$count" >> app.txt
     printf '{"status":"completed","summary":"已完成开发","blocked_reason":"","commit_message":"feat: mock change","branch_name":"feat/mock-codex"}\n' > "$out_file"
     ;;
@@ -1252,6 +1255,18 @@ git -C "$fixture/repo" worktree remove --force "$fixture/occupied-wt" >/dev/null
 # Exercise the AirDB Dev handoff through the normal worker entry point.
 export REPO=simonjiao/airdb
 state_dir="$GONGCAO_HOME/state/simonjiao__airdb"
+jq -n '{WORKSPACE_USER:"dev",WORKSPACE_PASSWORD:"test",QA_CATALOG_VIEWER_USER:"view",QA_CATALOG_VIEWER_PASSWORD:"test",SOURCE_PASSWORD:"test"}' > "$fixture/lite-credentials.json"
+cat > "$fixture/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+grep -Fq 'changed API returns expected value' || exit 2
+if [[ "${MOCK_CASE_FAIL:-0}" == 1 ]]; then
+  printf 'not ok 1 - changed API returns expected value\n# pass 0\n# fail 1\n'
+  exit 1
+fi
+printf 'ok 1 - changed API returns expected value\n# pass 1\n# fail 0\n'
+EOF
+chmod +x "$fixture/bin/docker"
 mkdir -p "$fixture/repo/qa"
 cat > "$fixture/repo/qa/dev-lite.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -1260,6 +1275,7 @@ case "$1" in
   up)
     jq -n --arg sha "$(git rev-parse HEAD)" --arg dir "$PWD" --arg id "$DEV_LITE_ID" \
       '{phase:"READY",sourceHead:$sha,worktree:$dir,instance:$id,dirty:false,
+        credentials:(env.MOCK_DIR + "/lite-credentials.json"),containers:{frontend:{id:("a"*64)}},
         backendChangesPending:false,frontendDependenciesPending:(env.MOCK_LITE_PENDING == "1")}'
     ;;
   destroy) exit 0 ;;
@@ -1276,8 +1292,23 @@ assert_calls 1 'set-state issue 42 in-review'
 grep -Fq 'Dev Lite 通过' "$state_dir/sessions/issue-42/pr-body.md" || fail 'PR 缺少 Dev Lite 结果'
 set_issue 43 "Dev Lite 有待构建改动" "验证阻塞交接"
 run_dev_loop codex 1 env MOCK_LITE_PENDING=1
-assert_calls 1 'set-state issue 43 blocked'
+assert_calls 1 'set-state issue 43 changes-requested'
+assert_calls 0 'set-state issue 43 blocked'
 assert_calls 0 'set-state issue 43 in-review'
 [[ ! -e "$state_dir/sessions/issue-43/pr-body.md" ]] || fail '轻量 QA 未通过仍准备了 PR'
+
+set_issue 44 "Lite 业务断言失败" "修复后重新验证"
+run_dev_loop codex 1 env MOCK_CASE_FAIL=1
+assert_calls 1 'set-state issue 44 changes-requested'
+assert_calls 0 'set-state issue 44 in-review'
+jq 'map(.labels=[{name:"agy:changes-requested"}])' "$fixture/issues.json" > "$fixture/changes-issues.json"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 44 in-review'
+grep -Fq '上轮轻量 QA 返工反馈' "$state_dir/sessions/issue-44/prompt.md" || fail 'Dev did not receive Lite failure diagnostics'
+rm "$fixture/changes-issues.json"
+set_issue 45 "Dev 漏交 Lite 用例" "要求实际运行用例"
+run_dev_loop codex 1 env MOCK_NO_CASES=1
+assert_calls 1 'set-state issue 45 changes-requested'
+assert_calls 0 'set-state issue 45 in-review'
 
 printf 'issue loop tests passed\n'
