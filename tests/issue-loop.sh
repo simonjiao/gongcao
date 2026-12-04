@@ -256,14 +256,21 @@ case "$mode" in
       printf '{"status":"completed","summary":"自查去重后保留必要采样逻辑（170行）","blocked_reason":"","commit_message":"test(qa): trimmed benchmark","branch_name":"perf/qa-soft-check","blocker_resolutions":[],"verification_matrix":[{"target":"长历史基准采样","existing_entry":"qa/perf_driver.py 为新入口","gap":"缺采样脚本","action":"NEW","rationale":"真实测量所需"}],"size_justification":"已去除 10 行重复样板，剩余 170 行为必需采样与清理门禁。","e2e_regression_guard":""}\n' > "$out_file"
     fi
     ;;
-  hard-size-gate-block)
+  test-size-review|test-size-self-blocked|mixed-size-blocked)
     mkdir -p tests
+    if [[ "$mode" == "mixed-size-blocked" ]]; then
+      seq 1 20 > oversized.py
+    fi
     if (( count == 1 )); then
       seq 1 200 | sed 's/^/test_case_/' > tests/oversized.test.ts
-      printf '{"status":"completed","summary":"初版测试完成","blocked_reason":"","commit_message":"test: oversized","branch_name":"feat/hard-size-block","blocker_resolutions":[],"verification_matrix":[{"target":"功能覆盖","existing_entry":"tests/oversized.test.ts","gap":"缺边界测试","action":"NEW","rationale":"覆盖边界"}],"size_justification":"写了 200 行测试。","e2e_regression_guard":""}\n' > "$out_file"
+      if [[ "$mode" == "test-size-self-blocked" ]]; then
+        printf '{"status":"blocked","summary":"","blocked_reason":"内部测试超限","commit_message":"","branch_name":""}\n' > "$out_file"
+        exit 0
+      fi
+      printf '{"status":"completed","summary":"初版测试完成","blocked_reason":"","commit_message":"test: oversized","branch_name":"","blocker_resolutions":[],"verification_matrix":[{"target":"功能覆盖","existing_entry":"tests/oversized.test.ts","gap":"缺边界测试","action":"NEW","rationale":"覆盖边界"}],"size_justification":"写了 200 行测试。","e2e_regression_guard":""}\n' > "$out_file"
     else
       seq 1 198 | sed 's/^/test_case_/' > tests/oversized.test.ts
-      printf '{"status":"completed","summary":"象征性减了2行","blocked_reason":"","commit_message":"test: still oversized","branch_name":"feat/hard-size-block","blocker_resolutions":[],"verification_matrix":[{"target":"功能覆盖","existing_entry":"tests/oversized.test.ts","gap":"缺边界测试","action":"NEW","rationale":"覆盖边界"}],"size_justification":"仍然保留 198 行测试。","e2e_regression_guard":""}\n' > "$out_file"
+      printf '{"status":"completed","summary":"象征性减了2行","blocked_reason":"","commit_message":"test: still oversized","branch_name":"","blocker_resolutions":[],"verification_matrix":[{"target":"功能覆盖","existing_entry":"tests/oversized.test.ts","gap":"缺边界测试","action":"NEW","rationale":"覆盖边界"}],"size_justification":"仍然保留 198 行测试。","e2e_regression_guard":""}\n' > "$out_file"
     fi
     ;;
   *)
@@ -1187,7 +1194,7 @@ run_dev_loop codex 1 env MAX_INFLIGHT_PRS=2
 assert_calls 1 'set-state issue 38 in-review'
 rm -f "$fixture/inflight-prs.json" "$fixture/changes-issues.json"
 
-# 19. 两档规模门禁：未写 QA 预算超 150 只触发软自查且不强求压到 150 以下；显式预算超 1.5x 硬上限且精简后仍超则拒建 PR 转 blocked
+# 19. 两档规模门禁：未写 QA 预算超 150 只触发软自查且不强求压到 150 以下；仅内部测试超过显式硬上限，精简后仍超则交独立评审
 # 19a. 纯 QA 基准单（含 “长期 QA >50 行核对，>150 行专项审查” 模板句但不构成显式 QA 预算）-> 触发 1 次软自查，自查后仍 170 行正常放行
 printf 'qa-soft-self-check' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
@@ -1199,20 +1206,35 @@ assert_calls 1 'set-state issue 39 in-review'
 grep -Fq 'resume thread-abc-123' "$fixture/codex-args.log" || fail '19a 软自查未续接原会话'
 grep -Fq '不强制要求为了凑数字而强行压到默认参考阈值以下' "$fixture/prompt-2.txt" || fail '19a 软自查提示词未明确不强求硬压到默认阈值以下'
 
-# 19b. Issue 显式给出测试估算上限 110 行（1.5x 硬上限=165 行），Dev 交 200 行且重试仅减 2 行（198 行）-> 宿主机硬拦拒建 PR 并转 blocked
-printf 'hard-size-gate-block' > "$fixture/codex-mode"
+# 19b. Issue 显式给出测试估算上限 110 行（1.5x 硬上限=165 行），Dev 交 200 行且重试仅减 2 行（198 行）-> 提交精简依据进入评审
+printf 'test-size-review' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
 : > "$fixture/codex-args.log"
 set_issue 40 "显式测试预算超硬上限拦截" "需求正文：生产参考 140–280 行，必要测试 50–110 行。"
 run_dev_loop codex 2
-assert_calls 1 'set-state issue 40 blocked'
+assert_calls 1 'set-state issue 40 in-review'
 [[ "$(<"$fixture/codex-count")" == "2" ]] || fail '19b 超硬上限应先续接原会话按缺口精简 1 次'
 grep -Fq '硬上限（165 行），至少还需精简 35 行' "$fixture/prompt-2.txt" || fail '19b 硬上限提示词未指出精确硬上限 165 行与缺口 35 行'
 grep -Fq '禁止通过删减 Issue 明确要求的必需验收覆盖' "$fixture/prompt-2.txt" || fail '19b 硬上限提示词未禁止通过删覆盖凑行数'
-if grep -Fq 'ensure-pr 40 ' "$fixture/calls"; then
-  fail '19b 超过硬上限被拦后不应创建 PR'
-fi
-grep -Fq '提交前硬规模门禁未通过' "$state_dir/sessions/issue-40/blocked.md" || fail '19b blocked.md 未记录硬规模门禁拦截原因'
+grep -Fq '硬上限（165 行），至少还需精简 33 行' "$state_dir/sessions/issue-40/pr-body.md" || fail '19b PR 未记录精简后的实测缺口'
+grep -Fq '仍然保留 198 行测试' "$state_dir/sessions/issue-40/pr-body.md" || fail '19b PR 缺少 Dev 超限理由'
+
+# 19c. Dev 首次主动报告测试预算阻塞，经同会话澄清并提交完整证据后仍可送审。
+printf 'test-size-self-blocked' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+set_issue 48 "内部测试超限主动阻塞" "生产代码：280 行，内部测试：110 行"
+run_dev_loop codex 2
+assert_calls 1 'set-state issue 48 in-review'
+[[ "$(<"$fixture/codex-count")" == "2" ]] || fail '19c 主动报阻塞后应重试一次'
+grep -Fq '内部测试超限待独立评审' "$state_dir/sessions/issue-48/pr-body.md" || fail '19c 未携带超限争议送审'
+
+# 19d. 同时超出生产预算时，精简后仍超则保留 blocked。
+printf 'mixed-size-blocked' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+set_issue 47 "生产和测试同时超限" "生产代码：10 行，内部测试：110 行"
+run_dev_loop codex 2
+assert_calls 1 'set-state issue 47 blocked'
+grep -Fq '生产代码新增 +20 行' "$state_dir/sessions/issue-47/blocked.md" || fail '19d 混合超限未记录生产预算阻塞'
 
 # 缺失预算、全体格式错误、部分已声明预算损坏均在调用 agent 前拦截。
 for budget_case in '没有规模说明' '生产代码粗估 BE 220–360、FE 100–180 行，内部测试 80–150、长期 QA 0–50、文档 25–45 行。' '生产代码：320–540 行，内部测试：待定' '生产代码：0 行' '生产代码：0 行，内部测试：0 行，长期 QA 预算：0 行'; do
@@ -1241,7 +1263,7 @@ cat > "$fixture/review-comment.md" <<'EOF'
 </details>
 <!-- codex-review-meta:{"head_sha":"abc123","verdict":"request_changes","blocking_issues":[{"id":"fix-core-check","severity":"major","location":"src/app.py:10","verification":"核验核心边界"}]} -->
 EOF
-jq -n '[{number:40, title:"解除blocked与返工裁剪测试", body:"需求正文-40；生产参考 2000 行", url:"https://example.invalid/issues/40", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
+jq -n '[{number:47, title:"解除blocked与返工裁剪测试", body:"需求正文-47；生产参考 2000 行", url:"https://example.invalid/issues/47", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
   > "$fixture/changes-issues.json"
 run_dev_loop codex 1
 if grep -Fq 'resume thread-abc-123' "$fixture/codex-args.log"; then
