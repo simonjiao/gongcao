@@ -103,6 +103,7 @@ if [[ "${1:-}" == "--version" ]]; then
   printf 'codex-cli 0.172.0-mock\n'
   exit 0
 fi
+[[ " $* " == *" --disable apps "* && " $* " == *" -c sandbox_workspace_write.network_access=false "* ]] || exit 95
 printf '%s\n' "$*" >> "$MOCK_DIR/codex-args.log"
 printf '%s\n' "${TMPDIR:-}" >> "$MOCK_DIR/codex-tmpdir.log"
 if [[ -z "${TMPDIR:-}" || ! -d "${TMPDIR:-}" ]]; then

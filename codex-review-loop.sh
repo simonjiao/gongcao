@@ -67,7 +67,7 @@ ALLOW_SKIP_E2E="${ALLOW_SKIP_E2E:-1}"     # 1=评审确认免 E2E 或已有祖�
 CODEX_MODEL="${CODEX_MODEL:-gpt-6.2-sol}" # 默认使用 GPT-6.2-Sol
 CODEX_REASONING_EFFORT="${CODEX_REASONING_EFFORT:-xhigh}" # 默认推理强度 xhigh
 CODEX_REREVIEW_REASONING_EFFORT="${CODEX_REREVIEW_REASONING_EFFORT:-high}" # 第 2 轮及以上复审推理强度（high 兼顾收敛速度与 E2E 前置缺陷拦截，减少 E2E 后被终审打回）
-CODEX_SANDBOX="${CODEX_SANDBOX:-read-only}"
+CODEX_SANDBOX=read-only
 CODEX_TIMEOUT="${CODEX_TIMEOUT:-15m}"    # 单次 codex 评审超时上限，防止进程卡死
 MAX_DIFF_BYTES="${MAX_DIFF_BYTES:-60000}" # 嵌入 prompt 的 diff 最大字节数（超长截断，Codex 可在 worktree 中查完整 diff）
 MAX_STALLED_REVIEW_ROUNDS="${MAX_STALLED_REVIEW_ROUNDS:-2}" # 连续多少轮复审未关闭上一轮任一阻塞项后切 blocked 交人工裁决
@@ -1165,7 +1165,7 @@ EOF
   "$MKDIR_BIN" -p "$review_tmpdir"
 
   codex_args=(
-    exec
+    -a never exec
     -s "$CODEX_SANDBOX"
     -C "$review_wt"
     --output-schema "$schema_file"
@@ -1173,9 +1173,6 @@ EOF
     --json
     --color never
   )
-  if [[ "$CODEX_SANDBOX" != "read-only" ]]; then
-    codex_args+=(--add-dir "$review_tmpdir")
-  fi
   if [[ -n "$CODEX_MODEL" ]]; then
     codex_args+=(-m "$CODEX_MODEL")
   fi

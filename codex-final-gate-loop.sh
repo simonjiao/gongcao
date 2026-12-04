@@ -67,7 +67,7 @@ REVIEW_COMMENT_MARKER="${REVIEW_COMMENT_MARKER:-<!-- codex-review-comment -->}"
 E2E_EVIDENCE_BRANCH="${E2E_EVIDENCE_BRANCH:-qa/e2e-evidence}"
 CODEX_MODEL="${CODEX_MODEL:-gpt-6.2-sol}"
 CODEX_REASONING_EFFORT="${CODEX_REASONING_EFFORT:-xhigh}"
-CODEX_SANDBOX="${CODEX_SANDBOX:-read-only}"
+CODEX_SANDBOX=read-only
 CODEX_TIMEOUT="${CODEX_TIMEOUT:-15m}"
 AUTO_MERGE="${AUTO_MERGE:-1}"                # 1=终审通过后自动转 Ready 并合并；0=仅更新信息并标 agy:ready-to-merge
 HOLD_MERGE_LABEL="${HOLD_MERGE_LABEL:-${LABEL_PREFIX}hold-merge}" # PR 或关联 Issue 带此标签时宿主机硬拦截转 Ready 与合并
@@ -655,7 +655,7 @@ EOF
     "$("$DATE_BIN" '+%F %T')" "$pr_num" "$stage_tag" >&2
 
   local -a c_args=(
-    exec
+    -a never -c sandbox_workspace_write.network_access=false exec
     -s workspace-write
     -C "$resolve_wt"
     --output-schema "$triage_schema"
@@ -1840,7 +1840,7 @@ ${pr_diff_snippet:-"(空 diff)"}
 EOF
 
   codex_args=(
-    exec
+    -a never exec
     -s "$CODEX_SANDBOX"
     -C "$final_wt"
     --output-schema "$schema_file"
