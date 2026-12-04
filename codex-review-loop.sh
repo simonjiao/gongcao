@@ -1166,6 +1166,7 @@ EOF
   "$MKDIR_BIN" -p "$review_tmpdir"
 
   codex_args=(
+    -a never
     exec
     -s "$CODEX_SANDBOX"
     -C "$review_wt"
