@@ -656,6 +656,7 @@ EOF
 
   local -a c_args=(
     exec
+    -c 'approval_policy="never"'
     -s workspace-write
     -C "$resolve_wt"
     --output-schema "$triage_schema"
@@ -1841,6 +1842,7 @@ EOF
 
   codex_args=(
     exec
+    -c 'approval_policy="never"'
     -s "$CODEX_SANDBOX"
     -C "$final_wt"
     --output-schema "$schema_file"

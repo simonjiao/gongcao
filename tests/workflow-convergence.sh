@@ -184,6 +184,7 @@ case "$2" in
     fi
     ;;
   */decision-*)
+    [[ "${invocation[*]:0:3}" == 'exec -c approval_policy="never"' ]] || { echo 'Missing explicit final-gate approval policy' >&2; exit 95; }
     printf '%s\n' codex-final >> "$MOCK_DIR/calls"
     cat "$MOCK_DIR/decision.json" > "$2"
     ;;
