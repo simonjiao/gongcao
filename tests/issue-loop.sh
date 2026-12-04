@@ -698,6 +698,8 @@ bash -euo pipefail -c '
   feat_with_qa_test_json="{\"prod\":{\"added\":50,\"deleted\":0,\"files\":1},\"test\":{\"added\":10,\"deleted\":0,\"files\":1},\"qa\":{\"added\":223,\"deleted\":0,\"files\":6},\"qa_test\":{\"added\":102,\"deleted\":0,\"files\":2},\"docs\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa_infra_files\":[],\"qa_test_files\":[\"qa/test_environment.py\"],\"top_files\":[],\"test_or_qa_changed\":true}"
   grep -Fq "硬上限（150 行），至少还需精简 73 行" <<<"$(evaluate_hard_size_breaches jq "$feat_with_qa_test_json" missing missing 100 150)"
   [[ "$(parse_issue_prod_budget "生产代码：0 行" missing)" == 0 ]]
+  [[ -z "$(issue_budget_error "生产代码：0 行，内部测试：15–35 行" 0 35 missing)" ]]
+  [[ -z "$(issue_budget_error "长期 QA 预算：0–45 行" missing missing 45)" ]]
   [[ "$(parse_issue_prod_budget "生产代码：待定，内部测试：80 行" missing)" == missing ]]
   grep -Fq "硬上限（0 行）" <<<"$(evaluate_hard_size_breaches jq "$m_json" missing 0 missing 150)"
   qa_bloat_json="{\"prod\":{\"added\":80,\"deleted\":0,\"files\":1},\"test\":{\"added\":20,\"deleted\":0,\"files\":1},\"qa\":{\"added\":120,\"deleted\":0,\"files\":2},\"qa_test\":{\"added\":60,\"deleted\":0,\"files\":1},\"docs\":{\"added\":0,\"deleted\":0,\"files\":0},\"qa_infra_files\":[],\"qa_test_files\":[\"qa/test_environment.py\"],\"top_files\":[],\"test_or_qa_changed\":true}"
@@ -1213,14 +1215,14 @@ fi
 grep -Fq '提交前硬规模门禁未通过' "$state_dir/sessions/issue-40/blocked.md" || fail '19b blocked.md 未记录硬规模门禁拦截原因'
 
 # 缺失预算、全体格式错误、部分已声明预算损坏均在调用 agent 前拦截。
-for budget_case in '没有规模说明' '生产代码粗估 BE 220–360、FE 100–180 行，内部测试 80–150、长期 QA 0–50、文档 25–45 行。' '生产代码：320–540 行，内部测试：待定'; do
+for budget_case in '没有规模说明' '生产代码粗估 BE 220–360、FE 100–180 行，内部测试 80–150、长期 QA 0–50、文档 25–45 行。' '生产代码：320–540 行，内部测试：待定' '生产代码：0 行' '生产代码：0 行，内部测试：0 行，长期 QA 预算：0 行'; do
   set_issue 49 "规模解析失败" "$budget_case"
   printf '0\n' > "$fixture/codex-count"
   run_dev_loop codex 1
   [[ "$(<"$fixture/codex-count")" == 0 ]] || fail '预算无效时不应启动 agent'
   grep -Fq '请在 Issue 正文逐项写整单新增行数' "$state_dir/sessions/issue-49/blocked.md" || fail '预算无效未记录阻塞原因'
 done
-assert_calls 3 'set-state issue 49 blocked'
+assert_calls 5 'set-state issue 49 blocked'
 
 # 20. 解除 blocked 后自动清空旧 codex_session_id，且返工 prompt 裁剪评审中的非阻塞建议与历次评审折叠表
 printf 'complete' > "$fixture/codex-mode"

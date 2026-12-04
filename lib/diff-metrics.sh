@@ -138,7 +138,11 @@ issue_budget_error() {
     if [[ "$prod" == missing && "$text" =~ (生产代码|生产规模|生产参考|生产新增|生产约|产品代码|production[[:space:]]+code[[:space:]]+budget)${declaration} ]]; then missing+=" 生产代码"; fi
     if [[ "$tests" == missing && "$text" =~ (内部测试|必要测试|测试规模|单元测试|测试代码|test[[:space:]]+budget)${declaration} ]]; then missing+=" 内部测试"; fi
     if [[ "$qa" == missing && "$text" =~ (长期[[:space:]]*QA|QA[[:space:]]*(驱动|入口|预算)|qa[[:space:]]+budget)${declaration} ]]; then missing+=" 长期QA"; fi
-    [[ -z "$missing" ]] || missing="无法解析已声明的预算：${missing# }"
+    if [[ -n "$missing" ]]; then
+      missing="无法解析已声明的预算：${missing# }"
+    elif [[ "$prod $tests $qa" != *[1-9]* ]]; then
+      missing="生产代码、内部测试、长期 QA 至少一类的新增行数预算上限须大于 0"
+    fi
   fi
   if [[ -n "$missing" ]]; then
     printf '%s。请在 Issue 正文逐项写整单新增行数，例如「生产代码：320–540 行」「内部测试：80–150 行」「长期 QA 预算：0–50 行」，再交回 Dev。' "$missing"
