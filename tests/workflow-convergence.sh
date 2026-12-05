@@ -244,21 +244,31 @@ assert_calls 1 'set-state issue 42 done'
 PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
 assert_calls 2 'close-issue 42'
 assert_calls 1 codex-e2e
+[[ ! -d "$state_dir/worktrees/e2e-issue-42" ]] || fail '关闭纯验收 Issue 后未清理 e2e-issue worktree'
 git --git-dir="$fixture/origin" ls-tree -r --name-only qa/e2e-evidence | grep -q 'issue-42/.*/artifacts/acceptance-plan.json' || fail 'missing archived plan'
 jq '.verdict="fail" | .scenarios[0].status="failed" | .failure_details=[{id:"read",observed:"missing",expected:"value",reproduction:"read",closure_criteria:"value returned"}]' "$fixture/result.json" > "$fixture/failed"
 cp "$fixture/failed" "$fixture/result.json"
 # Each exercise is a fresh queued Issue with an independent run identity.
-for n in 43 44; do
+for n in 43 44 45; do
   mkdir -p "$issue_root/issue-$n"
   cp "$issue_root/issue-42/acceptance.json" "$issue_root/issue-$n/acceptance.json"
   jq --argjson n "$n" '.[0].number=$n' "$fixture/open-issues.json" > "$fixture/current-issue"
   mv "$fixture/current-issue" "$fixture/open-issues.json"
   if [[ "$n" == 44 ]]; then jq '.prerequisites_verified=false' "$fixture/failed" > "$fixture/result.json"; fi
+  if [[ "$n" == 45 ]]; then jq '.verdict="return_to_dev" | .reproducible_in_dev_sandbox=false | .failure_stage="focus-handoff"' "$fixture/failed" > "$fixture/result.json"; fi
   PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
 done
 assert_calls 1 'set-state issue 43 changes-requested'
 assert_calls 1 'set-state issue 44 blocked'
-[[ -s "$issue_root/issue-43/repair.json" && ! -e "$issue_root/issue-44/repair.json" ]]
+assert_calls 1 'set-state issue 45 blocked'
+[[ -s "$issue_root/issue-43/repair.json" && ! -e "$issue_root/issue-44/repair.json" && ! -e "$issue_root/issue-45/repair.json" ]] || fail 'repair.json 生成条件不符'
+grep -Eq '^<!-- codex-e2e-meta:.* -->$' "$issue_root/issue-43/e2e-comment.md" || fail 'extra_notice 破坏了 codex-e2e-meta 行尾闭合'
+jq -Rs -e '
+  "<!-- codex-e2e-meta:" as $p
+  | split("\n") | map(rtrimstr("\r") | select(startswith($p) and endswith(" -->"))) | last
+  | ltrimstr($p) | rtrimstr(" -->") | fromjson
+  | any(.action_items[]; .id == "read")
+' "$issue_root/issue-43/e2e-comment.md" >/dev/null || fail 'E2E 失败评论无法提取 action_items'
 mv "$fixture/saved-pr.json" "$fixture/pr.json"
 rm "$fixture/open-issues.json"
 : > "$fixture/calls"
@@ -280,6 +290,24 @@ jq -n '{
   E2E_ROOT="$issue_root" REVIEWS_ROOT="$fixture/repair-review" ALLOW_SKIP_E2E=1 run_loop review
   assert_calls 1 'set-state pr 7 approved'
   grep 'codex-review-meta:' "$fixture/review-comment" | grep -q '"action":"read"' || fail 'repair recheck missing'
+  [[ -s "$fixture/repair-review/pr-7/e2e-checks-baseline.json" ]] || fail '修复评审未写入 e2e-checks-baseline.json'
+  jq -n '{
+    verdict:"approve", summary:"通过", e2e_decision:"run_e2e", e2e_decision_reason:"实测",
+    e2e_checks:["rewritten-e1","extra-e2"],
+    e2e_plan:[
+      {id:"E1",scenario:"rewritten-e1",capability_basis:"c1",entrypoint:"app.txt",preflight_hint:"p1",preserve_first_run:false},
+      {id:"E2",scenario:"extra-e2",capability_basis:"c2",entrypoint:"app.txt",preflight_hint:"p2",preserve_first_run:false}
+    ],
+    requires_human_decision:false, requirements_coverage:[], blocking_issues:[], non_blocking_notes:[]
+  }' > "$fixture/verdict.json"
+  E2E_ROOT="$issue_root" REVIEWS_ROOT="$fixture/repair-review-merge" ALLOW_SKIP_E2E=1 run_loop review
+  jq -Rs -e -L "$fixture/workflow" '
+    include "workflow-e2e";
+    review_metadata
+    | (.e2e_plan | length) == 2
+      and (.e2e_checks | sort) == ["extra-e2","read"]
+      and (.e2e_plan[0] | .id == "E1" and .scenario == "read")
+  ' "$fixture/review-comment" >/dev/null || fail '修复评审合并同 ID 不同场景文案时 e2e_checks 与 e2e_plan 不一致'
   set_pr_body ''
   mv "$fixture/verdict-before-repair.json" "$fixture/verdict.json"
   : > "$fixture/calls"

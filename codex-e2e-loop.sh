@@ -512,7 +512,10 @@ publish_e2e_evidence() {
   local dest_dir="${ev_wt}/${rel_dir}"
   if "$GIT_BIN" -C "$ev_wt" cat-file -e "HEAD:$rel_dir/manifest.json" 2>/dev/null; then
     # 重启可发生在归档提交与推送之间，原样补传已生成的提交。
-    "$GIT_BIN" -C "$ev_wt" push -u origin "$E2E_EVIDENCE_BRANCH" >&2 || return 1
+    if ! "$GIT_BIN" -C "$ev_wt" push -u origin "$E2E_EVIDENCE_BRANCH" >&2; then
+      "$GIT_BIN" -C "$ev_wt" pull --rebase origin "$E2E_EVIDENCE_BRANCH" >&2 || return 1
+      "$GIT_BIN" -C "$ev_wt" push -u origin "$E2E_EVIDENCE_BRANCH" >&2 || return 1
+    fi
     "$JQ_BIN" -r '.files[], "manifest.json"' "$dest_dir/manifest.json" > "$archived_list_file" || return 1
     printf '%s\t%s\n' "$("$GIT_BIN" -C "$ev_wt" rev-parse HEAD)" "$rel_dir"
     return 0
@@ -963,6 +966,25 @@ publish_e2e_handoff() {
 
   if [[ "$subject_kind" == issue && "$final_state" == done ]]; then
     gh_state close-issue "$issue_num" || return 1
+    if [[ "$DRY_RUN" != "1" ]]; then
+      (
+        "$FLOCK_BIN" -x 9
+        _wt=""
+        _wip_branch=""
+        for _wt in "${WORKTREE_ROOT}/e2e-issue-${issue_num}" "${WORKTREE_ROOT}/issue-${issue_num}"; do
+          if [[ -d "$_wt" ]]; then
+            if [[ "$_wt" == "${WORKTREE_ROOT}/issue-${issue_num}" ]]; then
+              _wip_branch="$("$GIT_BIN" -C "$_wt" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+            fi
+            "$GIT_BIN" -C "$REPO_ROOT" worktree remove --force "$_wt" >&2 || true
+          fi
+        done
+        "$GIT_BIN" -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
+        if [[ "$_wip_branch" == _gongcao-wip/* ]] && "$GIT_BIN" -C "$REPO_ROOT" merge-base --is-ancestor "$_wip_branch" "$head_sha" 2>/dev/null; then
+          "$GIT_BIN" -C "$REPO_ROOT" branch -D "$_wip_branch" >/dev/null 2>&1 || true
+        fi
+      ) 9>"$REPO_GIT_LOCK" || true
+    fi
   fi
   # 5. 同步关联 Issue 评论与状态
   if [[ "$subject_kind" == pr && -n "$issue_num" ]] && { [[ "$final_state" == "e2e-passed" || "$final_state" == "blocked" || "$final_state" == "in-review" ]] || [[ "$final_state" == "changes-requested" && "$AUTO_REQUEUE_ISSUE" == "1" ]]; }; then
@@ -994,13 +1016,14 @@ publish_e2e_handoff() {
 
 retry_e2e_handoff() {
   local pending_file="$1"
-  local pending_pr=""
-  pending_pr="$("$JQ_BIN" -r '.meta.pr_number // empty' "$pending_file" 2>/dev/null || true)"
+  local pending_kind="" pending_num=""
+  pending_kind="$("$JQ_BIN" -r 'if .meta.pr_number == null then "issue" else "pr" end' "$pending_file" 2>/dev/null || printf '%s' "${subject_kind:-pr}")"
+  pending_num="$("$JQ_BIN" -r '.meta.pr_number // .meta.issue_number // empty' "$pending_file" 2>/dev/null || true)"
   if publish_e2e_handoff "$pending_file"; then
     "$SLEEP_BIN" 5
   else
-    printf '[%s] 警告：'"${subject_kind^^}"' #%s E2E 交接失败，%ss 后重试已保存的验收结果。\n' \
-      "$("$DATE_BIN" '+%F %T')" "${pending_pr:-${pr_num:-?}}" "$POLL_INTERVAL" >&2
+    printf '[%s] 警告：'"${pending_kind^^}"' #%s E2E 交接失败，%ss 后重试已保存的验收结果。\n' \
+      "$("$DATE_BIN" '+%F %T')" "${pending_num:-${pr_num:-?}}" "$POLL_INTERVAL" >&2
     "$SLEEP_BIN" "$POLL_INTERVAL"
   fi
 }
@@ -1115,8 +1138,16 @@ while true; do
       while IFS= read -r row; do
         number="$("$JQ_BIN" -r .number <<<"$row")"
         acceptance_file="$E2E_ROOT/issue-$number/acceptance.json"
-        [[ -s "$acceptance_file" ]] || continue
-        required_plan="$("$JQ_BIN" -ce -L "$SCRIPT_DIR" 'include "workflow-e2e"; .plan | select(valid_acceptance_plan)' "$acceptance_file")" || continue
+        if [[ ! -s "$acceptance_file" ]]; then
+          printf '[%s] 警告：Issue #%s 带有 %sready-for-e2e，但本地缺少 %s，暂跳过。\n' \
+            "$("$DATE_BIN" '+%F %T')" "$number" "$LABEL_PREFIX" "$acceptance_file" >&2
+          continue
+        fi
+        if ! required_plan="$("$JQ_BIN" -ce -L "$SCRIPT_DIR" 'include "workflow-e2e"; .plan | select(valid_acceptance_plan)' "$acceptance_file")"; then
+          printf '[%s] 警告：Issue #%s 的 %s 计划格式无效，暂跳过。\n' \
+            "$("$DATE_BIN" '+%F %T')" "$number" "$acceptance_file" >&2
+          continue
+        fi
         required_checks="$("$JQ_BIN" -c 'map(.scenario)' <<<"$required_plan")"
         checks_hash="$(printf '%s' "$required_plan" | "$SHA256SUM_BIN")"
         checks_hash="${checks_hash%% *}"
@@ -1455,11 +1486,15 @@ EOF
     fi
   fi
 
-  pr_diff_stat="$("$GIT_BIN" -C "$e2e_wt" diff --stat "origin/${base_branch}...HEAD" 2>/dev/null || true)"
-  if [[ -z "$pr_diff_stat" ]]; then
-    pr_diff_stat="$("$GIT_BIN" -C "$e2e_wt" show --stat --format='' HEAD 2>/dev/null || true)"
+  if [[ "$subject_kind" == issue ]]; then
+    pr_diff_stat="(纯验收固定基线提交，无 PR 增量改动)"
+  else
+    pr_diff_stat="$("$GIT_BIN" -C "$e2e_wt" diff --stat "origin/${base_branch}...HEAD" 2>/dev/null || true)"
+    if [[ -z "$pr_diff_stat" ]]; then
+      pr_diff_stat="$("$GIT_BIN" -C "$e2e_wt" show --stat --format='' HEAD 2>/dev/null || true)"
+    fi
+    pr_diff_stat="${pr_diff_stat:0:4000}"
   fi
-  pr_diff_stat="${pr_diff_stat:0:4000}"
 
   env_file_section=""
   if [[ -n "$E2E_ENV_FILE" && -f "$E2E_ENV_FILE" ]]; then
@@ -1483,6 +1518,11 @@ EOF
     fi
   fi
 
+  issue_acceptance_rule=""
+  if [[ "$subject_kind" == issue ]]; then
+    issue_acceptance_rule=$'\n'"7. **纯验收 Issue 附加规则**：本轮针对固定基线提交执行纯验收（无 PR 代码改动）。仅当在真实目标环境中逐项观察到本场景前置条件成立时才将 \`prerequisites_verified\` 设为 \`true\`；前置条件未满足时设为 \`false\` 并返回 \`blocked\`（或 \`return_to_review\`）。返回 \`pass\` 前须确保全部必验场景均有真实产物并完成环境回收；返回 \`fail\` / \`return_to_dev\` 时须记录真实失败断言、关闭条件与原始产物路径，宿主机核验通过后才会退回 Dev 规划修复。"
+  fi
+
   "$CAT_BIN" > "$prompt_file" <<EOF
 你是一名独立的 E2E（端到端）验收测试工程师。请严格按照目标仓库的验收规范，在目标验收环境中对以下固定提交 执行端到端验收，核实 Issue 要求的功能在真实链路下是否真正可用。
 
@@ -1492,7 +1532,7 @@ EOF
 - 分支: \`${head_branch}\` -> \`${base_branch}\`
 - 验收 Commit: \`${head_sha}\`
 - E2E 轮次: 本周期第 ${cycle_round} / ${MAX_E2E_ROUNDS} 轮（累计第 ${current_round} / ${MAX_TOTAL_E2E_ROUNDS} 轮）
-- 建议隔离实例 ID: \`gongcao-${subject_kind}-${pr_num}\`（同一 PR 固定复用此确定性 ID，启动前先销毁同名残留，禁止叠加多套带时间戳的运行实例）
+- 建议隔离实例 ID: \`gongcao-${subject_kind}-${pr_num}\`（同一 ${subject_kind^^} 固定复用此确定性 ID，启动前先销毁同名残留，禁止叠加多套带时间戳的运行实例）
 
 ### PR 描述
 ${pr_body:-"(empty)"}
@@ -1523,7 +1563,7 @@ ${pr_diff_stat:-"(无变更文件摘要)"}
    - \`blocked\`：**仅当确实缺少外部权限、产品/Owner 授权或外部验收环境/OS 桌面约束无法自行恢复时**才使用 \`blocked\`；必须在 \`failure_details\` 或 \`remaining_risks\` 中写清**需要谁做什么**才能解除阻塞，不要把 QA 脚本缺失或必验项前提不成立笼统判为 \`blocked\`，也不要用本机单测冒充真实 E2E 通过。
 6. 最终输出必须严格符合提供的 JSON Schema，使用简洁清晰的中文表述。
    - 填写 \`failure_stage\`（\`pass\` 时填 \`""\`；非 \`pass\` 时填写简短稳定的英文 kebab-case 检查点标识，如 \`login-main\`、\`preflight\`、\`focus-handoff\`、\`cleanup-gate\`，若与上轮相同检查点复发则沿用原标识）与 \`reproducible_in_dev_sandbox\`（\`pass\` 时填 \`true\`；非 \`pass\` 时如实判断离线 Dev sandbox 能否确定性复现并验证修复，外部 OS/桌面/RDP/宿主机环境约束必须填 \`false\`）；在 \`failure_details\` 中为每条失败/退回项填写稳定的 kebab-case \`id\` 与可验证的 \`closure_criteria\`（前置状态 → 操作 → 预期结果），每项可在 Dev 环境复现的行为缺陷标记 local_behavior_defect=true，注明触发前提和失败断言。
-   - 每个评审必验场景用一个 \`scenarios\` 条目记录，原样填写上方必验清单中的权威 \`id\`（优先以 \`e2e_plan\` 中的 \`id\` 如 \`E0\`、\`REQ-VIEWER-E2E\` 为准，禁止自行改名或顺延重编；无 \`e2e_plan\` 时按 \`E1\`、\`E2\` 填写），用 \`name\` 和 \`details\` 描述实测。逐项填写相对于 \`${artifacts_dir}\` 的 \`scenarios[].evidence_paths\`（若评审 \`e2e_plan\` 要求保留首跑，须包含 \`attempt-1/\` 下的独立首跑证据路径），并把这些路径也列在顶层 \`evidence_paths\` 中。其他额外场景的 \`id\` 留空 \`""\`。**所有必验场景必须真实执行并全部为 \`passed\` 且留存证据后才允许输出 \`pass\`**；若任一必验场景未执行（\`NOT_RUN\`）或仅靠单测替代，禁止标为 \`passed\` 或输出 \`pass\`，应按原因选择 \`return_to_dev\` / \`return_to_review\` / \`blocked\`。
+   - 每个评审必验场景用一个 \`scenarios\` 条目记录，原样填写上方必验清单中的权威 \`id\`（优先以 \`e2e_plan\` 中的 \`id\` 如 \`E0\`、\`REQ-VIEWER-E2E\` 为准，禁止自行改名或顺延重编；无 \`e2e_plan\` 时按 \`E1\`、\`E2\` 填写），用 \`name\` 和 \`details\` 描述实测。逐项填写相对于 \`${artifacts_dir}\` 的 \`scenarios[].evidence_paths\`（若评审 \`e2e_plan\` 要求保留首跑，须包含 \`attempt-1/\` 下的独立首跑证据路径），并把这些路径也列在顶层 \`evidence_paths\` 中。其他额外场景的 \`id\` 留空 \`""\`。**所有必验场景必须真实执行并全部为 \`passed\` 且留存证据后才允许输出 \`pass\`**；若任一必验场景未执行（\`NOT_RUN\`）或仅靠单测替代，禁止标为 \`passed\` 或输出 \`pass\`，应按原因选择 \`return_to_dev\` / \`return_to_review\` / \`blocked\`。${issue_acceptance_rule}
 EOF
 
   codex_ok=0
@@ -1611,6 +1651,8 @@ EOF
     fi
 
     if [[ -n "$crash_fatal_reason" ]] || (( crash_count >= MAX_E2E_CRASH_RETRIES )); then
+      retry_target_label="$E2E_TARGET_LABEL"
+      [[ "$subject_kind" == issue ]] && retry_target_label="${LABEL_PREFIX}ready-for-e2e"
       crash_reason_desc="${crash_fatal_reason:-Codex 连续异常退出或超时（exit=${codex_rc}，第 ${crash_count}/${MAX_E2E_CRASH_RETRIES} 次）}"
       crash_notice_md="$("$CAT_BIN" <<EOF
 ### Codex E2E 验收中止（\`${LABEL_PREFIX}blocked\`）
@@ -1621,7 +1663,7 @@ EOF
 - **宿主机清理状态**: cleanup_ok=\`${cleanup_ok}\`
 - **原始日志**: \`${events_file}\`
 
-> ⚠️ E2E 执行过程中发生异常中断（已拦截无休止重试，防止远端容器重复堆叠）。请先确认远端验收环境残余容器已清理，再将 PR/Issue 标签改回 \`${E2E_TARGET_LABEL}\` 重跑。
+> ⚠️ E2E 执行过程中发生异常中断（已拦截无休止重试，防止远端容器重复堆叠）。请先确认远端验收环境残余容器已清理，再将 ${subject_kind^^} 标签改回 \`${retry_target_label}\` 重跑。
 EOF
 )"
       printf '%s\n' "$crash_notice_md" > "$comment_file"
@@ -1710,13 +1752,15 @@ EOF
     ' "$failure_history_file" 2>/dev/null || printf '0')"
   fi
 
+  retry_target_label="$E2E_TARGET_LABEL"
+  [[ "$subject_kind" == issue ]] && retry_target_label="${LABEL_PREFIX}ready-for-e2e"
   new_consecutive_failures="$prev_consecutive_failures"
   if [[ "$verdict" == "pass" ]]; then
     new_consecutive_failures=0
     final_state="e2e-passed"
   elif [[ "$verdict" == "blocked" ]]; then
     final_state="blocked"
-    extra_notice=$'\n\n'"> ⚠️ E2E 验收受阻（外部权限、产品授权或环境故障），按报告中明确的操作项解除阻塞后，将 PR 标签改回 \`${E2E_TARGET_LABEL}\` 可重跑 E2E。"
+    extra_notice=$'\n\n'"> ⚠️ E2E 验收受阻（外部权限、产品授权或环境故障），按报告中明确的操作项解除阻塞后，将 ${subject_kind^^} 标签改回 \`${retry_target_label}\` 可重跑 E2E。"
   elif [[ "$verdict" == "return_to_review" ]]; then
     if (( current_round >= MAX_TOTAL_E2E_ROUNDS )); then
       final_state="blocked"
@@ -1752,7 +1796,6 @@ EOF
 
   if [[ "$subject_kind" == issue ]]; then
     artifact_files="$("$FIND_BIN" "$artifacts_dir" -type f -size +0c -size "-$(( MAX_EVIDENCE_FILE_MB * 1024 * 1024 ))c" ! -name acceptance-plan.json -printf '%P\0' | "$JQ_BIN" -Rsc 'split("\u0000") | map(select(length > 0))')"
-    host_route_override=""
     case "$verdict" in
       pass)
         if [[ "$cleanup_ok" == true ]] && "$JQ_BIN" -e -L "$SCRIPT_DIR" --argjson checks "$required_checks" --argjson plan "$required_plan" --argjson files "$artifact_files" --arg root "$artifacts_dir" 'include "workflow-e2e"; .prerequisites_verified == true and (missing_e2e_checks($checks;$files;$root;$plan) == [])' "$result_file" >/dev/null; then
@@ -1763,19 +1806,25 @@ EOF
           "$JQ_BIN" '.verdict="blocked" | .summary += " 前置条件、回收或实测产物未确认。"' "$result_file" > "$result_file.tmp"
           "$MV_BIN" "$result_file.tmp" "$result_file"
         fi ;;
-      return_to_review) final_state=blocked; extra_notice="现有基线无法满足验收前置条件，请核对候选能力与入口。" ;;
+      return_to_review)
+        final_state=blocked
+        handoff_token=""
+        extra_notice=$'\n\n'"> ⚠️ 现有基线无法满足验收前置条件，请核对候选能力与入口。"
+        ;;
       fail|return_to_dev)
-        if [[ "$cleanup_ok" == true ]] &&
+        if [[ "$final_state" == blocked ]]; then
+          :
+        elif [[ "$cleanup_ok" == true ]] &&
            { [[ "$preflight_short_circuited" == 1 && "$verdict" == return_to_dev ]] ||
              "$JQ_BIN" -e -L "$SCRIPT_DIR" --argjson plan "$required_plan" --argjson files "$artifact_files" --arg root "$artifacts_dir" 'include "workflow-e2e"; confirmed_acceptance_failure($plan;$files;$root)' "$result_file" >/dev/null; }; then
           final_state=changes-requested
-          extra_notice="已记录失败断言。Dev 先估算范围内修复预算，再实现并通过 Lite、Review 和 E2E。"
+          extra_notice=$'\n\n'"> ↩️ 已记录失败断言。Dev 先估算范围内修复预算，再实现并通过 Lite、Review 和 E2E。"
         else
           final_state=blocked
           verdict=blocked
           "$JQ_BIN" '.verdict="blocked"' "$result_file" > "$result_file.tmp"
           "$MV_BIN" "$result_file.tmp" "$result_file"
-          extra_notice="当前证据不足以确认可修复的产品或 QA 缺陷，请核对前置条件、失败断言和原始产物。"
+          extra_notice=$'\n\n'"> ⚠️ 当前证据不足以确认可修复的产品或 QA 缺陷，请核对前置条件、失败断言和原始产物。"
         fi ;;
     esac
   fi

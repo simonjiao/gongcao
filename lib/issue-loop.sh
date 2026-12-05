@@ -102,6 +102,7 @@ RM_BIN="$(resolve_bin rm)"
 MV_BIN="$(resolve_bin mv)"
 SORT_BIN="$(resolve_bin sort)"
 ENV_BIN="$(resolve_bin env)"
+SHA256SUM_BIN="$(resolve_bin sha256sum)"
 
 # ===== 主工作目录与可调配置 =====
 REPOS_ROOT="${REPOS_ROOT:-${GONGCAO_HOME}/repos}"
@@ -2325,11 +2326,21 @@ while true; do
   : > "$conflict_list_file"
   : > "$remote_sync_note_file"
   acceptance_dir="$E2E_ROOT/issue-$number"
+  _ib_hash="$(printf '%s' "$body" | "$SHA256SUM_BIN")"
+  issue_body_sha="${_ib_hash%% *}"
+  issue_body_sha="${issue_body_sha:0:16}"
   repair_planning=0
   budget_body="$body"
   if [[ -s "$acceptance_dir/repair.json" ]]; then
     if [[ -s "$acceptance_dir/repair-budget.txt" ]]; then
-      budget_body="$(<"$acceptance_dir/repair-budget.txt")"
+      _rb_body_sha=""
+      [[ -s "$acceptance_dir/repair-budget.body-sha" ]] && IFS= read -r _rb_body_sha < "$acceptance_dir/repair-budget.body-sha" || true
+      _ib_prod="$(parse_issue_prod_budget "$body" missing)"
+      _ib_test="$(parse_issue_test_budget "$body" missing)"
+      _ib_qa="$(parse_issue_qa_budget "$body" missing)"
+      if [[ -z "$_rb_body_sha" || "$_rb_body_sha" == "$issue_body_sha" ]] || [[ -n "$(issue_budget_error "$body" "$_ib_prod" "$_ib_test" "$_ib_qa")" ]]; then
+        budget_body="$(<"$acceptance_dir/repair-budget.txt")"
+      fi
     else
       repair_planning=1
     fi
@@ -2386,6 +2397,7 @@ while true; do
     "$SLEEP_BIN" "$POLL_INTERVAL"
     continue
   fi
+  acceptance_base_sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD 2>/dev/null || true)"
 
   merge_conflict_section=""
   if [[ -s "$conflict_list_file" ]]; then
@@ -2542,6 +2554,11 @@ EOF
     if [[ -s "$session_dir/dev-lite-rework.md" ]]; then
       qa_handoff_rule+=$'\n   - 上轮轻量 QA 返工反馈：'"$(<"$session_dir/dev-lite-rework.md")"
     fi
+  fi
+  if (( repair_planning == 1 )); then
+    qa_handoff_rule='本轮仅做修复预算规划：不要修改仓库文件，也不要生成 `$TMPDIR/dev-lite.test.mjs`。估算三类新增行数上限并写入 `$TMPDIR/repair-budget.json` 后返回完成。'
+  elif (( zero_acceptance == 1 && picked_from_changes_requested == 0 )); then
+    qa_handoff_rule='本轮为纯验收计划移交（三类预算均为 0）：不要修改仓库文件，也不要生成 `$TMPDIR/dev-lite.test.mjs`。保持工作树干净，把验收场景数组写入 `$TMPDIR/acceptance-plan.json` 后返回完成。'
   fi
   prompt="$("$CAT_BIN" <<EOF
 请处理以下 GitHub Issue：
@@ -2907,12 +2924,17 @@ EOF
     fi
   fi
   proposal=""
-  for name in acceptance-plan repair-budget; do
-    if [[ -f "$dev_tmpdir/$name.json" && ! -L "$dev_tmpdir/$name.json" ]]; then
-      proposal="$session_dir/$name-$run_ts.json"
-      "$MV_BIN" "$dev_tmpdir/$name.json" "$proposal"
+  if (( repair_planning )); then
+    if [[ -f "$dev_tmpdir/repair-budget.json" && ! -L "$dev_tmpdir/repair-budget.json" ]]; then
+      proposal="$session_dir/repair-budget-$run_ts.json"
+      "$MV_BIN" "$dev_tmpdir/repair-budget.json" "$proposal"
     fi
-  done
+  elif (( ! picked_from_changes_requested )) && [[ ! -e "$acceptance_dir/repair.json" ]]; then
+    if [[ -f "$dev_tmpdir/acceptance-plan.json" && ! -L "$dev_tmpdir/acceptance-plan.json" ]]; then
+      proposal="$session_dir/acceptance-plan-$run_ts.json"
+      "$MV_BIN" "$dev_tmpdir/acceptance-plan.json" "$proposal"
+    fi
+  fi
   "$RM_BIN" -rf -- "$dev_tmpdir" 2>/dev/null || true
 
   final_session_id="$current_session_id"
@@ -3035,13 +3057,15 @@ EOF
        [[ "$(gh_state count-linked-prs "$number")" == 0 ]] &&
        dirty="$("$GIT_BIN" -C "$wt_dir" status --porcelain)" && [[ -z "$dirty" ]] &&
        sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD)" &&
-       [[ "$sha" == "$("$GIT_BIN" -C "$wt_dir" rev-parse "origin/$pr_base_branch")" ]] &&
+       [[ -n "$acceptance_base_sha" && "$sha" == "$acceptance_base_sha" ]] &&
+       "$GIT_BIN" -C "$wt_dir" merge-base --is-ancestor "$sha" "origin/$pr_base_branch" 2>/dev/null &&
        (( merge_in_progress == 0 && cherry_pick_in_progress == 0 )); then
       "$MKDIR_BIN" -p "$acceptance_dir"
       if (( repair_planning )) && [[ "$proposal" == "$session_dir/repair-budget-$run_ts.json" ]] &&
          "$JQ_BIN" -e -L "$SCRIPT_DIR" 'include "workflow-e2e"; valid_repair_budget' "$proposal" >/dev/null; then
         "$JQ_BIN" -r '"生产代码：" + (.production|tostring) + " 行\n内部测试：" + (.tests|tostring) + " 行\n长期 QA 预算：" + (.qa|tostring) + " 行"' "$proposal" > "$acceptance_dir/repair-budget.tmp"
         "$MV_BIN" "$acceptance_dir/repair-budget.tmp" "$acceptance_dir/repair-budget.txt"
+        printf '%s\n' "$issue_body_sha" > "$acceptance_dir/repair-budget.body-sha"
         status_detail="修复预算已登记。"$'\n'"$(<"$acceptance_dir/repair-budget.txt")"$'\n'"$("$JQ_BIN" -r .reason "$proposal")"
         final_status=changes-requested
       elif (( ! picked_from_changes_requested )) && [[ ! -e "$acceptance_dir/repair.json" && "$proposal" == "$session_dir/acceptance-plan-$run_ts.json" ]] &&

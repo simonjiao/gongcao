@@ -107,7 +107,9 @@ def missing_e2e_checks($checks; $files):
   missing_e2e_checks($checks; $files; ""; []);
 
 def valid_acceptance_plan:
-  valid_e2e_plan and all(
+  valid_e2e_plan
+  and ([.[].scenario] | valid_e2e_checks)
+  and all(
     [.scenario,.entrypoint,.capability_basis,.preflight_hint,.action,.expected] | all(nonblank)
   );
 

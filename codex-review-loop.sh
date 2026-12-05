@@ -985,9 +985,19 @@ EOF
   review_diff_metrics_json="$(compute_diff_metrics "$GIT_BIN" "$JQ_BIN" "$review_wt" "origin/${base_branch}" HEAD)"
   budget_body="${issue_body:-}"
   acceptance_dir="${E2E_ROOT:-$STATE_ROOT/e2e}/issue-$issue_num"
-  if [[ -s "$acceptance_dir/repair-budget.txt" && -s "$acceptance_dir/repair.json" ]]; then
-    budget_body="$(<"$acceptance_dir/repair-budget.txt")"
-    e2e_baseline_section+=$'\n请将原验收失败场景保留为修复后必验项，核对修复范围、单测和 Lite 覆盖。\n'"$(<"$acceptance_dir/repair.json")"
+  if [[ -s "$acceptance_dir/repair.json" ]]; then
+    if [[ -s "$acceptance_dir/repair-budget.txt" ]]; then
+      _rb_body_sha=""
+      [[ -s "$acceptance_dir/repair-budget.body-sha" ]] && IFS= read -r _rb_body_sha < "$acceptance_dir/repair-budget.body-sha" || true
+      _ib_prod="$(parse_issue_prod_budget "$budget_body" missing)"
+      _ib_test="$(parse_issue_test_budget "$budget_body" missing)"
+      _ib_qa="$(parse_issue_qa_budget "$budget_body" missing)"
+      if [[ -z "$_rb_body_sha" || "$_rb_body_sha" == "$issue_body_sha" ]] || [[ -n "$(issue_budget_error "$budget_body" "$_ib_prod" "$_ib_test" "$_ib_qa")" ]]; then
+        budget_body="$(<"$acceptance_dir/repair-budget.txt")"
+      fi
+    fi
+    _repair_raw="$(<"$acceptance_dir/repair.json")"
+    e2e_baseline_section+=$'\n\n'"## 原纯验收失败上下文（修复 PR 必保留原场景复验）"$'\n'"请将原验收失败场景保留为修复后必验项，核对修复范围、单测和 Lite 覆盖。"$'\n''```json'$'\n'"${_repair_raw:0:4000}"$'\n''```'
   fi
   review_test_budget="$(parse_issue_test_budget "$budget_body")"
   review_prod_budget="$(parse_issue_prod_budget "$budget_body")"
@@ -1347,12 +1357,24 @@ EOF
     # 若已有批准基线、关联 Issue 正文未更新且非 E2E return_to_review 交接，
     # 除非满足有效的免测路由（skip_not_needed 或通过祖先校验的 skip_already_passed），否则宿主机强制沿用既有基线，阻止复审将上轮 E2E 环境故障倒灌进必验项。
     valid_skip_bypass=0
-    if (( final_gate_requires_e2e == 0 )) && [[ "$ALLOW_SKIP_E2E" == "1" ]] && "$JQ_BIN" -e '(.e2e_checks | length) == 0' "$verdict_file" >/dev/null 2>&1; then
+    if (( final_gate_requires_e2e == 0 )) && [[ ! -s "$acceptance_dir/repair.json" && "$ALLOW_SKIP_E2E" == "1" ]] && "$JQ_BIN" -e '(.e2e_checks | length) == 0' "$verdict_file" >/dev/null 2>&1; then
       if [[ "$effective_e2e_decision" == "skip_not_needed" ]]; then
         valid_skip_bypass=1
       elif [[ "$effective_e2e_decision" == "skip_already_passed" && "$prior_e2e_has_pass" == "true" && "$prior_e2e_is_ancestor" == "true" && -n "$prior_e2e_sha" ]]; then
         valid_skip_bypass=1
       fi
+    fi
+
+    if [[ -s "$acceptance_dir/repair.json" ]]; then
+      "$JQ_BIN" --slurpfile repair "$acceptance_dir/repair.json" '
+        $repair[0].plan.plan as $original
+        | (.e2e_plan // []) as $cur_plan
+        | ($original + [$cur_plan[] | .id as $id | select(all($original[]; .id != $id))]) as $merged_plan
+        | [$cur_plan[] | .id as $id | select(any($original[]; .id == $id)) | .scenario] as $replaced
+        | .e2e_plan = $merged_plan
+        | .e2e_checks = (([(.e2e_checks // [])[] | select(. as $c | ($replaced | index($c)) == null)] + [$original[].scenario]) | unique)
+      ' "$verdict_file" > "$verdict_file.tmp"
+      "$MV_BIN" "$verdict_file.tmp" "$verdict_file"
     fi
 
     if (( e2e_baseline_locked == 1 && valid_skip_bypass == 0 )); then
@@ -1404,13 +1426,10 @@ EOF
     fi
 
     if [[ -s "$acceptance_dir/repair.json" ]]; then
-      effective_e2e_decision=run_e2e
-      "$JQ_BIN" --slurpfile repair "$acceptance_dir/repair.json" '
-        $repair[0].plan.plan as $original
-        | .e2e_plan = ($original + [(.e2e_plan // [])[] | .id as $id | select(all($original[]; .id != $id))])
-        | .e2e_checks = ((.e2e_checks // []) + [$original[].scenario] | unique)
-      ' "$verdict_file" > "$verdict_file.tmp"
-      "$MV_BIN" "$verdict_file.tmp" "$verdict_file"
+      if [[ "$effective_e2e_decision" != "run_e2e" || -z "$e2e_downgrade_note" ]]; then
+        e2e_downgrade_note="（修复原验收失败场景，须在候选提交上复验）"
+      fi
+      effective_e2e_decision="run_e2e"
     fi
     if [[ "$effective_e2e_decision" == "skip_not_needed" || "$effective_e2e_decision" == "skip_already_passed" ]]; then
       final_pr_state="e2e-skipped"

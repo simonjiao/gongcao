@@ -130,8 +130,23 @@ printf '{"type":"thread.started","thread_id":"thread-abc-123"}\n'
 mode="$(<"$MOCK_DIR/codex-mode")"
 case "$mode" in
   acceptance|repair-budget)
+    if [[ "${MOCK_ADVANCE_MAIN:-0}" == 1 ]]; then
+      adv_wt="$MOCK_DIR/advance-main-wt"
+      git clone -q "$MOCK_DIR/origin" "$adv_wt"
+      git -C "$adv_wt" config user.name test
+      git -C "$adv_wt" config user.email test@example.invalid
+      printf 'concurrent\n' >> "$adv_wt/app.txt"
+      git -C "$adv_wt" commit -qm 'concurrent main commit' app.txt
+      git -C "$adv_wt" push -q origin main
+      rm -rf -- "$adv_wt"
+      git -C "$MOCK_DIR/repo" fetch -q origin main
+    fi
     if [[ "$mode" == acceptance ]]; then
-      printf '%s\n' '[{"id":"E1","scenario":"validate record","entrypoint":"app.txt","capability_basis":"existing reader","preflight_hint":"record exists","action":"load record","expected":"matches fixture"}]' > "$TMPDIR/acceptance-plan.json"
+      if [[ "${MOCK_MULTILINE_SCENARIO:-0}" == 1 ]]; then
+        printf '%s\n' '[{"id":"E1","scenario":"line1\nline2","entrypoint":"app.txt","capability_basis":"existing reader","preflight_hint":"record exists","action":"load record","expected":"matches fixture"}]' > "$TMPDIR/acceptance-plan.json"
+      else
+        printf '%s\n' '[{"id":"E1","scenario":"validate record","entrypoint":"app.txt","capability_basis":"existing reader","preflight_hint":"record exists","action":"load record","expected":"matches fixture"}]' > "$TMPDIR/acceptance-plan.json"
+      fi
     else
       echo '{"production":12,"tests":8,"qa":0,"reason":"repair record lookup"}' > "$TMPDIR/repair-budget.json"
     fi
@@ -359,10 +374,24 @@ echo repair-budget > "$fixture/codex-mode"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 575 changes-requested'
 grep -q '生产代码：12 行' "$a_dir/repair-budget.txt"
+[[ -s "$a_dir/repair-budget.body-sha" ]] || fail 'repair-budget.body-sha 缺失'
 echo complete > "$fixture/codex-mode"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 575 in-review'
 rm "$fixture/changes-issues.json"
+# 纯验收规划期间主干并发前进不应误判 blocked；多行 scenario 应被拒绝
+base_before_576="$(git -C "$fixture/repo" rev-parse origin/main)"
+set_issue 576 "并发主干前移下验收" $'<!-- acceptance-only -->\n生产代码：0 行\n内部测试：0 行\n长期 QA 预算：0 行'
+echo acceptance > "$fixture/codex-mode"
+run_dev_loop codex 1 env MOCK_ADVANCE_MAIN=1
+assert_calls 1 'set-state issue 576 ready-for-e2e'
+jq -e --arg sha "$base_before_576" '.sha == $sha' "$state_dir/e2e/issue-576/acceptance.json" >/dev/null || fail '并发主干前移后 acceptance.json SHA 不匹配'
+git -C "$fixture/repo" merge -q --ff-only origin/main
+set_issue 577 "拒绝多行场景名" $'<!-- acceptance-only -->\n生产代码：0 行\n内部测试：0 行\n长期 QA 预算：0 行'
+echo acceptance > "$fixture/codex-mode"
+run_dev_loop codex 1 env MOCK_MULTILINE_SCENARIO=1
+assert_calls 1 'set-state issue 577 blocked'
+[[ ! -e "$state_dir/e2e/issue-577/acceptance.json" ]] || fail '多行 scenario 不应生成 acceptance.json'
 : > "$fixture/calls"
 : > "$fixture/codex-args.log"
 # 1. check-deps.sh --engine codex 在没有 agy 时应通过
