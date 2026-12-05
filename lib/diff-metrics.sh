@@ -6,6 +6,11 @@ classify_diff_path() {
   local low="${p,,}"
   local base="${low##*/}"
 
+  if [[ "${REPO_SLUG:-}" == simonjiao__airdb && "$p" == scripts/release-readiness.py ]]; then
+    printf 'qa'
+    return
+  fi
+
   # 文档优先判定（避免 qa/README.md 误计入 QA 驱动代码）
   case "$low" in
     docs/*|*/docs/*|*.md|readme|readme.*|changelog|changelog.*|license|license.*)
