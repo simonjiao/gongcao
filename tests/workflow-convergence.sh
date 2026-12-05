@@ -167,7 +167,7 @@ case "$2" in
     printf '%s\n' codex-review >> "$MOCK_DIR/calls"
     printf '%s\n' "${TMPDIR:-}" >> "$MOCK_DIR/review-tmpdir.log"
     [[ -n "${TMPDIR:-}" && -d "${TMPDIR:-}" ]] || { printf 'Missing review TMPDIR\n' >&2; exit 96; }
-    cat "$MOCK_DIR/verdict.json" > "$2"
+    jq '.blocking_issues |= map({stage:"unverified",failure_key:"",regression_base:""} + .)' "$MOCK_DIR/verdict.json" > "$2"
     ;;
   */result-*)
     printf '%s\n' codex-e2e >> "$MOCK_DIR/calls"
@@ -342,9 +342,9 @@ jq '.blocking_issues[0].description = "发现 BIT 口径不一致" | .blocking_i
   "$fixture/reject.json" > "$fixture/verdict.json"
 set_pr_body 'E2E 后修复并进入新周期'
 run_loop review
-assert_calls 4 'set-state pr 7 blocked'
+assert_calls 3 'set-state pr 7 changes-requested'
 grep -Fq 'capture-normalization（已出现 2 轮）' "$fixture/last-prompt" || fail '新周期未带上历史根因'
-grep -Fq '本轮再列入 blocking_issues 将直接触发宿主机 agy:blocked' "$fixture/last-prompt" || fail '累计 2 轮的历史阻塞未向 Review 提前预警'
+grep -Fq '请复核历次关闭证据' "$fixture/last-prompt" || fail '累计 2 轮的历史阻塞未向 Review 提前预警'
 grep -Fq '只对照上一轮 `verification` 已写明的关闭条件' "$fixture/last-prompt" || fail '复审 prompt 缺少 verification 锚定约束'
 grep -Fq '严禁把 QA 脚手架自身可靠性当成产品 PR 阻塞项或 E2E 场景' "$fixture/last-prompt" || fail '评审 prompt 缺少 QA 自身可靠性边界约束'
 grep -Fq '严禁把一次性验收代码沉淀为长期维护 `qa/` 代码' "$fixture/last-prompt" || fail '评审 prompt 缺少一次性验收代码隔离约束'
@@ -359,7 +359,7 @@ jq -e '."capture-normalization".review_keys | length == 3' "$state_dir/reviews/p
 jq '.requires_human_decision = true | .blocking_issues[0].id = "write-contract"' "$fixture/reject.json" > "$fixture/verdict.json"
 set_pr_body '需要授权才能变更持久化契约'
 run_loop review
-assert_calls 5 'set-state pr 7 blocked'
+assert_calls 4 'set-state pr 7 blocked'
 grep -Fq '变更现有契约的事项待人工授权' "$fixture/review-comment" || fail '未暂停自动返工'
 
 # 1. 验证关联 Issue 写回失败时，即使 PR 已切离 agy:in-review，下次轮询也会续完 Issue 交接而不重跑 Codex
@@ -603,13 +603,19 @@ jq -n '{
   e2e_checks:[], requires_human_decision:false, requirements_coverage:[], non_blocking_notes:[],
   blocking_issues:[{id:"stall-item", severity:"major", location:"x.ts:1", description:"未修", suggestion:"修", verification:"输入 A -> 返回 B"}]
 }' > "$fixture/verdict.json"
+jq --arg base "$MOCK_SHA" '.blocking_issues[0] += {stage:"behavior",failure_key:"wrong-value",regression_base:$base}' "$fixture/verdict.json" > "$fixture/stall.json"
+cp "$fixture/stall.json" "$fixture/verdict.json"
 set_pr_body 'Closes #42 停滞测试 R1'
 MAX_STALLED_REVIEW_ROUNDS=1 REVIEWS_ROOT="$stall_rev" run_loop review
 assert_calls "$((before_prog_cr + 4))" 'set-state pr 7 changes-requested'
-set_pr_body 'Closes #42 停滞测试 R2（未关闭 stall-item）'
-MAX_STALLED_REVIEW_ROUNDS=1 REVIEWS_ROOT="$stall_rev" run_loop review
+jq '.blocking_issues[0] += {stage:"regression",failure_key:"missing-fixture"}' "$fixture/stall.json" > "$fixture/verdict.json"
+set_pr_body 'Closes #42 R2 实现已修，测试夹具仍缺'
+REVIEWS_ROOT="$stall_rev" run_loop review
+assert_calls "$((before_prog_cr + 5))" 'set-state pr 7 changes-requested'
+set_pr_body 'Closes #42 R3 目标夹具仍缺'
+REVIEWS_ROOT="$stall_rev" run_loop review
 assert_calls "$((before_prog_blk + 1))" 'set-state pr 7 blocked'
-grep -Fq '复审未关闭上一轮任何阻塞项' "$fixture/review-comment" || fail '停滞暂停评论缺少无进展说明'
+grep -Fq 'stall-item/regression/missing-fixture' "$fixture/review-comment" || fail '停滞记录缺少具体条件与原因'
 
 # 9. Review 提示词注入宿主机实测变更规模与测试/QA 复核信号，并包含重复测试/通用 QA 底座双向规则
 mkdir -p "$fixture/repo/frontend/src" "$fixture/repo/qa"
@@ -814,7 +820,7 @@ jq -n '{
   verdict:"request_changes", summary:"首轮阻塞", e2e_decision:"run_e2e", e2e_decision_reason:"",
   e2e_checks:[], e2e_plan:[], previous_blocker_dispositions:[], requires_human_decision:false,
   requirements_coverage:[], non_blocking_notes:[],
-  blocking_issues:[{id:"orig-blocker", severity:"major", location:"a.ts:1", description:"问题", suggestion:"修复", verification:"输入 false -> 输出 true"}]
+  blocking_issues:[{id:"orig-blocker", stage:"behavior",failure_key:"false-input",regression_base:$ENV.MOCK_SHA,severity:"major", location:"a.ts:1", description:"问题", suggestion:"修复", verification:"输入 false -> 输出 true"}]
 }' > "$fixture/verdict.json"
 REVIEWS_ROOT="$disp_rev" run_loop review
 
@@ -839,6 +845,12 @@ jq -n '{
   previous_blocker_dispositions:[{id:"orig-blocker", status:"closed", evidence:"test_false 通过"}],
   requires_human_decision:false, requirements_coverage:[], blocking_issues:[], non_blocking_notes:[]
 }' > "$fixture/verdict.json"
+set_pr_body 'Closes #42 关闭行为缺陷缺少旧版输出'
+REVIEWS_ROOT="$disp_rev" run_loop review
+assert_calls "$before_disp_app" 'set-state pr 7 approved'
+jq '.previous_blocker_dispositions[0] += {old_output:"expected true got false",candidate_output:"test_false passed"}' \
+  "$fixture/verdict.json" > "$fixture/proven.json"
+cp "$fixture/proven.json" "$fixture/verdict.json"
 set_pr_body 'Closes #42 显式处置 R2b 通过'
 REVIEWS_ROOT="$disp_rev" run_loop review
 assert_calls "$((before_disp_app + 1))" 'set-state pr 7 approved'

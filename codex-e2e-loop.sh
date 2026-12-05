@@ -256,14 +256,15 @@ write_e2e_schema() {
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "title", "reproduction", "observed", "expected", "closure_criteria"],
+        "required": ["id", "title", "reproduction", "observed", "expected", "closure_criteria", "local_behavior_defect"],
         "properties": {
           "id": { "type": "string" },
           "title": { "type": "string" },
           "reproduction": { "type": "string" },
           "observed": { "type": "string" },
           "expected": { "type": "string" },
-          "closure_criteria": { "type": "string" }
+          "closure_criteria": { "type": "string" },
+          "local_behavior_defect": { "type": "boolean" }
         }
       }
     },
@@ -601,7 +602,8 @@ render_e2e_markdown() {
   e2e_meta_json="$("$JQ_BIN" -c \
     --arg head_sha "$head_sha" \
     --arg final_state "$final_state" \
-    '{
+    '(.reproducible_in_dev_sandbox == true and (.verdict == "return_to_dev" or .verdict == "fail")) as $local_failure
+    | {
       head_sha: $head_sha,
       verdict: .verdict,
       final_state: $final_state,
@@ -611,6 +613,7 @@ render_e2e_markdown() {
           [(.failure_details // []) | to_entries[] | {
             id: (if ((.value.id // "") | test("\\S")) then .value.id else ("e2e-item-" + ((.key + 1) | tostring)) end),
             title: (.value.title // ""),
+            regression_base: (if $local_failure and .value.local_behavior_defect == true then $head_sha else "" end),
             closure_criteria: (if ((.value.closure_criteria // "") | test("\\S")) then .value.closure_criteria else (.value.expected // .value.title // "") end)
           }]
         else [] end
@@ -1445,7 +1448,7 @@ ${pr_diff_stat:-"(无变更文件摘要)"}
    - \`return_to_review\`：**某条评审必验项依赖候选版本尚未支持的能力**（例如候选后端仅接受单组登录凭据，而必验项要求实测双账号登录切换）；必须在 \`failure_details\` 中写清涉及的必验项编号、候选版本实际能力限制以及已有单测/组件测试的覆盖事实，外层脚本会自动退回 Review 核对 Issue 范围（重新裁定必验项，或明确可用的 QA 身份/数据准备路径后再交 Dev）。
    - \`blocked\`：**仅当确实缺少外部权限、产品/Owner 授权或外部验收环境/OS 桌面约束无法自行恢复时**才使用 \`blocked\`；必须在 \`failure_details\` 或 \`remaining_risks\` 中写清**需要谁做什么**才能解除阻塞，不要把 QA 脚本缺失或必验项前提不成立笼统判为 \`blocked\`，也不要用本机单测冒充真实 E2E 通过。
 6. 最终输出必须严格符合提供的 JSON Schema，使用简洁清晰的中文表述。
-   - 填写 \`failure_stage\`（\`pass\` 时填 \`""\`；非 \`pass\` 时填写简短稳定的英文 kebab-case 检查点标识，如 \`login-main\`、\`preflight\`、\`focus-handoff\`、\`cleanup-gate\`，若与上轮相同检查点复发则沿用原标识）与 \`reproducible_in_dev_sandbox\`（\`pass\` 时填 \`true\`；非 \`pass\` 时如实判断离线 Dev sandbox 能否确定性复现并验证修复，外部 OS/桌面/RDP/宿主机环境约束必须填 \`false\`）；在 \`failure_details\` 中为每条失败/退回项填写稳定的 kebab-case \`id\` 与可验证的 \`closure_criteria\`（前置状态 → 操作 → 预期结果），供下游 Dev 逐项提交关闭证据。
+   - 填写 \`failure_stage\`（\`pass\` 时填 \`""\`；非 \`pass\` 时填写简短稳定的英文 kebab-case 检查点标识，如 \`login-main\`、\`preflight\`、\`focus-handoff\`、\`cleanup-gate\`，若与上轮相同检查点复发则沿用原标识）与 \`reproducible_in_dev_sandbox\`（\`pass\` 时填 \`true\`；非 \`pass\` 时如实判断离线 Dev sandbox 能否确定性复现并验证修复，外部 OS/桌面/RDP/宿主机环境约束必须填 \`false\`）；在 \`failure_details\` 中为每条失败/退回项填写稳定的 kebab-case \`id\` 与可验证的 \`closure_criteria\`（前置状态 → 操作 → 预期结果），每项可在 Dev 环境复现的行为缺陷标记 local_behavior_defect=true，注明触发前提和失败断言。
    - 每个评审必验场景用一个 \`scenarios\` 条目记录，原样填写上方必验清单中的权威 \`id\`（优先以 \`e2e_plan\` 中的 \`id\` 如 \`E0\`、\`REQ-VIEWER-E2E\` 为准，禁止自行改名或顺延重编；无 \`e2e_plan\` 时按 \`E1\`、\`E2\` 填写），用 \`name\` 和 \`details\` 描述实测。逐项填写相对于 \`${artifacts_dir}\` 的 \`scenarios[].evidence_paths\`（若评审 \`e2e_plan\` 要求保留首跑，须包含 \`attempt-1/\` 下的独立首跑证据路径），并把这些路径也列在顶层 \`evidence_paths\` 中。其他额外场景的 \`id\` 留空 \`""\`。**所有必验场景必须真实执行并全部为 \`passed\` 且留存证据后才允许输出 \`pass\`**；若任一必验场景未执行（\`NOT_RUN\`）或仅靠单测替代，禁止标为 \`passed\` 或输出 \`pass\`，应按原因选择 \`return_to_dev\` / \`return_to_review\` / \`blocked\`。
 EOF
 

@@ -1419,9 +1419,19 @@ write_codex_schema() {
           "id": {"type": "string"},
           "precondition_covered": {"type": "string"},
           "test_or_check": {"type": "string"},
-          "result": {"type": "string"}
+          "result": {"type": "string"},
+          "regression": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["base", "command", "assertion", "old_exit", "old_output", "candidate_exit", "candidate_output"],
+            "properties": {
+              "base": {"type":"string"}, "command": {"type":"string"}, "assertion": {"type":"string"},
+              "old_exit": {"type":"integer"}, "old_output": {"type":"string"},
+              "candidate_exit": {"type":"integer"}, "candidate_output": {"type":"string"}
+            }
+          }
         },
-        "required": ["id", "precondition_covered", "test_or_check", "result"],
+        "required": ["id", "precondition_covered", "test_or_check", "result", "regression"],
         "additionalProperties": false
       }
     },
@@ -1466,6 +1476,7 @@ validate_codex_result() {
       if . == null then true
       elif type == "array" then
         all(type == "object" and ([.id, .precondition_covered, .test_or_check, .result] | all(type == "string")))
+        and (map(.id) | length == (unique | length))
       else false
       end;
     def valid_matrix:
@@ -1512,7 +1523,7 @@ extract_review_blockers_json() {
       elif (.blocking_issues | type) == "array" and (.blocking_issues | length) > 0 then
         ([.blocking_issues[]
           | select((.id | type == "string") and (.id | test("\\S")))
-          | {id: .id, verification: (.verification // "")}] | tojson)
+          | {id: .id, verification: (.verification // ""), regression_base: (.regression_base // "")}] | tojson)
       else "__LEGACY_META__"
       end
   ' <<<"$review_comment" 2>/dev/null || printf '__NO_META__')"
@@ -1584,7 +1595,7 @@ extract_e2e_action_items_json() {
         elif (.action_items | type) == "array" and (.action_items | length) > 0 then
           ([.action_items[]
             | select((.id | type == "string") and (.id | test("\\S")))
-            | {id: .id, verification: (if ((.closure_criteria // "") | test("\\S")) then .closure_criteria else (.title // "") end)}]
+            | {id: .id, regression_base: (.regression_base // ""), verification: (if ((.closure_criteria // "") | test("\\S")) then .closure_criteria else (.title // "") end)}]
            | unique_by(.id) | tojson)
         else "[]"
         end
@@ -1596,16 +1607,15 @@ extract_e2e_action_items_json() {
 check_blocker_evidence() {
   local result_file="$1"
   local expected_json="$2"
-  if [[ -z "$expected_json" || "$expected_json" == "[]" ]]; then
-    return 0
-  fi
+  local events_file="$3"
   local missing_report=""
   missing_report="$("$JQ_BIN" -r --argjson expected "$expected_json" '
     def filled: type == "string" and test("\\S");
     if .status != "completed" then ""
     else
       (.blocker_resolutions // []) as $res
-      | [$expected[] | . as $e
+      | ($expected + [$res[] | select(.regression != null) | {id, regression_base:.regression.base}]) as $conditions
+      | [$conditions[] | . as $e
           | ([$res[] | select((.id // "") == $e.id)] | first) as $m
           | if $m == null then
               "- `" + $e.id + "`：缺少 blocker_resolutions 对应条目" + (if ($e.verification | filled) then "（关闭条件：" + $e.verification + "）" else "" end)
@@ -1613,19 +1623,43 @@ check_blocker_evidence() {
               ([
                 (if ($m.precondition_covered | filled) then empty else "precondition_covered（覆盖的前置状态/边界输入）" end),
                 (if ($m.test_or_check | filled) then empty else "test_or_check（对应内部测试或检查）" end),
-                (if ($m.result | filled) then empty else "result（执行结果）" end)
+                (if ($m.result | filled) then empty else "result（执行结果）" end),
+                (if ($e.regression_base // "") == "" and $m.regression == null then empty
+                 elif ($m.regression | type == "object" and (($e.regression_base // "") == "" or .base == $e.regression_base)
+                    and (.base | type == "string" and test("^[0-9a-f]{40}$"))
+                    and ([.command,.assertion,.old_output,.candidate_output] | all(filled))
+                    and (.old_exit | type == "number" and . > 0) and .candidate_exit == 0)
+                 then empty else "regression（指定旧版目标断言失败、同一用例在候选通过的输出）" end)
               ]) as $miss
               | if ($miss | length) > 0 then
                   "- `" + $e.id + "`：缺少 " + ($miss | join("、")) + (if ($e.verification | filled) then "（关闭条件：" + $e.verification + "）" else "" end)
                 else empty
                 end
             end
-        ] | join("\n")
+        ] | unique | join("\n")
     end
-  ' "$result_file" 2>/dev/null || true)"
+  ' "$result_file" 2>/dev/null)" || { printf '无法解析返工证据\n'; return 1; }
   if [[ -n "$missing_report" ]]; then
     printf '%s\n' "$missing_report"
     return 1
+  fi
+  if "$JQ_BIN" -e '
+    .status == "completed" and any(.blocker_resolutions[]?; .regression != null)
+  ' "$result_file" >/dev/null; then
+    # 逐条读取本次执行的命令事件，只保留尚未匹配的输出摘录。
+    missing_report="$("$JQ_BIN" -nr --slurpfile result "$result_file" '
+      [$result[0].blocker_resolutions[] | select(.regression != null) |
+          {id, command:.regression.command, side:"旧版", code:.regression.old_exit, output:.regression.old_output},
+          {id, command:.regression.command, side:"候选", code:.regression.candidate_exit, output:.regression.candidate_output}] as $proof
+      | reduce (inputs | select(.type == "item.completed" and .item.type == "command_execution") | .item) as $run
+          ($proof; map(select(. as $p | ($run.exit_code == $p.code and (($run.command // "") | contains($p.command)) and
+            (($run.aggregated_output // "") | contains($p.output))) | not)))
+      | .[] | "- " + .id + "：" + .side + "的退出码和输出摘录未匹配本轮实际命令记录"
+    ' "$events_file")" || { printf '无法核对本轮命令记录\n'; return 1; }
+    if [[ -n "$missing_report" ]]; then
+      printf '%s\n' "$missing_report"
+      return 1
+    fi
   fi
   return 0
 }
@@ -2430,10 +2464,10 @@ while true; do
     fi
     if [[ "$expected_review_blockers_json" != "[]" ]]; then
       rework_checklist_md="$("$JQ_BIN" -r '
-        [.[] | "- `" + .id + "`" + (if ((.verification // "") | test("\\S")) then "\n  - 关闭条件：" + .verification else "" end)] | join("\n")
+        [.[] | "- `" + .id + "`" + (if ((.verification // "") | test("\\S")) then "\n  - 关闭条件：" + .verification else "" end) + (if (.regression_base // "") != "" then "\n  - 缺陷提交：" + .regression_base else "" end)] | join("\n")
       ' <<<"$expected_review_blockers_json" 2>/dev/null || true)"
       if [[ -n "$rework_checklist_md" ]]; then
-        rework_checklist_section=$'\n\n'"### 本轮待关闭阻塞项与关闭条件（请逐项核验并提交对应证据）"$'\n'"${rework_checklist_md}"$'\n'"- 逐条核对关闭条件的前置状态、操作和预期结果，覆盖本地可验证的边界及异常恢复。按阻塞编号填写对应证据。仅在目标 QA 环境可验证的部分，写清所需启动参数、维护命令、预期结果和待实测项，供 Review 列入 E2E 计划。"
+        rework_checklist_section=$'\n\n'"### 本轮待关闭阻塞项与关闭条件（请逐项核验并提交对应证据）"$'\n'"${rework_checklist_md}"$'\n'"- 逐条核对关闭条件的前置状态、操作和预期结果，覆盖本地可验证的边界及异常恢复。按条件编号填写对应证据。可复现行为缺陷须在等价环境用同一仓库用例运行缺陷版与候选：先断言前提成立，再验证目标断言。分别执行并保留真实退出码，摘录须来自本次命令输出。环境或其他断言失败视为未验证；其他类型填 null。仅在目标 QA 环境可验证的部分，写清所需启动参数、维护命令、预期结果和待实测项，供 Review 列入 E2E 计划。"
       fi
     fi
     if [[ -n "$final_gate_feedback" ]]; then
@@ -2450,7 +2484,7 @@ while true; do
     developer_result_section="$("$CAT_BIN" <<EOF
 5. 最终按 JSON Schema 返回开发结果。
    - 开发和内部验证完成后，设置 \`status\` 为 \`completed\`，在 \`summary\` 中用中文说明改动、内部验证结果、E2E 执行情况和潜在风险。将 \`blocked_reason\` 留空。
-   - 若本轮为评审返工且上方列出了待关闭阻塞编号，必须在 \`blocker_resolutions\` 中逐项列出每个阻塞 \`id\` 对应的 \`precondition_covered\`（覆盖的前置状态/边界输入）、\`test_or_check\`（执行的内部测试或检查）与 \`result\`（实际结果，并注明待 QA 实测的部分）；非评审返工或无阻塞编号时返回空数组 \`[]\`。
+   - 返工及开发中确认的可复现缺陷按条件填写 \`blocker_resolutions\`：id、前提、用例和结果。用同一测试命令核对缺陷提交和候选，regression 记录共同命令、目标断言、两次退出码及输出摘录。新功能、文档、纯重构按验收条件验证，无缺陷对照时 regression 填 null；无阻塞项填空数组。
    - **验证覆盖与复用表（\`verification_matrix\`）**：只要本轮新增或修改了任何内部测试或 \`qa/\` 文件，必须在 \`verification_matrix\` 中逐项列出 \`target\`（验证目标）、\`existing_entry\`（已有测试/QA 入口及源码断言）、\`gap\`（现有覆盖缺口）、\`action\`（\`REUSE\` / \`EXTEND\` / \`NEW\`）与 \`rationale\`（为何必要、少了会漏掉什么）；未改动测试与 \`qa/\` 时返回 \`[]\`。
    - **代码/测试/QA 规模与范围说明（\`size_justification\`）**：若生产代码新增超出 Issue 参考预算、测试增量超出 Issue 估算（或超过生产代码 1.5 倍且 > 80 行）、\`qa/\` 驱动新增超过 150 行（或超过生产代码增量）、功能 PR 中新增了 \`qa/test_*\` 等 QA 自身单测、或触及通用 QA 运行时/基础设施文件，应先核查并去重复用（优先收回一次性验收探针/造数及非必要 QA 单测、消除平行实现或收敛重复夹具）；确属必要时必须在 \`size_justification\` 中逐项说明理由，否则留空 \`""\`。
    - **E2E 已通过子场景防回归说明（\`e2e_regression_guard\`）**：当本轮为 E2E 返工、上方列出了「上轮 E2E 已通过子场景」且改动了 \`qa/\` 文件时，必须在 \`e2e_regression_guard\` 中说明为何不会阻断已通过子场景/清理模式及本地验证结果；其他情况留空 \`""\`。
@@ -2601,10 +2635,8 @@ EOF
         missing_blocker_part=""
         missing_verify_part=""
         missing_e2e_guard_part=""
-        if [[ "$expected_review_blockers_json" != "[]" ]]; then
-          if ! missing_blocker_part="$(check_blocker_evidence "$attempt_result_file" "$expected_review_blockers_json")"; then
-            :
-          fi
+        if ! missing_blocker_part="$(check_blocker_evidence "$attempt_result_file" "$expected_review_blockers_json" "$attempt_events_file")"; then
+          :
         fi
         live_metrics_json="$(compute_diff_metrics "$GIT_BIN" "$JQ_BIN" "$wt_dir" "$base_ref" WORKTREE)"
         if ! missing_verify_part="$(check_verification_and_size_evidence "$attempt_result_file" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget")"; then
@@ -2868,7 +2900,7 @@ EOF
         + (if ((.blocker_resolutions // []) | length) > 0 then
             "\n\n#### 本轮阻塞项逐项验证\n| 阻塞编号 | 覆盖前置/边界 | 对应测试或检查 | 结果 |\n| --- | --- | --- | --- |\n"
             + ([.blocker_resolutions[]
-                | "| `" + (.id | esc) + "` | " + (.precondition_covered | esc) + " | " + (.test_or_check | esc) + " | " + (.result | esc) + " |"
+                | "| `" + (.id | esc) + "` | " + (.precondition_covered | esc) + " | " + (.test_or_check | esc) + " | " + (.result | esc) + (if .regression then "<br>旧版 " + (.regression.base | esc) + " · " + (.regression.command | esc) + " · " + (.regression.assertion | esc) + " · " + (.regression.old_output | esc) + "<br>候选 · " + (.regression.candidate_output | esc) else "" end) + " |"
               ] | join("\n"))
           else "" end)
         + (if ((.verification_matrix // []) | length) > 0 then
