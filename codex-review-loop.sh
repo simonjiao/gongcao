@@ -71,7 +71,7 @@ CODEX_SANDBOX="${CODEX_SANDBOX:-read-only}"
 CODEX_TIMEOUT="${CODEX_TIMEOUT:-15m}"    # 单次 codex 评审超时上限，防止进程卡死
 MAX_DIFF_BYTES="${MAX_DIFF_BYTES:-60000}" # 嵌入 prompt 的 diff 最大字节数（超长截断，Codex 可在 worktree 中查完整 diff）
 MAX_STALLED_REVIEW_ROUNDS="${MAX_STALLED_REVIEW_ROUNDS:-2}" # 同一条件和原因连续实测失败的轮数上限
-MAX_TOTAL_REVIEW_ROUNDS="${MAX_TOTAL_REVIEW_ROUNDS:-8}" # 单 PR 生命周期硬性总评审轮次上限，防止死循环或打地鼠消耗
+MAX_TOTAL_REVIEW_ROUNDS="${MAX_TOTAL_REVIEW_ROUNDS:-8}" # 累计达到此轮数后，仅有已核验进展的返工可继续
 AUTO_REQUEUE_ISSUE="${AUTO_REQUEUE_ISSUE:-1}" # 评审不通过时是否同步将关联 Issue 切为 changes-requested（触发 agy 自动修复）
 INIT_LABELS="${INIT_LABELS:-1}"
 PR_LIMIT="${PR_LIMIT:-20}"
@@ -255,7 +255,7 @@ write_review_schema() {
         "required": ["id", "status", "evidence", "old_output", "candidate_output"],
         "properties": {
           "id": { "type": "string" },
-          "status": { "type": "string", "enum": ["closed", "open"] },
+          "status": { "type": "string", "enum": ["closed", "open", "progressed"] },
           "old_output": {"type":"string"}, "candidate_output": {"type":"string"},
           "evidence": { "type": "string" }
         }
@@ -1199,7 +1199,7 @@ ${pr_diff_section}
      - \`open_blocker\`：尚未满足且未排入可执行计划，此时**只能输出 \`request_changes\`**（禁止对仍为 \`partial\`/\`missing\` 且未排入 \`e2e_plan\` 也无 Owner 免测批准的条款输出 \`approve\`，也禁止在 \`e2e_checks\` 中擅自将未获豁免的必验条款写为 \`NOT_RUN\`）。
    - 每个可独立验证的关闭条件使用稳定的 kebab-case id。verification 写清「前置状态/边界输入 → 操作/触发条件 → 可观测预期结果」。stage 填 behavior（行为仍错）、regression（行为已修，回归用例失效）、acceptance（其他验收失败）或 unverified（证据不足）。failure_key 用稳定短 ID 标识具体前提与原因，未验证时留空。
    - 可本地复现的行为缺陷填写 regression_base（缺陷提交完整 SHA，返工时沿用）。关闭前核对同一用例在等价环境命中前提，旧版败于目标断言、候选通过。evidence 引用版本、用例和命令，old_output 和 candidate_output 摘录两次结果。编译失败或其他断言失败视为未验证。仅实机可验的条件排入具名 E2E 场景。其他验收按原要求检查，对照字段留空。
-   - **上一轮阻塞项显式处置（\`previous_blocker_dispositions\`）**：首轮（本周期第 1 轮）填 \`[]\`；第 2 轮及以上复审时，**必须为上一轮每一个阻塞 \`id\` 逐项填写 \`status\`（\`closed\` 或 \`open\`）和基于当前只读工作树实测/代码核验的 \`evidence\`**。标 \`closed\` 时不得再将该 \`id\` 列入本轮 \`blocking_issues\`（严禁通过给旧阻塞改新 ID 来制造伪关闭）；标 \`open\` 时须在本轮 \`blocking_issues\` 中沿用原 \`id\`；给出 \`approve\` 时上一轮所有阻塞 \`id\` 均须显式标为 \`closed\`。
+   - **上一轮阻塞项显式处置（\`previous_blocker_dispositions\`）**：首轮（本周期第 1 轮）填 \`[]\`；第 2 轮及以上复审时，**必须为上一轮每一个阻塞 \`id\` 逐项填写 \`status\`（\`closed\`、\`progressed\` 或 \`open\`）和基于当前只读工作树实测/代码核验的 \`evidence\`**。标 \`closed\` 时不得再将该 \`id\` 列入本轮 \`blocking_issues\`（严禁通过给旧阻塞改新 ID 来制造伪关闭）；部分满足原关闭条件时标 progressed，old_output 与 candidate_output 分别记录上轮和本轮可核对的断言或代码位置，evidence 写明已解决部分与剩余条件。仅换表述、改行数或重复引用既往已认可的改动，仍标 open。标 open 或 progressed 时须在本轮 \`blocking_issues\` 中沿用原 \`id\`；给出 \`approve\` 时上一轮所有阻塞 \`id\` 均须显式标为 \`closed\`。
    - 通过评审时，用 \`e2e_checks\` 列出本次按 Issue 和现有契约必须实测的场景。每项用一行写清前置条件（含账号、权限、数据与服务如何准备，且确认候选版本支持）、操作和预期结果；同时在 \`e2e_plan\` 中为每条必验场景逐项填写结构化前置计划（\`id\` 如 \`E1\`、\`scenario\` 与对应场景一致、\`capability_basis\` 候选版本实际能力依据、\`entrypoint\` 维护 QA 入口或命令、\`preflight_hint\` 轻量预检方法、\`preserve_first_run\` 是否要求保留首跑原始产物不被复跑覆盖）。例如，涉及延续已有数据或运行进度的改动，应说明如何基于真实的已有状态验收。**同一提交多轮对照时避免不必要的环境反复重建**：可恢复的正向变体默认允许复用同一已就绪的隔离环境（每轮仍保持独立 \`attempt\`、测试对象与报告，轮间确认前置运行已达终态且临时进程/资源已回收，并按本轮对象标识与前后增量核对而非硬编码全局总数）；**零写入的预检拒绝或启动前失败反例（如错 SHA 拒绝、\`fail-before-guest\`）应明确允许在同配置空实例执行正向写入场景之前复用同一套已就绪空实例顺序执行（每项后核对零残留与原值恢复），禁止为此类零写入反例要求单独 \`fresh\` 重建整套引擎集群**；仅对破坏性故障场景或相互污染的写入变体要求独立全新环境。**控制 \`e2e_plan\` 总耗时在 40 分钟 E2E 门禁内可行**：当计划已包含重型正式容器 CI（\`qa/ci/run.sh\`）或 DinD 升级验证（约占 11–13 分钟，且受宿主机内存互斥约束必须与 \`./qa/env.sh\` 集群串行执行）时，禁止在次要反例上堆叠冗余的 \`fresh\` 集群重建——例如主场景已验证双向初始值（如 \`NO\`/\`YES\`）恢复时，次要缺样反例只需覆盖代表性单侧，共享同一暂停点与初始状态的探针检查（如 \`wait-before-fixture-write\` 下的超时锁探针与 TERM 中断恢复）应合并在同一套 \`fresh\` 空实例上顺序取证，在不削弱任何验收条款的前提下把全量 \`e2e_plan\` 控制在 40 分钟以内。**严禁将上轮 E2E 报告中偶发或外部桌面/OS 环境故障现场（原始 Issue 未要求的条件）倒灌改写为新的 \`e2e_checks\` 前置条件**；复审沿用既有基线，仅在收到 E2E \`return_to_review\` 交接或关联 Issue 正文已更新时才允许变更 \`e2e_checks\`。存在必验场景时使用 \`run_e2e\`。无额外必验场景或要求修改时 \`e2e_checks\` 与 \`e2e_plan\` 均填 \`[]\`。
 EOF
 
@@ -1264,14 +1264,15 @@ EOF
         elif ($prev_ids | length) == 0 then true
         else
           . as $disp
-          | ($disp | all(type == "object" and (.id | nonblank) and (.status == "closed" or .status == "open") and (.evidence | type == "string")))
+          | ($disp | all(type == "object" and (.id | nonblank) and (.status == "closed" or .status == "open" or .status == "progressed") and (.evidence | type == "string")))
           and (($disp | map(.id) | length) == ($disp | map(.id) | unique | length))
           and ($prev_ids | all(. as $pid |
             ([$disp[] | select(.id == $pid)] | first) as $d
             | $d != null
             and (
               ($d.status == "closed" and ($d.evidence | nonblank) and ($curr_ids | index($pid) == null))
-              or ($v != "approve" and $d.status == "open" and ($curr_ids | index($pid) != null))
+              or ($v != "approve" and ($curr_ids | index($pid) != null) and
+                ($d.status == "open" or $d.status == "progressed"))
             )
           ))
         end;
@@ -1462,20 +1463,31 @@ EOF
     if (( cycle_round >= 2 )) && [[ -n "$prev_verdict_file" && -s "$prev_verdict_file" ]]; then
       closed_prev_blockers_json="$("$JQ_BIN" -nc --slurpfile prev "$prev_verdict_file" --slurpfile curr "$verdict_file" '[$prev[0].blocking_issues[].id] - [$curr[0].blocking_issues[].id]')"
     fi
+    progress_ids='[]'
     prior_conditions='{}'
     if (( cycle_round >= 2 )) && [[ -s "$review_dir/meta.json" ]]; then
       prior_conditions="$("$JQ_BIN" -c '.failed_conditions // {}' "$review_dir/meta.json")"
+      if "$JQ_BIN" -e --arg sha "$head_sha" '.head_sha != null and .head_sha != $sha' "$review_dir/meta.json" >/dev/null; then
+        progress_ids="$("$JQ_BIN" -c --argjson prev "$prev_blocker_ids_json" '
+          [.previous_blocker_dispositions[]? | select(.status == "closed" or
+             (.status == "progressed" and ([.evidence,.old_output,.candidate_output] | all(type=="string" and test("\\S")))
+              and .old_output != .candidate_output))
+           | .id | select(IN($prev[]))]' "$verdict_file")"
+      fi
     fi
-    failed_conditions="$("$JQ_BIN" -c --argjson prior "$prior_conditions" '
+    failed_conditions="$("$JQ_BIN" -c --argjson prior "$prior_conditions" --argjson progress "$progress_ids" '
       reduce (.blocking_issues[] | select(.stage != "unverified")) as $b ({};
         ([$b.id,$b.stage,$b.failure_key] | join("/")) as $key
-        | .[$key] = (($prior[$key] // 0) + 1))
+        | .[$key] = (if ($progress | index($b.id)) != null then 0 else ($prior[$key] // 0) + 1 end))
     ' "$verdict_file")"
     new_stalled_rounds="$("$JQ_BIN" '([.[]] | max) // 0' <<<"$failed_conditions")"
 
     if "$JQ_BIN" -e '.requires_human_decision' "$verdict_file" >/dev/null; then
       final_pr_state="blocked"
       extra_notice=$'\n\n'"> 本轮有变更现有契约的事项待人工授权。暂停自动返工。"
+    elif [[ "$progress_ids" != '[]' ]]; then
+      final_pr_state="changes-requested"
+      extra_notice=$'\n\n'"> 已核验原关闭条件取得进展（$("$JQ_BIN" -r 'join(", ")' <<<"$progress_ids")），剩余问题交回 Dev。"
     elif (( new_stalled_rounds >= 2 && new_stalled_rounds >= MAX_STALLED_REVIEW_ROUNDS )); then
       final_pr_state="blocked"
       stalled_keys="$("$JQ_BIN" -r --argjson limit "$MAX_STALLED_REVIEW_ROUNDS" 'to_entries | map(select(.value >= 2 and .value >= $limit) | .key) | join(", ")' <<<"$failed_conditions")"

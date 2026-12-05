@@ -807,6 +807,21 @@ REVIEWS_ROOT="$stall_rev" run_loop review
 assert_calls "$((before_prog_blk + 1))" 'set-state pr 7 blocked'
 grep -Fq 'stall-item/regression/missing-fixture' "$fixture/review-comment" || fail '停滞记录缺少具体条件与原因'
 
+# 达到累计轮次后，同一个未关闭项有可核对的新进展仍退回 Dev；相同 SHA 再读同一证据不算进展。
+progress_meta="$stall_rev/pr-7/meta.json"
+# The fixture keeps its worktree at MOCK_SHA; model the preceding review at another commit.
+prior_sha="$(git -C "$fixture/repo" -c user.name=Test -c user.email=test@example.invalid commit-tree HEAD^{tree} -m previous)"
+jq --arg sha "$prior_sha" '.head_sha=$sha' "$progress_meta" > "$progress_meta.tmp" && mv "$progress_meta.tmp" "$progress_meta"
+jq '.previous_blocker_dispositions=[{id:"stall-item",status:"progressed",evidence:"A 分支已修复，B 仍复现",old_output:"A、B 均失败",candidate_output:"A 通过，B 失败"}]' "$fixture/verdict.json" > "$fixture/partial.json"
+mv "$fixture/partial.json" "$fixture/verdict.json"
+set_pr_body 'Closes #42 R4 部分修复'
+MAX_TOTAL_REVIEW_ROUNDS=2 REVIEWS_ROOT="$stall_rev" run_loop review
+assert_calls "$((before_prog_cr + 6))" 'set-state pr 7 changes-requested'
+jq -e '.stalled_rounds == 0' "$progress_meta" >/dev/null
+set_pr_body 'Closes #42 R5 同一提交无新进展'
+MAX_TOTAL_REVIEW_ROUNDS=2 REVIEWS_ROOT="$stall_rev" run_loop review
+assert_calls "$((before_prog_blk + 2))" 'set-state pr 7 blocked'
+
 # 9. Review 提示词注入宿主机实测变更规模与测试/QA 复核信号，并包含重复测试/通用 QA 底座双向规则
 mkdir -p "$fixture/repo/frontend/src" "$fixture/repo/qa"
 seq 1 90 | sed 's/^/t_/' > "$fixture/repo/frontend/src/demo.test.ts"
