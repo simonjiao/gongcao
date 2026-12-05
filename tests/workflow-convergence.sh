@@ -1053,6 +1053,14 @@ assert_calls "$((before_invalid + 1))" 'set-state pr 7 blocked'
 grep -Fq 'request_changes 要求 e2e_checks 和 e2e_plan 为空数组' "$fixture/last-prompt" || fail '修正输入缺少具体字段错误'
 [[ ! -s "$invalid_rev/pr-7/reviewed_shas.txt" ]] || fail '无效报告计入了业务评审轮次'
 
+# 确认宿主机把出错条目和字段传给报告修正轮。
+jq '.e2e_checks=[] | .e2e_plan=[] | .blocking_issues[0] += {stage:"acceptance", failure_key:""}' \
+  "$fixture/verdict.json" > "$fixture/invalid-verdict"
+mv "$fixture/invalid-verdict" "$fixture/verdict.json"
+REVIEWS_ROOT="$fixture/reviews-invalid-key" run_loop review
+jq -e '.reason | contains("blocking_issues[renamed-blocker].failure_key")' \
+  "$fixture/reviews-invalid-key/pr-7/invalid-report.json" >/dev/null || fail '宿主机没有指出 acceptance 阻塞项的空 failure_key'
+
 # R2b: 显式关闭 orig-blocker 并附带 e2e_plan（preserve_first_run=true）-> 通过评审
 before_disp_app="$(grep -Fxc -- 'set-state pr 7 approved' "$fixture/calls" || true)"
 jq -n '{

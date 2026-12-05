@@ -303,8 +303,8 @@ write_review_schema() {
           "suggestion": { "type": "string" },
           "verification": { "type": "string" },
           "stage": {"enum":["behavior","regression","acceptance","unverified"],"type":"string"},
-          "failure_key": {"type":"string"},
-          "regression_base": {"type":"string"}
+          "failure_key": {"type":"string","description":"behavior、regression、acceptance 必须填写稳定的小写短横线 ID；仅 unverified 填空字符串。"},
+          "regression_base": {"type":"string","description":"behavior、regression 必须填写缺陷提交的完整 40 位小写 SHA；其他阶段可留空。"}
         }
       }
     },
@@ -1290,8 +1290,9 @@ EOF
 
   codex_ok=0
   codex_rc=0
+  validation_error=""
   if "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "$ENV_BIN" "TMPDIR=${review_tmpdir}" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
-    if [[ -s "$verdict_file" ]] && "$JQ_BIN" -e -L "$SCRIPT_DIR" \
+    if [[ -s "$verdict_file" ]] && validation_error="$("$JQ_BIN" -e -L "$SCRIPT_DIR" \
       --arg lite_review "$lite_review_state" \
       --argjson prior_defects "$prior_defects" \
       --argjson prev_ids "$prev_blocker_ids_json" \
@@ -1385,12 +1386,14 @@ EOF
           and (.old_output | nonblank) and (.candidate_output | nonblank))))
       and (.blocking_issues | all((.verification | nonblank)
         and (.stage as $s | ["behavior","regression","acceptance","unverified"] | index($s) != null)
-        and (if .stage == "unverified" then .failure_key == "" else (.failure_key | type == "string" and test("^[a-z0-9][a-z0-9-]*$")) end)
-        and (if (.stage == "behavior" or .stage == "regression") then (.regression_base | test("^[0-9a-f]{40}$"))
-             else .regression_base == "" or (.regression_base | test("^[0-9a-f]{40}$")) end)))
+        and ((if .stage == "unverified" then .failure_key == "" else (.failure_key | type == "string" and test("^[a-z0-9][a-z0-9-]*$")) end)
+          or error("字段校验：blocking_issues[\(.id)].failure_key：\(.stage) " + (if .stage == "unverified" then "应留空" else "必须填写稳定的小写短横线 ID" end)))
+        and ((if (.stage == "behavior" or .stage == "regression") then (.regression_base | type == "string" and test("^[0-9a-f]{40}$"))
+             else .regression_base == "" or (.regression_base | type == "string" and test("^[0-9a-f]{40}$")) end)
+          or error("字段校验：blocking_issues[\(.id)].regression_base：\(.stage) " + (if .stage == "behavior" or .stage == "regression" then "必须填写缺陷提交的完整 40 位小写 SHA" else "应留空或填写完整 40 位小写 SHA" end)))))
       and ((.verdict == "approve" and (.requires_human_decision | not) and (.blocking_issues | length == 0))
         or (.verdict == "request_changes" and (.blocking_issues | length > 0) and (.e2e_checks | length == 0) and ((.e2e_plan // []) | length == 0)))
-    ' "$verdict_file" >/dev/null 2>&1; then
+    ' "$verdict_file" 2>&1 >/dev/null)"; then
       codex_ok=1
     fi
   else
@@ -1403,6 +1406,8 @@ EOF
       invalid_reason="报告未通过宿主机字段校验，见 ${verdict_file##*/}"
       if (( codex_rc != 0 )); then
         invalid_reason="修正报告失败（exit=$codex_rc）"
+      elif [[ "$validation_error" == *字段校验：* ]]; then
+        invalid_reason="${validation_error#*字段校验：}"
       elif [[ ! -s "$verdict_file" ]]; then
         invalid_reason="缺少非空评审报告"
       elif "$JQ_BIN" -e '.verdict == "request_changes" and ((.e2e_checks | length) > 0 or (.e2e_plan | length) > 0)' "$verdict_file" >/dev/null 2>&1; then
