@@ -367,14 +367,48 @@ echo acceptance > "$fixture/codex-mode"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 575 ready-for-e2e'
 a_dir="$state_dir/e2e/issue-575"
-jq -e --arg sha "$(git -C "$fixture/repo" rev-parse main)" '.sha == $sha and .plan[0].id == "E1"' "$a_dir/acceptance.json" >/dev/null
+jq -e --arg sha "$(git -C "$fixture/repo" rev-parse main)" '
+  .sha == $sha
+  and .plan[0].id == "E1"
+  and (.issue_body_sha | type == "string" and length == 16)
+  and (.worktree_branch | startswith("_gongcao-wip/"))
+' "$a_dir/acceptance.json" >/dev/null || fail 'acceptance.json 缺少基线/正文指纹或工作树分支信息'
 jq '{plan:.,report:{summary:"fixture failure"}}' "$a_dir/acceptance.json" > "$a_dir/repair.json"
 cp "$fixture/issues.json" "$fixture/changes-issues.json"
 echo repair-budget > "$fixture/codex-mode"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 575 changes-requested'
 grep -q '生产代码：12 行' "$a_dir/repair-budget.txt"
-[[ -s "$a_dir/repair-budget.body-sha" ]] || fail 'repair-budget.body-sha 缺失'
+jq -e '.production == 12 and (.budget_sig | length > 0) and (.text | contains("生产代码：12 行"))' "$a_dir/repair-budget.json" >/dev/null || fail 'repair-budget.json 原子记录无效'
+# 无关正文编辑不应回退原预算（含原正文本身有非零 QA 预算的场景）；不可解析新预算必须显式阻塞
+orig_qa_body=$'复现说明 v1\n生产代码：0 行\n内部测试：0 行\n长期 QA 预算：30 行'
+unrelated_edit_body=$'复现说明 v2（补充背景，未改预算）\n生产代码：0 行\n内部测试：0 行\n长期 QA 预算：30 行'
+broken_budget_body=$'复现说明 v2\n生产代码：待定\n内部测试：0 行\n长期 QA 预算：30 行'
+raised_budget_body=$'复现说明 v2\n生产代码：200 行\n内部测试：0 行\n长期 QA 预算：30 行'
+(
+  source "$fixture/workflow/lib/diff-metrics.sh"
+  tmp_bdir="$fixture/budget-check"
+  mkdir -p "$tmp_bdir"
+  echo '{}' > "$tmp_bdir/repair.json"
+  sig="$(issue_budget_signature "$orig_qa_body")"
+  jq -n --arg text $'生产代码：12 行\n内部测试：8 行\n长期 QA 预算：0 行' --arg sig "$sig" '{text:$text,budget_sig:$sig}' > "$tmp_bdir/repair-budget.json"
+  eff_same="$(resolve_effective_budget_body jq "$tmp_bdir" "$unrelated_edit_body")"
+  grep -Fq '生产代码：12 行' <<<"$eff_same" || fail '无关正文编辑错误切回原预算'
+  eff_broken="$(resolve_effective_budget_body jq "$tmp_bdir" "$broken_budget_body")"
+  [[ "$eff_broken" == "$broken_budget_body" ]] || fail '不可解析新预算不应回退旧修复预算'
+  [[ -n "$(issue_budget_error "$eff_broken" "$(parse_issue_prod_budget "$eff_broken" missing)" "$(parse_issue_test_budget "$eff_broken" missing)" "$(parse_issue_qa_budget "$eff_broken" missing)")" ]] || fail '不可解析新预算未触发阻塞报错'
+  eff_raised="$(resolve_effective_budget_body jq "$tmp_bdir" "$raised_budget_body")"
+  [[ "$eff_raised" == "$raised_budget_body" ]] || fail '预算字段更新后未切换为新正文预算'
+)
+# 端到端验证：修改 575 预算为不可解析值时 Dev 显式 blocked，不回退 repair-budget.json
+set_issue 575 "验收现有行为" $'<!-- acceptance-only -->\n生产代码：TBD\n内部测试：0 行\n长期 QA 预算：0 行'
+cp "$fixture/issues.json" "$fixture/changes-issues.json"
+echo complete > "$fixture/codex-mode"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 575 blocked'
+# 恢复为无关正文编辑（预算声明未变）-> 继续沿用 repair-budget.json 并进入 in-review
+set_issue 575 "验收现有行为" $'<!-- acceptance-only -->\n补充无关说明\n生产代码：0 行\n内部测试：0 行\n长期 QA 预算：0 行'
+cp "$fixture/issues.json" "$fixture/changes-issues.json"
 echo complete > "$fixture/codex-mode"
 run_dev_loop codex 1
 assert_calls 1 'set-state issue 575 in-review'

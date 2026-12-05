@@ -124,3 +124,33 @@ def confirmed_acceptance_failure($plan; $files; $root):
   and any(.scenarios[]?;
     .id as $id | .status == "failed" and any($plan[]; .id == $id)
     and any(.evidence_paths[]?; resolve_artifact_path($root; $files) != null));
+
+def merge_repair_e2e_plan($original):
+  (.e2e_plan // []) as $cur_plan
+  | ([$original[].id] + [$cur_plan[].id]) as $seed_ids
+  | (reduce $cur_plan[] as $item (
+      {plan: $original, used_ids: $seed_ids, id_map: {}};
+      ([$original[] | select(.scenario == $item.scenario)] | first) as $same_scenario
+      | if $same_scenario != null then
+          if $same_scenario.id != $item.id then .id_map[$item.id] = $same_scenario.id else . end
+        elif any($original[]; .id == $item.id) then
+          .used_ids as $used
+          | (first(range(1; 1000) | "\($item.id)-review-\(.)" | select(. as $cand | ($used | index($cand)) == null))) as $new_id
+          | .plan += [$item + {id: $new_id}]
+          | .used_ids += [$new_id]
+          | .id_map[$item.id] = $new_id
+        else
+          .plan += [$item]
+          | .used_ids += [$item.id]
+        end
+    )) as $merged
+  | ($merged.id_map) as $id_map
+  | .e2e_plan = $merged.plan
+  | .e2e_checks = ([(.e2e_checks // [])[], $merged.plan[].scenario] | unique)
+  | if (.requirements_coverage | type) == "array" then
+      .requirements_coverage |= map(
+        if (.e2e_plan_ids | type) == "array" then
+          .e2e_plan_ids |= (map($id_map[.] // .) | unique)
+        else . end
+      )
+    else . end;

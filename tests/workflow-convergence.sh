@@ -230,7 +230,10 @@ echo '[]' > "$fixture/pr.json"
 echo '[{"number":42,"title":"Acceptance","url":"https://example.invalid/issues/42","body":"verify record"}]' > "$fixture/open-issues.json"
 issue_root="$fixture/issue-acceptance"
 mkdir -p "$issue_root/issue-42"
-jq -n --arg sha "$MOCK_SHA" '{sha:$sha,branch:"main",plan:[{id:"E1",scenario:"read",entrypoint:"app.txt",capability_basis:"reader",preflight_hint:"record exists",action:"read",expected:"exact value"}]}' > "$issue_root/issue-42/acceptance.json"
+body_42_sha="$(printf '%s' 'verify record' | sha256sum | cut -c1-16)"
+# 42-clean Dev worktree 符合交接记录时应安全清理；含未提交改动时绝不能被强删
+git -C "$fixture/repo" worktree add -q -b _gongcao-wip/work-issue-42 "$state_dir/worktrees/issue-42" "$MOCK_SHA"
+jq -n --arg sha "$MOCK_SHA" --arg bsha "$body_42_sha" '{sha:$sha,branch:"main",worktree_branch:"_gongcao-wip/work-issue-42",issue_body_sha:$bsha,plan:[{id:"E1",scenario:"read",entrypoint:"app.txt",capability_basis:"reader",preflight_hint:"record exists",action:"read",expected:"exact value"}]}' > "$issue_root/issue-42/acceptance.json"
 echo '{"verdict":"pass","prerequisites_verified":true,"summary":"ok","environment":"fixture","scenarios":[{"id":"E1","name":"read","status":"passed","details":"verified","evidence_paths":["upgrade.log"]}],"evidence_paths":["upgrade.log"],"failure_details":[],"remaining_risks":[]}' > "$fixture/result.json"
 # Refuse the first archive publication. A restart must resume the saved handoff.
 printf '#!/bin/sh\nexit 1\n' > "$fixture/origin/hooks/pre-receive"
@@ -245,9 +248,48 @@ PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
 assert_calls 2 'close-issue 42'
 assert_calls 1 codex-e2e
 [[ ! -d "$state_dir/worktrees/e2e-issue-42" ]] || fail '关闭纯验收 Issue 后未清理 e2e-issue worktree'
+[[ ! -d "$state_dir/worktrees/issue-42" ]] || fail '干净匹配的 Dev worktree 未按交接记录清理'
+! git -C "$fixture/repo" show-ref --verify --quiet refs/heads/_gongcao-wip/work-issue-42 || fail '已清理的 _gongcao-wip 分支残留'
+# 验证：Dev worktree 有未提交改动时，纯验收关单绝不能强删用户现场
+mkdir -p "$issue_root/issue-46"
+git -C "$fixture/repo" worktree add -q -b _gongcao-wip/work-issue-46 "$state_dir/worktrees/issue-46" "$MOCK_SHA"
+printf 'keep my wip\n' > "$state_dir/worktrees/issue-46/uncommitted.txt"
+jq -n --arg sha "$MOCK_SHA" --arg bsha "$body_42_sha" '{sha:$sha,branch:"main",worktree_branch:"_gongcao-wip/work-issue-46",issue_body_sha:$bsha,plan:[{id:"E1",scenario:"read",entrypoint:"app.txt",capability_basis:"reader",preflight_hint:"record exists",action:"read",expected:"exact value"}]}' > "$issue_root/issue-46/acceptance.json"
+jq '.[0].number=46' "$fixture/open-issues.json" > "$fixture/current-issue" && mv "$fixture/current-issue" "$fixture/open-issues.json"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+assert_calls 1 'close-issue 46'
+[[ -f "$state_dir/worktrees/issue-46/uncommitted.txt" ]] || fail '含未提交改动的 Dev worktree 被误删'
+git -C "$fixture/repo" worktree remove --force "$state_dir/worktrees/issue-46"
+git -C "$fixture/repo" branch -D _gongcao-wip/work-issue-46 >/dev/null
+# 验证：归档/回写重试期间 Issue 正文发生变更 -> 禁止关闭 Issue，保留 superseded 记录并退回 todo
+mkdir -p "$issue_root/issue-47"
+cp "$issue_root/issue-42/acceptance.json" "$issue_root/issue-47/acceptance.json"
+jq '.[0].number=47 | .[0].body="verify record"' "$fixture/open-issues.json" > "$fixture/current-issue" && mv "$fixture/current-issue" "$fixture/open-issues.json"
+printf '#!/bin/sh\nexit 1\n' > "$fixture/origin/hooks/pre-receive"
+chmod +x "$fixture/origin/hooks/pre-receive"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+rm "$fixture/origin/hooks/pre-receive"
+jq '.[0].body="verify record + new requirement"' "$fixture/open-issues.json" > "$fixture/current-issue" && mv "$fixture/current-issue" "$fixture/open-issues.json"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+assert_calls 0 'close-issue 47'
+assert_calls 1 'set-state issue 47 todo'
+compgen -G "$issue_root/issue-47/superseded-*.json" >/dev/null || fail '过期回写未保留 superseded 记录'
+# 验证：失败交接重试期间 acceptance.json 被改写 -> repair.json 仍使用本轮快照计划
+jq '.[0].body="verify record"' "$fixture/open-issues.json" > "$fixture/current-issue" && mv "$fixture/current-issue" "$fixture/open-issues.json"
 git --git-dir="$fixture/origin" ls-tree -r --name-only qa/e2e-evidence | grep -q 'issue-42/.*/artifacts/acceptance-plan.json' || fail 'missing archived plan'
 jq '.verdict="fail" | .scenarios[0].status="failed" | .failure_details=[{id:"read",observed:"missing",expected:"value",reproduction:"read",closure_criteria:"value returned"}]' "$fixture/result.json" > "$fixture/failed"
 cp "$fixture/failed" "$fixture/result.json"
+mkdir -p "$issue_root/issue-48"
+cp "$issue_root/issue-42/acceptance.json" "$issue_root/issue-48/acceptance.json"
+jq '.[0].number=48' "$fixture/open-issues.json" > "$fixture/current-issue" && mv "$fixture/current-issue" "$fixture/open-issues.json"
+printf '#!/bin/sh\nexit 1\n' > "$fixture/origin/hooks/pre-receive"
+chmod +x "$fixture/origin/hooks/pre-receive"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+rm "$fixture/origin/hooks/pre-receive"
+jq '.plan[0].scenario="mutated-after-run"' "$issue_root/issue-48/acceptance.json" > "$issue_root/issue-48/acceptance.mut" && mv "$issue_root/issue-48/acceptance.mut" "$issue_root/issue-48/acceptance.json"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+assert_calls 1 'set-state issue 48 changes-requested'
+jq -e '.plan.plan[0].scenario == "read"' "$issue_root/issue-48/repair.json" >/dev/null || fail 'repair.json 错误读取了变更后的 acceptance.json 而非运行快照'
 # Each exercise is a fresh queued Issue with an independent run identity.
 for n in 43 44 45; do
   mkdir -p "$issue_root/issue-$n"
@@ -293,21 +335,26 @@ jq -n '{
   [[ -s "$fixture/repair-review/pr-7/e2e-checks-baseline.json" ]] || fail '修复评审未写入 e2e-checks-baseline.json'
   jq -n '{
     verdict:"approve", summary:"通过", e2e_decision:"run_e2e", e2e_decision_reason:"实测",
-    e2e_checks:["rewritten-e1","extra-e2"],
+    e2e_checks:["review-case-B","extra-e2"],
     e2e_plan:[
-      {id:"E1",scenario:"rewritten-e1",capability_basis:"c1",entrypoint:"app.txt",preflight_hint:"p1",preserve_first_run:false},
+      {id:"E1",scenario:"review-case-B",capability_basis:"c1",entrypoint:"app.txt",preflight_hint:"p1",preserve_first_run:false},
       {id:"E2",scenario:"extra-e2",capability_basis:"c2",entrypoint:"app.txt",preflight_hint:"p2",preserve_first_run:false}
     ],
-    requires_human_decision:false, requirements_coverage:[], blocking_issues:[], non_blocking_notes:[]
+    requires_human_decision:false,
+    requirements_coverage:[{id:"R1",requirement:"新增回归 B",status:"partial",requires_real_e2e:true,disposition:"scheduled_e2e",e2e_plan_ids:["E1"],waiver_ref:"",evidence:"need e2e"}],
+    blocking_issues:[], non_blocking_notes:[]
   }' > "$fixture/verdict.json"
   E2E_ROOT="$issue_root" REVIEWS_ROOT="$fixture/repair-review-merge" ALLOW_SKIP_E2E=1 run_loop review
   jq -Rs -e -L "$fixture/workflow" '
     include "workflow-e2e";
     review_metadata
-    | (.e2e_plan | length) == 2
-      and (.e2e_checks | sort) == ["extra-e2","read"]
-      and (.e2e_plan[0] | .id == "E1" and .scenario == "read")
-  ' "$fixture/review-comment" >/dev/null || fail '修复评审合并同 ID 不同场景文案时 e2e_checks 与 e2e_plan 不一致'
+    | (.e2e_plan | length) == 3
+      and (.e2e_checks | sort) == ["extra-e2","read","review-case-B"]
+      and any(.e2e_plan[]; .id == "E1" and .scenario == "read")
+      and any(.e2e_plan[]; .id == "E1-review-1" and .scenario == "review-case-B")
+      and any(.e2e_plan[]; .id == "E2" and .scenario == "extra-e2")
+  ' "$fixture/review-comment" >/dev/null || fail '修复评审同 ID 冲突用例未重编号保留'
+  jq -e '.requirements_coverage[0].e2e_plan_ids == ["E1-review-1"]' "$fixture/repair-review-merge/pr-7"/verdict-*.json >/dev/null || fail '重编号后 requirements_coverage.e2e_plan_ids 未同步映射'
   set_pr_body ''
   mv "$fixture/verdict-before-repair.json" "$fixture/verdict.json"
   : > "$fixture/calls"

@@ -2330,28 +2330,17 @@ while true; do
   issue_body_sha="${_ib_hash%% *}"
   issue_body_sha="${issue_body_sha:0:16}"
   repair_planning=0
-  budget_body="$body"
-  if [[ -s "$acceptance_dir/repair.json" ]]; then
-    if [[ -s "$acceptance_dir/repair-budget.txt" ]]; then
-      _rb_body_sha=""
-      [[ -s "$acceptance_dir/repair-budget.body-sha" ]] && IFS= read -r _rb_body_sha < "$acceptance_dir/repair-budget.body-sha" || true
-      _ib_prod="$(parse_issue_prod_budget "$body" missing)"
-      _ib_test="$(parse_issue_test_budget "$body" missing)"
-      _ib_qa="$(parse_issue_qa_budget "$body" missing)"
-      if [[ -z "$_rb_body_sha" || "$_rb_body_sha" == "$issue_body_sha" ]] || [[ -n "$(issue_budget_error "$body" "$_ib_prod" "$_ib_test" "$_ib_qa")" ]]; then
-        budget_body="$(<"$acceptance_dir/repair-budget.txt")"
-      fi
-    else
-      repair_planning=1
-    fi
+  if [[ -s "$acceptance_dir/repair.json" && ! -s "$acceptance_dir/repair-budget.json" && ! -s "$acceptance_dir/repair-budget.txt" ]]; then
+    repair_planning=1
   fi
+  budget_body="$(resolve_effective_budget_body "$JQ_BIN" "$acceptance_dir" "$body")"
   issue_test_budget="$(parse_issue_test_budget "$budget_body" missing)"
   issue_prod_budget="$(parse_issue_prod_budget "$budget_body" missing)"
   issue_qa_budget="$(parse_issue_qa_budget "$budget_body" missing)"
   preflight_error="$(issue_budget_error "$budget_body" "$issue_prod_budget" "$issue_test_budget" "$issue_qa_budget")"
   zero_acceptance=0
   if [[ "$issue_prod_budget $issue_test_budget $issue_qa_budget" == "0 0 0" ]] &&
-     { [[ "$body" == *"<!-- acceptance-only -->"* ]] || (( repair_planning )); }; then
+     { [[ ! -s "$acceptance_dir/repair.json" && "$body" == *"<!-- acceptance-only -->"* ]] || (( repair_planning )); }; then
     preflight_error=""
     zero_acceptance=1
   fi
@@ -3063,10 +3052,14 @@ EOF
       "$MKDIR_BIN" -p "$acceptance_dir"
       if (( repair_planning )) && [[ "$proposal" == "$session_dir/repair-budget-$run_ts.json" ]] &&
          "$JQ_BIN" -e -L "$SCRIPT_DIR" 'include "workflow-e2e"; valid_repair_budget' "$proposal" >/dev/null; then
-        "$JQ_BIN" -r '"生产代码：" + (.production|tostring) + " 行\n内部测试：" + (.tests|tostring) + " 行\n长期 QA 预算：" + (.qa|tostring) + " 行"' "$proposal" > "$acceptance_dir/repair-budget.tmp"
+        repair_budget_text="$("$JQ_BIN" -r '"生产代码：" + (.production|tostring) + " 行\n内部测试：" + (.tests|tostring) + " 行\n长期 QA 预算：" + (.qa|tostring) + " 行"' "$proposal")"
+        repair_budget_sig="$(issue_budget_signature "$body")"
+        "$JQ_BIN" --arg text "$repair_budget_text" --arg sig "$repair_budget_sig" \
+          '. + {text:$text, budget_sig:$sig}' "$proposal" > "$acceptance_dir/repair-budget.json.tmp"
+        "$MV_BIN" "$acceptance_dir/repair-budget.json.tmp" "$acceptance_dir/repair-budget.json"
+        printf '%s\n' "$repair_budget_text" > "$acceptance_dir/repair-budget.tmp"
         "$MV_BIN" "$acceptance_dir/repair-budget.tmp" "$acceptance_dir/repair-budget.txt"
-        printf '%s\n' "$issue_body_sha" > "$acceptance_dir/repair-budget.body-sha"
-        status_detail="修复预算已登记。"$'\n'"$(<"$acceptance_dir/repair-budget.txt")"$'\n'"$("$JQ_BIN" -r .reason "$proposal")"
+        status_detail="修复预算已登记。"$'\n'"${repair_budget_text}"$'\n'"$("$JQ_BIN" -r .reason "$proposal")"
         final_status=changes-requested
       elif (( ! picked_from_changes_requested )) && [[ ! -e "$acceptance_dir/repair.json" && "$proposal" == "$session_dir/acceptance-plan-$run_ts.json" ]] &&
            "$JQ_BIN" -e -L "$SCRIPT_DIR" 'include "workflow-e2e"; valid_acceptance_plan' "$proposal" >/dev/null; then
@@ -3075,7 +3068,8 @@ EOF
           [[ "$("$GIT_BIN" -C "$wt_dir" cat-file -t "$sha:$entry" 2>/dev/null)" == blob ]] || entries_ok=0
         done < <("$JQ_BIN" -r '.[].entrypoint' "$proposal")
         if (( entries_ok )); then
-          "$JQ_BIN" --arg sha "$sha" --arg branch "$pr_base_branch" '{sha:$sha,branch:$branch,plan:.}' "$proposal" > "$acceptance_dir/acceptance.tmp"
+          "$JQ_BIN" --arg sha "$sha" --arg branch "$pr_base_branch" --arg wt_branch "$branch" --arg body_sha "$issue_body_sha" \
+            '{sha:$sha,branch:$branch,worktree_branch:$wt_branch,issue_body_sha:$body_sha,plan:.}' "$proposal" > "$acceptance_dir/acceptance.tmp"
           "$MV_BIN" "$acceptance_dir/acceptance.tmp" "$acceptance_dir/acceptance.json"
           final_status=ready-for-e2e
           status_detail="纯验收计划已移交 E2E，固定提交 $sha。"
