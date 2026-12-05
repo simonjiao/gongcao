@@ -757,7 +757,7 @@ grep -Fq 'verification_matrix' "$fixture/prompt-2.txt" || fail '补齐提示词�
 grep -Fq '超出 Issue 估算上限 75 行' "$fixture/prompt-2.txt" || fail '补齐提示词未指出超出 Issue 测试估算上限 75 行'
 grep -Fq 'qa/browser-runtime.cjs' "$fixture/prompt-2.txt" || fail '补齐提示词未指出改动了通用 QA 运行时文件'
 grep -Fq '验证覆盖与复用说明' "$state_dir/sessions/issue-20/summary.md" || fail 'summary 未渲染验证覆盖与复用说明表'
-grep -Fq '测试/QA 规模与范围说明' "$state_dir/sessions/issue-20/summary.md" || fail 'summary 未渲染规模说明'
+grep -Fq '变更规模与范围说明' "$state_dir/sessions/issue-20/summary.md" || fail 'summary 未渲染规模说明'
 grep -Fq '## 变更规模（宿主机实测）' "$state_dir/sessions/issue-20/pr-body.md" || fail 'PR 正文未注入宿主机实测变更规模'
 grep -Fq '内部测试（Issue 测试估算上限：75 行）' "$state_dir/sessions/issue-20/pr-body.md" || fail 'PR 正文规模表未标注 Issue 测试估算上限'
 
@@ -1342,13 +1342,13 @@ assert_calls 1 'set-state issue 48 in-review'
 [[ "$(<"$fixture/codex-count")" == "2" ]] || fail '19c 主动报阻塞后应重试一次'
 grep -Fq 'QA 维护入口/驱动新增 +20 行' "$state_dir/sessions/issue-48/pr-body.md" || fail '19c 未携带超限争议送审'
 
-# 19d. 同时超出生产预算时，精简后仍超则保留 blocked。
+# 19d. 生产和测试同时超限时，精简后仍超则携带实测规模进入独立评审。
 printf 'mixed-size-blocked' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
 set_issue 47 "生产和测试同时超限" "生产代码：10 行，内部测试：110 行"
 run_dev_loop codex 2
-assert_calls 1 'set-state issue 47 blocked'
-grep -Fq '生产代码新增 +20 行' "$state_dir/sessions/issue-47/blocked.md" || fail '19d 混合超限未记录生产预算阻塞'
+assert_calls 1 'set-state issue 47 in-review'
+grep -Fq '生产代码新增 +20 行' "$state_dir/sessions/issue-47/pr-body.md" || fail '19d 混合超限未携带生产超限依据'
 
 # 19e. 仅长期 QA 超限时，PR 同样携带实测行数进入独立评审。
 printf 'qa-soft-self-check' > "$fixture/codex-mode"
@@ -1369,6 +1369,8 @@ done
 assert_calls 5 'set-state issue 49 blocked'
 
 # 20. 解除 blocked 后自动清空旧 codex_session_id，且返工 prompt 裁剪评审中的非阻塞建议与历次评审折叠表
+meta_47="$state_dir/sessions/issue-47/meta.json"
+jq '.status = "blocked"' "$meta_47" > "$meta_47.tmp" && mv "$meta_47.tmp" "$meta_47"
 printf 'complete' > "$fixture/codex-mode"
 printf '0\n' > "$fixture/codex-count"
 : > "$fixture/codex-args.log"
