@@ -983,9 +983,15 @@ EOF
   fi
 
   review_diff_metrics_json="$(compute_diff_metrics "$GIT_BIN" "$JQ_BIN" "$review_wt" "origin/${base_branch}" HEAD)"
-  review_test_budget="$(parse_issue_test_budget "${issue_body:-}")"
-  review_prod_budget="$(parse_issue_prod_budget "${issue_body:-}")"
-  review_qa_budget="$(parse_issue_qa_budget "${issue_body:-}")"
+  budget_body="${issue_body:-}"
+  acceptance_dir="${E2E_ROOT:-$STATE_ROOT/e2e}/issue-$issue_num"
+  if [[ -s "$acceptance_dir/repair-budget.txt" && -s "$acceptance_dir/repair.json" ]]; then
+    budget_body="$(<"$acceptance_dir/repair-budget.txt")"
+    e2e_baseline_section+=$'\n请将原验收失败场景保留为修复后必验项，核对修复范围、单测和 Lite 覆盖。\n'"$(<"$acceptance_dir/repair.json")"
+  fi
+  review_test_budget="$(parse_issue_test_budget "$budget_body")"
+  review_prod_budget="$(parse_issue_prod_budget "$budget_body")"
+  review_qa_budget="$(parse_issue_qa_budget "$budget_body")"
   review_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$review_diff_metrics_json" "$review_test_budget" "$review_prod_budget" "$review_qa_budget")"
 
   # 若为第 2 轮及以上复审，自动带入上一轮的阻塞问题清单与本轮增量 diff 以约束复审收敛
@@ -1397,6 +1403,15 @@ EOF
       fi
     fi
 
+    if [[ -s "$acceptance_dir/repair.json" ]]; then
+      effective_e2e_decision=run_e2e
+      "$JQ_BIN" --slurpfile repair "$acceptance_dir/repair.json" '
+        $repair[0].plan.plan as $original
+        | .e2e_plan = ($original + [(.e2e_plan // [])[] | .id as $id | select(all($original[]; .id != $id))])
+        | .e2e_checks = ((.e2e_checks // []) + [$original[].scenario] | unique)
+      ' "$verdict_file" > "$verdict_file.tmp"
+      "$MV_BIN" "$verdict_file.tmp" "$verdict_file"
+    fi
     if [[ "$effective_e2e_decision" == "skip_not_needed" || "$effective_e2e_decision" == "skip_already_passed" ]]; then
       final_pr_state="e2e-skipped"
     else

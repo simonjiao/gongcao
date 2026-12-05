@@ -65,8 +65,9 @@ def resolve_artifact_path($root; $files):
        elif test("/artifacts-[0-9]{8}-[0-9]{6}/") then sub("^.*/artifacts-[0-9]{8}-[0-9]{6}/"; "")
        else . end)
     | sub("^(\\./)+"; "")
-    | if ($files | index(.)) != null then .
-      elif startswith("artifacts/") and ($files | index(ltrimstr("artifacts/"))) != null then ltrimstr("artifacts/")
+    | . as $path
+    | if ($files | index($path)) != null then .
+      elif startswith("artifacts/") and ($files | index($path | ltrimstr("artifacts/"))) != null then ltrimstr("artifacts/")
       else null
       end
   else
@@ -104,3 +105,20 @@ def missing_e2e_checks($checks; $files; $root):
 
 def missing_e2e_checks($checks; $files):
   missing_e2e_checks($checks; $files; ""; []);
+
+def valid_acceptance_plan:
+  valid_e2e_plan and all(
+    [.scenario,.entrypoint,.capability_basis,.preflight_hint,.action,.expected] | all(nonblank)
+  );
+
+def valid_repair_budget:
+  type == "object" and (.reason | nonblank)
+  and ([.production,.tests,.qa] | all(type == "number" and . >= 0 and floor == .) and add > 0);
+
+
+def confirmed_acceptance_failure($plan; $files; $root):
+  .prerequisites_verified == true
+  and (.failure_details | length > 0 and all([.observed,.expected,.reproduction,.closure_criteria] | all(nonblank)))
+  and any(.scenarios[]?;
+    .id as $id | .status == "failed" and any($plan[]; .id == $id)
+    and any(.evidence_paths[]?; resolve_artifact_path($root; $files) != null));

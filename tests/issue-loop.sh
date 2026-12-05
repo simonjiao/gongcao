@@ -6,6 +6,7 @@ fixture="$(mktemp -d)"
 trap 'rm -rf -- "$fixture"' EXIT
 mkdir -p "$fixture/bin" "$fixture/workflow/lib" "$fixture/home/codex" "$fixture/home/agy"
 cp "$repo_dir"/*.sh "$fixture/workflow/"
+cp "$repo_dir"/*.jq "$fixture/workflow/"
 cp "$repo_dir"/lib/*.sh "$fixture/workflow/lib/"
 
 fail() {
@@ -74,6 +75,7 @@ case "$*" in
   'comment issue '*)
     cat >/dev/null
     ;;
+  'count-linked-prs '*) echo 0 ;;
   'find-pr '*)
     ;;
   'ensure-pr '*)
@@ -127,6 +129,14 @@ printf '{"type":"thread.started","thread_id":"thread-abc-123"}\n'
 
 mode="$(<"$MOCK_DIR/codex-mode")"
 case "$mode" in
+  acceptance|repair-budget)
+    if [[ "$mode" == acceptance ]]; then
+      printf '%s\n' '[{"id":"E1","scenario":"validate record","entrypoint":"app.txt","capability_basis":"existing reader","preflight_hint":"record exists","action":"load record","expected":"matches fixture"}]' > "$TMPDIR/acceptance-plan.json"
+    else
+      echo '{"production":12,"tests":8,"qa":0,"reason":"repair record lookup"}' > "$TMPDIR/repair-budget.json"
+    fi
+    echo '{"status":"completed","summary":"plan ready","blocked_reason":"","commit_message":"","branch_name":""}' > "$out_file"
+    ;;
   complete)
     if [[ "$REPO" == simonjiao/airdb && "${MOCK_NO_CASES:-0}" != 1 ]]; then
       printf '%s\n' "import test from 'node:test'; test('changed API returns expected value', () => {});" > "$TMPDIR/dev-lite.test.mjs"
@@ -336,6 +346,25 @@ assert_calls() {
 
 state_dir="$GONGCAO_HOME/state/example__issue-fixture"
 
+# 无改动交接与失败后同一 Issue 的预算规划、开发流转
+set_issue 575 "验收现有行为" $'<!-- acceptance-only -->\n生产代码：0 行\n内部测试：0 行\n长期 QA 预算：0 行'
+echo acceptance > "$fixture/codex-mode"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 575 ready-for-e2e'
+a_dir="$state_dir/e2e/issue-575"
+jq -e --arg sha "$(git -C "$fixture/repo" rev-parse main)" '.sha == $sha and .plan[0].id == "E1"' "$a_dir/acceptance.json" >/dev/null
+jq '{plan:.,report:{summary:"fixture failure"}}' "$a_dir/acceptance.json" > "$a_dir/repair.json"
+cp "$fixture/issues.json" "$fixture/changes-issues.json"
+echo repair-budget > "$fixture/codex-mode"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 575 changes-requested'
+grep -q '生产代码：12 行' "$a_dir/repair-budget.txt"
+echo complete > "$fixture/codex-mode"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 575 in-review'
+rm "$fixture/changes-issues.json"
+: > "$fixture/calls"
+: > "$fixture/codex-args.log"
 # 1. check-deps.sh --engine codex 在没有 agy 时应通过
 mkdir -p "$fixture/bin-no-agy"
 for f in "$fixture/bin/"*; do

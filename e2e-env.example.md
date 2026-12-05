@@ -31,3 +31,11 @@
 - 目标 Docker daemon / 远端 SSH 主机不可达
 - 缺少必需的基线镜像、Windows Node 或 Playwright 依赖
 - 验收依赖的外部数据库/服务未启动且当前权限不允许自动拉起
+
+### 纯验收 Issue
+
+Dev 在干净基线上将已有入口、前置条件、操作与预期结果交给 E2E，Issue 进入 `agy:ready-for-e2e`。三类预算均为零时，正文另起一行写 `<!-- acceptance-only -->`。有实现改动的任务仍走开发 PR。
+
+Issue 验收要求启用 `PUBLISH_EVIDENCE=1`。钩子读取 `ISSUE_NUM`、`HEAD_SHA` 和 `E2E_INSTANCE_ID=gongcao-issue-<编号>`，此时 `PR_NUM` 为空。worker 按固定提交执行，证据归档在 `issue-<编号>/`。实测通过并完成清理和归档后，宿主机关闭 Issue；写回失败会续传已保存结果。
+
+前置条件未满足时，E2E 记录阻塞。确认行为缺陷或维护入口缺口时，同一 Issue 退回 Dev。Dev 先提交生产代码、内部测试和长期 QA 的修复预算，再按该预算修复；修复 PR 通过 Lite 和独立评审后，在新提交上复验原场景。

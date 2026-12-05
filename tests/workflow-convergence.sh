@@ -51,7 +51,9 @@ case "$*" in
     ;;
   'get-issue '*)
     inum="${2:-}"
-    if [[ -n "$inum" && -f "$MOCK_DIR/issue-${inum}.json" ]]; then
+    if [[ -f "$MOCK_DIR/open-issues.json" ]] && jq -e --arg n "$inum" 'any(.[]; (.number|tostring)==$n and .title=="Acceptance")' "$MOCK_DIR/open-issues.json" >/dev/null; then
+      jq '.[0] + {labels:[{name:"agy:ready-for-e2e"}],state:"OPEN"}' "$MOCK_DIR/open-issues.json"
+    elif [[ -n "$inum" && -f "$MOCK_DIR/issue-${inum}.json" ]]; then
       cat "$MOCK_DIR/issue-${inum}.json"
     elif [[ -f "$MOCK_DIR/issue.json" ]]; then
       cat "$MOCK_DIR/issue.json"
@@ -72,6 +74,10 @@ case "$*" in
     else
       printf '[]\n'
     fi
+    ;;
+  'close-issue '*)
+    echo "$*" >> "$MOCK_DIR/calls"
+    if [[ -e "$MOCK_DIR/fail-close" ]]; then rm "$MOCK_DIR/fail-close"; exit 1; fi
     ;;
   'mark-pr-ready '*)
     printf '%s\n' "$*" >> "$MOCK_DIR/calls"
@@ -218,6 +224,44 @@ assert_calls() {
 }
 
 state_dir="$GONGCAO_HOME/state/example__fixture"
+# Issue-only E2E runs on a pinned baseline and replays an interrupted close without another run.
+cp "$fixture/pr.json" "$fixture/saved-pr.json"
+echo '[]' > "$fixture/pr.json"
+echo '[{"number":42,"title":"Acceptance","url":"https://example.invalid/issues/42","body":"verify record"}]' > "$fixture/open-issues.json"
+issue_root="$fixture/issue-acceptance"
+mkdir -p "$issue_root/issue-42"
+jq -n --arg sha "$MOCK_SHA" '{sha:$sha,branch:"main",plan:[{id:"E1",scenario:"read",entrypoint:"app.txt",capability_basis:"reader",preflight_hint:"record exists",action:"read",expected:"exact value"}]}' > "$issue_root/issue-42/acceptance.json"
+echo '{"verdict":"pass","prerequisites_verified":true,"summary":"ok","environment":"fixture","scenarios":[{"id":"E1","name":"read","status":"passed","details":"verified","evidence_paths":["upgrade.log"]}],"evidence_paths":["upgrade.log"],"failure_details":[],"remaining_risks":[]}' > "$fixture/result.json"
+# Refuse the first archive publication. A restart must resume the saved handoff.
+printf '#!/bin/sh\nexit 1\n' > "$fixture/origin/hooks/pre-receive"
+chmod +x "$fixture/origin/hooks/pre-receive"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+assert_calls 0 'set-state issue 42 done'
+rm "$fixture/origin/hooks/pre-receive"
+touch "$fixture/fail-close"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+assert_calls 1 'set-state issue 42 done'
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+assert_calls 2 'close-issue 42'
+assert_calls 1 codex-e2e
+git --git-dir="$fixture/origin" ls-tree -r --name-only qa/e2e-evidence | grep -q 'issue-42/.*/artifacts/acceptance-plan.json' || fail 'missing archived plan'
+jq '.verdict="fail" | .scenarios[0].status="failed" | .failure_details=[{id:"read",observed:"missing",expected:"value",reproduction:"read",closure_criteria:"value returned"}]' "$fixture/result.json" > "$fixture/failed"
+cp "$fixture/failed" "$fixture/result.json"
+# Each exercise is a fresh queued Issue with an independent run identity.
+for n in 43 44; do
+  mkdir -p "$issue_root/issue-$n"
+  cp "$issue_root/issue-42/acceptance.json" "$issue_root/issue-$n/acceptance.json"
+  jq --argjson n "$n" '.[0].number=$n' "$fixture/open-issues.json" > "$fixture/current-issue"
+  mv "$fixture/current-issue" "$fixture/open-issues.json"
+  if [[ "$n" == 44 ]]; then jq '.prerequisites_verified=false' "$fixture/failed" > "$fixture/result.json"; fi
+  PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+done
+assert_calls 1 'set-state issue 43 changes-requested'
+assert_calls 1 'set-state issue 44 blocked'
+[[ -s "$issue_root/issue-43/repair.json" && ! -e "$issue_root/issue-44/repair.json" ]]
+mv "$fixture/saved-pr.json" "$fixture/pr.json"
+rm "$fixture/open-issues.json"
+: > "$fixture/calls"
 set_pr_body() {
   jq --arg body "$1" '.[0].body = $body' "$fixture/pr.json" > "$fixture/new-pr"
   mv "$fixture/new-pr" "$fixture/pr.json"
@@ -228,6 +272,18 @@ jq -n '{
   e2e_checks:["从旧状态读取，检查结果 -->"], requires_human_decision:false,
   requirements_coverage:[], blocking_issues:[], non_blocking_notes:[]
 }' > "$fixture/verdict.json"
+(
+  set_pr_body 'Closes #43'
+  cp "$fixture/verdict.json" "$fixture/verdict-before-repair.json"
+  jq '.e2e_decision="skip_not_needed" | .e2e_checks=[]' "$fixture/verdict-before-repair.json" > "$fixture/verdict.json"
+  echo '生产代码：12 行' > "$issue_root/issue-43/repair-budget.txt"
+  E2E_ROOT="$issue_root" REVIEWS_ROOT="$fixture/repair-review" ALLOW_SKIP_E2E=1 run_loop review
+  assert_calls 1 'set-state pr 7 approved'
+  grep 'codex-review-meta:' "$fixture/review-comment" | grep -q '"action":"read"' || fail 'repair recheck missing'
+  set_pr_body ''
+  mv "$fixture/verdict-before-repair.json" "$fixture/verdict.json"
+  : > "$fixture/calls"
+)
 cp "$fixture/verdict.json" "$fixture/approve.json"
 touch "$fixture/fail-comment" "$fixture/fail-state"
 run_loop review
