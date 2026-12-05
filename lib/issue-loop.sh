@@ -102,6 +102,7 @@ RM_BIN="$(resolve_bin rm)"
 MV_BIN="$(resolve_bin mv)"
 SORT_BIN="$(resolve_bin sort)"
 ENV_BIN="$(resolve_bin env)"
+SHA256SUM_BIN="$(resolve_bin sha256sum)"
 
 # ===== 主工作目录与可调配置 =====
 REPOS_ROOT="${REPOS_ROOT:-${GONGCAO_HOME}/repos}"
@@ -2324,10 +2325,25 @@ while true; do
   remote_sync_note_file="${session_dir}/remote-sync-note-${run_ts}.txt"
   : > "$conflict_list_file"
   : > "$remote_sync_note_file"
-  issue_test_budget="$(parse_issue_test_budget "$body" missing)"
-  issue_prod_budget="$(parse_issue_prod_budget "$body" missing)"
-  issue_qa_budget="$(parse_issue_qa_budget "$body" missing)"
-  preflight_error="$(issue_budget_error "$body" "$issue_prod_budget" "$issue_test_budget" "$issue_qa_budget")"
+  acceptance_dir="$E2E_ROOT/issue-$number"
+  _ib_hash="$(printf '%s' "$body" | "$SHA256SUM_BIN")"
+  issue_body_sha="${_ib_hash%% *}"
+  issue_body_sha="${issue_body_sha:0:16}"
+  repair_planning=0
+  if [[ -s "$acceptance_dir/repair.json" && ! -s "$acceptance_dir/repair-budget.json" && ! -s "$acceptance_dir/repair-budget.txt" ]]; then
+    repair_planning=1
+  fi
+  budget_body="$(resolve_effective_budget_body "$JQ_BIN" "$acceptance_dir" "$body")"
+  issue_test_budget="$(parse_issue_test_budget "$budget_body" missing)"
+  issue_prod_budget="$(parse_issue_prod_budget "$budget_body" missing)"
+  issue_qa_budget="$(parse_issue_qa_budget "$budget_body" missing)"
+  preflight_error="$(issue_budget_error "$budget_body" "$issue_prod_budget" "$issue_test_budget" "$issue_qa_budget")"
+  zero_acceptance=0
+  if [[ "$issue_prod_budget $issue_test_budget $issue_qa_budget" == "0 0 0" ]] &&
+     { [[ ! -s "$acceptance_dir/repair.json" && "$body" == *"<!-- acceptance-only -->"* ]] || (( repair_planning )); }; then
+    preflight_error=""
+    zero_acceptance=1
+  fi
   if [[ -z "$preflight_error" ]] && ! sync_worktree_with_remote "$wt_dir" "$branch" "$session_dir" "$number" "$run_ts" "$wt_sync_diag_file" "$conflict_list_file" "$remote_sync_note_file"; then
     wt_sync_reason="$("$CAT_BIN" "$wt_sync_diag_file" 2>/dev/null || printf '工作树与远端提交不一致')"
     preflight_error="宿主机工作树与候选提交对账失败，已保留本地现场并暂停自动开发："$'\n\n'"- ${wt_sync_reason}"
@@ -2370,6 +2386,7 @@ while true; do
     "$SLEEP_BIN" "$POLL_INTERVAL"
     continue
   fi
+  acceptance_base_sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD 2>/dev/null || true)"
 
   merge_conflict_section=""
   if [[ -s "$conflict_list_file" ]]; then
@@ -2527,6 +2544,11 @@ EOF
       qa_handoff_rule+=$'\n   - 上轮轻量 QA 返工反馈：'"$(<"$session_dir/dev-lite-rework.md")"
     fi
   fi
+  if (( repair_planning == 1 )); then
+    qa_handoff_rule='本轮仅做修复预算规划：不要修改仓库文件，也不要生成 `$TMPDIR/dev-lite.test.mjs`。估算三类新增行数上限并写入 `$TMPDIR/repair-budget.json` 后返回完成。'
+  elif (( zero_acceptance == 1 && picked_from_changes_requested == 0 )); then
+    qa_handoff_rule='本轮为纯验收计划移交（三类预算均为 0）：不要修改仓库文件，也不要生成 `$TMPDIR/dev-lite.test.mjs`。保持工作树干净，把验收场景数组写入 `$TMPDIR/acceptance-plan.json` 后返回完成。'
+  fi
   prompt="$("$CAT_BIN" <<EOF
 请处理以下 GitHub Issue：
 
@@ -2554,6 +2576,13 @@ ${developer_result_section}
 EOF
 )"
 
+  if (( repair_planning )); then
+    prompt+=$'\n本轮仅规划已证实缺陷的范围内修复。不要编辑仓库，按失败断言估算三类新增行数上限，将 {"production":整数,"tests":整数,"qa":整数,"reason":"必要性与覆盖范围"} 写到 $TMPDIR/repair-budget.json，返回完成。超出原需求或需新增兼容方案时报告阻塞。原始证据与关闭条件如下。\n'"$(<"$acceptance_dir/repair.json")"
+  elif [[ -s "$acceptance_dir/repair.json" ]]; then
+    prompt+=$'\n根据已登记的修复预算实现并覆盖原失败断言，重走 Lite、Review、E2E。\n'"$budget_body"$'\n'"$(<"$acceptance_dir/repair.json")"
+  elif (( picked_from_changes_requested == 0 )); then
+    prompt+=$'\n先判断是否仅要求通过已有入口在当前基线采集验收证据。若是，保持工作树干净，把非空场景数组写入 $TMPDIR/acceptance-plan.json，再返回完成；每项包含唯一 id、scenario、entrypoint（已跟踪文件路径）、capability_basis、preflight_hint（如何核实前置）、action、expected。仅实测的工作由 E2E 执行。实现或修复任务走正常开发流程。'
+  fi
   printf '%s\n' "$prompt" > "$prompt_file"
   printf '%s\n' "$prompt" > "$run_prompt_file"
 
@@ -2635,7 +2664,7 @@ EOF
         missing_blocker_part=""
         missing_verify_part=""
         missing_e2e_guard_part=""
-        if ! missing_blocker_part="$(check_blocker_evidence "$attempt_result_file" "$expected_review_blockers_json" "$attempt_events_file")"; then
+        if (( ! repair_planning )) && ! missing_blocker_part="$(check_blocker_evidence "$attempt_result_file" "$expected_review_blockers_json" "$attempt_events_file")"; then
           :
         fi
         live_metrics_json="$(compute_diff_metrics "$GIT_BIN" "$JQ_BIN" "$wt_dir" "$base_ref" WORKTREE)"
@@ -2883,6 +2912,18 @@ EOF
       "$MV_BIN" -- "$dev_tmpdir/dev-lite.test.mjs" "$dev_lite_cases"
     fi
   fi
+  proposal=""
+  if (( repair_planning )); then
+    if [[ -f "$dev_tmpdir/repair-budget.json" && ! -L "$dev_tmpdir/repair-budget.json" ]]; then
+      proposal="$session_dir/repair-budget-$run_ts.json"
+      "$MV_BIN" "$dev_tmpdir/repair-budget.json" "$proposal"
+    fi
+  elif (( ! picked_from_changes_requested )) && [[ ! -e "$acceptance_dir/repair.json" ]]; then
+    if [[ -f "$dev_tmpdir/acceptance-plan.json" && ! -L "$dev_tmpdir/acceptance-plan.json" ]]; then
+      proposal="$session_dir/acceptance-plan-$run_ts.json"
+      "$MV_BIN" "$dev_tmpdir/acceptance-plan.json" "$proposal"
+    fi
+  fi
   "$RM_BIN" -rf -- "$dev_tmpdir" 2>/dev/null || true
 
   final_session_id="$current_session_id"
@@ -2954,7 +2995,8 @@ EOF
   existing_pr_num=""
   existing_pr_url=""
   if [[ "$GH_SYNC_ENABLED" == "1" ]]; then
-    pr_lookup="$(gh_state find-pr "$branch" 2>/dev/null || true)"
+    pr_lookup_ok=1
+    pr_lookup="$(gh_state find-pr "$branch")" || pr_lookup_ok=0
     if [[ -n "$pr_lookup" ]]; then
       existing_pr_num="${pr_lookup%%$'\t'*}"
       existing_pr_url="${pr_lookup#*$'\t'}"
@@ -2998,6 +3040,42 @@ EOF
     (( cherry_pick_in_progress == 1 )) && "$GIT_BIN" -C "$wt_dir" cherry-pick --abort >/dev/null 2>&1 || true
     final_status="blocked"
     status_detail="Agent 报告工作阻塞并已主动停止，未自动提交或推送。补充信息后将标签改回 \`${LABEL_PREFIX}todo\` 可自动续接原会话。"$'\n\n'"### 阻塞原因"$'\n'"${blocked_reason}${summary_text:+$'\n\n'"### 摘要"$'\n'"${summary_text}"}"
+  elif [[ -n "$proposal" ]] || (( repair_planning || zero_acceptance )); then
+    status_detail="验收或预算交接无效。请检查计划、基线、工作树和关联 PR。"
+    if [[ "$GH_SYNC_ENABLED" == 1 && "$pr_lookup_ok" == 1 && -z "$existing_pr_num" ]] &&
+       [[ "$(gh_state count-linked-prs "$number")" == 0 ]] &&
+       dirty="$("$GIT_BIN" -C "$wt_dir" status --porcelain)" && [[ -z "$dirty" ]] &&
+       sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD)" &&
+       [[ -n "$acceptance_base_sha" && "$sha" == "$acceptance_base_sha" ]] &&
+       "$GIT_BIN" -C "$wt_dir" merge-base --is-ancestor "$sha" "origin/$pr_base_branch" 2>/dev/null &&
+       (( merge_in_progress == 0 && cherry_pick_in_progress == 0 )); then
+      "$MKDIR_BIN" -p "$acceptance_dir"
+      if (( repair_planning )) && [[ "$proposal" == "$session_dir/repair-budget-$run_ts.json" ]] &&
+         "$JQ_BIN" -e -L "$SCRIPT_DIR" 'include "workflow-e2e"; valid_repair_budget' "$proposal" >/dev/null; then
+        repair_budget_text="$("$JQ_BIN" -r '"生产代码：" + (.production|tostring) + " 行\n内部测试：" + (.tests|tostring) + " 行\n长期 QA 预算：" + (.qa|tostring) + " 行"' "$proposal")"
+        repair_budget_sig="$(issue_budget_signature "$body")"
+        "$JQ_BIN" --arg text "$repair_budget_text" --arg sig "$repair_budget_sig" \
+          '. + {text:$text, budget_sig:$sig}' "$proposal" > "$acceptance_dir/repair-budget.json.tmp"
+        "$MV_BIN" "$acceptance_dir/repair-budget.json.tmp" "$acceptance_dir/repair-budget.json"
+        printf '%s\n' "$repair_budget_text" > "$acceptance_dir/repair-budget.tmp"
+        "$MV_BIN" "$acceptance_dir/repair-budget.tmp" "$acceptance_dir/repair-budget.txt"
+        status_detail="修复预算已登记。"$'\n'"${repair_budget_text}"$'\n'"$("$JQ_BIN" -r .reason "$proposal")"
+        final_status=changes-requested
+      elif (( ! picked_from_changes_requested )) && [[ ! -e "$acceptance_dir/repair.json" && "$proposal" == "$session_dir/acceptance-plan-$run_ts.json" ]] &&
+           "$JQ_BIN" -e -L "$SCRIPT_DIR" 'include "workflow-e2e"; valid_acceptance_plan' "$proposal" >/dev/null; then
+        entries_ok=1
+        while IFS= read -r entry; do
+          [[ "$("$GIT_BIN" -C "$wt_dir" cat-file -t "$sha:$entry" 2>/dev/null)" == blob ]] || entries_ok=0
+        done < <("$JQ_BIN" -r '.[].entrypoint' "$proposal")
+        if (( entries_ok )); then
+          "$JQ_BIN" --arg sha "$sha" --arg branch "$pr_base_branch" --arg wt_branch "$branch" --arg body_sha "$issue_body_sha" \
+            '{sha:$sha,branch:$branch,worktree_branch:$wt_branch,issue_body_sha:$body_sha,plan:.}' "$proposal" > "$acceptance_dir/acceptance.tmp"
+          "$MV_BIN" "$acceptance_dir/acceptance.tmp" "$acceptance_dir/acceptance.json"
+          final_status=ready-for-e2e
+          status_detail="纯验收计划已移交 E2E，固定提交 $sha。"
+        fi
+      fi
+    fi
   else
     # 校验本轮登记的所有冲突文件（涵盖主干合并、同名远端分支合并、stash pop 与 force-push cherry-pick）不再残留冲突标记
     unresolved_conflicts=""
@@ -3073,7 +3151,7 @@ EOF
                 issue_reference="$(release_pr_reference "$number")"
               fi
               final_metrics_json="$(compute_diff_metrics "$GIT_BIN" "$JQ_BIN" "$wt_dir" "$base_ref" HEAD)"
-              final_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$final_metrics_json" "$(parse_issue_test_budget "$body")" "$(parse_issue_prod_budget "$body")" "$(parse_issue_qa_budget "$body")")"
+              final_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$final_metrics_json" "$(parse_issue_test_budget "$budget_body")" "$(parse_issue_prod_budget "$budget_body")" "$(parse_issue_qa_budget "$budget_body")")"
               "$CAT_BIN" > "$pr_body_file" <<EOF
 ## Summary
 

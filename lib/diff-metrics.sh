@@ -154,6 +154,40 @@ issue_budget_error() {
   fi
 }
 
+# 仅对 Issue 正文中的预算声明（解析结果与解析错误）生成指纹，忽略无关正文编辑。
+issue_budget_signature() {
+  local body="${1:-}"
+  local prod tests qa err
+  prod="$(parse_issue_prod_budget "$body" missing)"
+  tests="$(parse_issue_test_budget "$body" missing)"
+  qa="$(parse_issue_qa_budget "$body" missing)"
+  err="$(issue_budget_error "$body" "$prod" "$tests" "$qa")"
+  printf '%s|%s|%s|%s' "$prod" "$tests" "$qa" "$err"
+}
+
+# Dev 与 Review 共用：仅当 Issue 正文中的预算声明相对登记修复预算时实际发生变化，才切回 Issue 正文预算；
+# 若新正文预算不可解析，不静默回退旧修复预算，交由上游 issue_budget_error 明确阻塞。
+resolve_effective_budget_body() {
+  local jq_bin="$1"
+  local acceptance_dir="$2"
+  local body="${3:-}"
+  if [[ -s "$acceptance_dir/repair.json" ]]; then
+    if [[ -s "$acceptance_dir/repair-budget.json" ]]; then
+      local saved_sig="" cur_sig=""
+      saved_sig="$("$jq_bin" -r '.budget_sig // ""' "$acceptance_dir/repair-budget.json" 2>/dev/null || true)"
+      cur_sig="$(issue_budget_signature "$body")"
+      if [[ -n "$saved_sig" && "$saved_sig" == "$cur_sig" ]]; then
+        "$jq_bin" -r '.text // ""' "$acceptance_dir/repair-budget.json"
+        return 0
+      fi
+    elif [[ -s "$acceptance_dir/repair-budget.txt" ]]; then
+      cat -- "$acceptance_dir/repair-budget.txt"
+      return 0
+    fi
+  fi
+  printf '%s' "$body"
+}
+
 # 计算相对 base_ref 的分类增删行数统计（输出紧凑 JSON）
 # 参数：git_bin jq_bin repo_or_wt base_ref [head_ref_or_WORKTREE]
 compute_diff_metrics() {

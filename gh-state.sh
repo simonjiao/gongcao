@@ -54,6 +54,7 @@ STATES=(
   "in-progress|fbca04|Currently being processed by agy"
   "in-review|1d76db|Draft PR created or updated by agy, awaiting review"
   "changes-requested|e99695|Reviewer, E2E, or Final Gate requested changes; awaiting follow-up fixes"
+  "ready-for-e2e|1d76db|Acceptance plan ready for issue-based E2E"
   "approved|2ea44f|Independent code review passed; ready for E2E verification"
   "e2e-passed|006b75|Independent E2E verification passed; ready for final gate sign-off"
   "e2e-skipped|0075ca|Code review confirmed E2E is unnecessary or prior E2E remains valid; routed directly to final gate"
@@ -74,13 +75,15 @@ usage() {
   gh-state.sh clone-repo <owner/repo> [dest_dir]
   gh-state.sh init-labels
   gh-state.sh list-issues [state] [label] [limit]
+  gh-state.sh count-linked-prs <number>
+  gh-state.sh close-issue <number>
   gh-state.sh get-issue <number>
   gh-state.sh list-prs [state] [label] [limit]
   gh-state.sh get-pr <number>
   gh-state.sh get-pr-comments <number>
   gh-state.sh get-pr-diff <number>
   gh-state.sh find-pr <head_branch>
-  gh-state.sh set-state <issue|pr> <number> <todo|in-progress|in-review|changes-requested|approved|e2e-passed|e2e-skipped|ready-to-merge|release-pending|blocked|done>
+  gh-state.sh set-state <issue|pr> <number> <todo|in-progress|in-review|changes-requested|approved|ready-for-e2e|e2e-passed|e2e-skipped|ready-to-merge|release-pending|blocked|done>
   gh-state.sh comment <issue|pr> <number> <body | -> [marker]
   gh-state.sh get-comment <issue|pr> <number> [marker]
   gh-state.sh ensure-pr <issue_number> <head_branch> <base_branch> <title> [body_file]
@@ -276,6 +279,26 @@ cmd_get_issue() {
   local -a extra_args=()
   [[ -n "$REPO" ]] && extra_args+=(--repo "$REPO")
   run_gh issue view "$number" --json number,title,body,state,url,labels "${extra_args[@]}"
+}
+
+cmd_count_linked_prs() {
+  local number="$1" slug
+  [[ "$number" =~ ^[1-9][0-9]*$ ]] || return 2
+  slug="$(resolve_repo_slug)" || return 1
+  run_gh api graphql -f owner="${slug%/*}" -f repo="${slug#*/}" -F issue="$number" -f query='
+    query($owner:String!, $repo:String!, $issue:Int!) {
+      repository(owner:$owner,name:$repo) { issue(number:$issue) {
+        closedByPullRequestsReferences(first:1,includeClosedPrs:false) { totalCount }
+      } }
+    }' | "$JQ_BIN" -er '.data.repository.issue.closedByPullRequestsReferences.totalCount | numbers'
+}
+
+cmd_close_issue() {
+  local number="$1"
+  local -a args=(issue close "$number")
+  [[ "$number" =~ ^[1-9][0-9]*$ ]] || return 2
+  [[ -z "$REPO" ]] || args+=(--repo "$REPO")
+  [[ "$DRY_RUN" == 1 ]] || run_gh "${args[@]}"
 }
 
 cmd_list_prs() {
@@ -774,6 +797,8 @@ main() {
     clone-repo)    cmd_clone_repo "$@" ;;
     init-labels)   cmd_init_labels "$@" ;;
     list-issues)   cmd_list_issues "$@" ;;
+    count-linked-prs) cmd_count_linked_prs "$@" ;;
+    close-issue)   cmd_close_issue "$@" ;;
     get-issue)     cmd_get_issue "$@" ;;
     list-prs)      cmd_list_prs "$@" ;;
     get-pr)        cmd_get_pr "$@" ;;

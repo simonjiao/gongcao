@@ -441,7 +441,7 @@ run_check() {
   printf '\n--- 2. 本地 crash_count 状态 ---\n'
   if [[ -d "${STATE_ROOT}/e2e" && -r "${STATE_ROOT}/e2e" ]]; then
     local found_crash=0 f="" val=""
-    for f in "${STATE_ROOT}"/e2e/pr-*/crash_count.txt; do
+    for f in "${STATE_ROOT}"/e2e/{pr,issue}-*/crash_count.txt; do
       [[ -e "$f" ]] || continue
       val="$(tr -d '[:space:]' <"$f" 2>/dev/null || true)"
       if [[ -n "$val" && "$val" != "0" ]]; then
