@@ -1041,6 +1041,18 @@ set_pr_body 'Closes #42 显式处置 R2a 换名'
 REVIEWS_ROOT="$disp_rev" run_loop review
 assert_calls "$before_disp_state" 'set-state pr 7 changes-requested'
 
+# 两次字段互斥错误只允许一次带上下文的修正，计数跨 worker 重启。
+invalid_rev="$fixture/reviews-invalid-plan"
+jq '.e2e_checks=["待修复后验收"] | .e2e_plan=[{id:"E1",scenario:"验收",capability_basis:"支持",entrypoint:"qa/run",preflight_hint:"核对入口",preserve_first_run:false}]' \
+  "$fixture/verdict.json" > "$fixture/invalid-verdict"
+mv "$fixture/invalid-verdict" "$fixture/verdict.json"
+before_invalid="$(grep -Fxc 'set-state pr 7 blocked' "$fixture/calls" || true)"
+REVIEWS_ROOT="$invalid_rev" run_loop review
+REVIEWS_ROOT="$invalid_rev" run_loop review
+assert_calls "$((before_invalid + 1))" 'set-state pr 7 blocked'
+grep -Fq 'request_changes 要求 e2e_checks 和 e2e_plan 为空数组' "$fixture/last-prompt" || fail '修正输入缺少具体字段错误'
+[[ ! -s "$invalid_rev/pr-7/reviewed_shas.txt" ]] || fail '无效报告计入了业务评审轮次'
+
 # R2b: 显式关闭 orig-blocker 并附带 e2e_plan（preserve_first_run=true）-> 通过评审
 before_disp_app="$(grep -Fxc -- 'set-state pr 7 approved' "$fixture/calls" || true)"
 jq -n '{

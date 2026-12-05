@@ -706,6 +706,20 @@ retry_review_handoff() {
   fi
 }
 
+# 已用尽报告修正机会；交接失败时只重试标签和提示，保留上一份正式评审。
+block_invalid_review() {
+  local message invalid_reason_file
+  invalid_reason_file="$("$JQ_BIN" -r .report "$invalid_state")" || return 1
+  message="PR #${pr_num} 的评审报告经一次修正仍无法交接。原因：${invalid_reason}。详见 ${invalid_reason_file##*/}。修复后可重新进入评审。"
+  printf '[%s] %s\n' "$("$DATE_BIN" '+%F %T')" "$message" >&2
+  printf '%s\n' "$message" | gh_state comment pr "$pr_num" - '<!-- codex-review-invalid -->' || return 1
+  if [[ -n "$issue_num" && "$AUTO_REQUEUE_ISSUE" == "1" ]]; then
+    gh_state set-state issue "$issue_num" blocked || return 1
+  fi
+  gh_state set-state pr "$pr_num" blocked || return 1
+  "$MV_BIN" -- "$invalid_state" "${invalid_state%.json}-${run_ts}.json"
+}
+
 consecutive_poll_errors=0
 idle_announced=0
 ACTIVITY_LOG="${STATE_ROOT}/activity.log"
@@ -915,6 +929,19 @@ EOF
 ${issue_body}
 EOF
 )"
+    fi
+  fi
+
+  invalid_state="${review_dir}/invalid-report.json"
+  [[ "$DRY_RUN" == "1" ]] && invalid_state="${review_dir}/invalid-report-dry-run.json"
+  invalid_count=0
+  if [[ -s "$invalid_state" ]] && "$JQ_BIN" -e --arg key "$review_key" '.key == $key' "$invalid_state" >/dev/null; then
+    invalid_count="$("$JQ_BIN" -r .count "$invalid_state")"
+    invalid_reason="$("$JQ_BIN" -r .reason "$invalid_state")"
+    if (( invalid_count >= 2 )); then
+      block_invalid_review || printf '评审阻塞交接待重试。\n' >&2
+      "$SLEEP_BIN" "$POLL_INTERVAL"
+      continue
     fi
   fi
 
@@ -1205,6 +1232,7 @@ ${pr_diff_section}
    - **限定复审范围（不放过真实严重漏洞）**：第 2 轮及以后复审主要核验两件事：① 上一轮列出的阻塞问题是否已实质修复；② 本轮增量变更是否引入新的运行崩溃、明显逻辑错误或对原始 Issue 核心验收标准的回归。但若在核验重构/收拢或完整调用链时，发现了**真实的运行崩溃、权限/安全漏洞或核心数据损坏**，即使该缺陷位于本轮未改动的既有 PR 代码中，也必须作为阻塞项拦下（不因“只看增量”而放过真实漏洞）。
    - **严禁防御套娃与 \`moving the goalposts\`（含借原 \`id\` 标 \`open\` 变相加码）**：复审判定上一轮阻塞 \`id\` 为 \`closed\` 还是 \`open\`，**只对照上一轮 \`verification\` 已写明的关闭条件**；该关闭条件已满足则必须标 \`closed\`。**禁止针对开发按上一轮意见新增的降级/错误/预检/QA 防御代码继续深挖二阶、三阶极端边界，既不得追加新的 \`blocking_issues\`，也不得借「沿用原 \`id\` 标为 \`open\`」把上一轮 \`verification\` 未提及的新极端输入或次生边角塞回旧阻塞**（非真实核心业务 crash、权限/安全漏洞或核心数据损坏）。此类有价值的次生发现一律写入 \`non_blocking_notes\`（终审合入时可自动建 follow-up Issue）并给出 \`verdict: "approve"\`，让 PR 进入真实 E2E 验收。
 6. 最终输出必须严格符合提供的 JSON Schema，使用简洁清晰的中文表述。
+   - 退回 Dev（request_changes）时 e2e_checks、e2e_plan、条款的 e2e_plan_ids 均填 []。后续需要实测的条款在 evidence 说明，批准时再排期。
    - **必验条款编号与放行去向门禁（\`requirements_coverage\` 与 \`e2e_plan\` 强对应）**：为 Issue 中的每条核心功能与必验条款分配稳定编号 \`id\`（优先沿用 Issue 正文中的显式编号如 \`REQ-VIEWER-E2E\`，否则按顺序编为 \`R1\`、\`R2\`…），并如实标注 \`requires_real_e2e\`（凡明确要求真实浏览器/真实登录/多账号/真实引擎验收的条款必须为 \`true\`）。放行（\`verdict: "approve"\`）前，**每条条款都必须有明确且可核验的 \`disposition\` 去向**，宿主机将硬性拦截遗漏：
      - \`verified_evidence\`：当前检出已有充分证据证明满足；**对于 \`requires_real_e2e: true\` 的条款，仅当已有作为当前提交祖先的通过 E2E 证据（\`prior_e2e_has_pass=true\` 且 \`is_ancestor=true\`）时才可用 \`verified_evidence\`，禁止用单测/MockMvc 替代真实登录或真实浏览器验收**；
      - \`scheduled_e2e\`：已排入本轮可执行的 \`e2e_plan\` 场景，\`e2e_plan_ids\` 非空且每一项 ID 均存在于 \`e2e_plan\`，同时 \`e2e_decision\` 必须为 \`run_e2e\`；
@@ -1215,6 +1243,14 @@ ${pr_diff_section}
    - **上一轮阻塞项显式处置（\`previous_blocker_dispositions\`）**：首轮（本周期第 1 轮）填 \`[]\`；第 2 轮及以上复审时，**必须为上一轮每一个阻塞 \`id\` 逐项填写 \`status\`（\`closed\`、\`progressed\` 或 \`open\`）和基于当前只读工作树实测/代码核验的 \`evidence\`**。标 \`closed\` 时不得再将该 \`id\` 列入本轮 \`blocking_issues\`（严禁通过给旧阻塞改新 ID 来制造伪关闭）；部分满足原关闭条件时标 progressed，old_output 与 candidate_output 分别记录上轮和本轮可核对的断言或代码位置，evidence 写明已解决部分与剩余条件。仅换表述、改行数或重复引用既往已认可的改动，仍标 open。标 open 或 progressed 时须在本轮 \`blocking_issues\` 中沿用原 \`id\`；给出 \`approve\` 时上一轮所有阻塞 \`id\` 均须显式标为 \`closed\`。
    - 通过评审时，用 \`e2e_checks\` 列出本次按 Issue 和现有契约必须实测的场景。每项用一行写清前置条件（含账号、权限、数据与服务如何准备，且确认候选版本支持）、操作和预期结果；同时在 \`e2e_plan\` 中为每条必验场景逐项填写结构化前置计划（\`id\` 如 \`E1\`、\`scenario\` 与对应场景一致、\`capability_basis\` 候选版本实际能力依据、\`entrypoint\` 维护 QA 入口或命令、\`preflight_hint\` 轻量预检方法、\`preserve_first_run\` 是否要求保留首跑原始产物不被复跑覆盖）。例如，涉及延续已有数据或运行进度的改动，应说明如何基于真实的已有状态验收。**同一提交多轮对照时避免不必要的环境反复重建**：可恢复的正向变体默认允许复用同一已就绪的隔离环境（每轮仍保持独立 \`attempt\`、测试对象与报告，轮间确认前置运行已达终态且临时进程/资源已回收，并按本轮对象标识与前后增量核对而非硬编码全局总数）；**零写入的预检拒绝或启动前失败反例（如错 SHA 拒绝、\`fail-before-guest\`）应明确允许在同配置空实例执行正向写入场景之前复用同一套已就绪空实例顺序执行（每项后核对零残留与原值恢复），禁止为此类零写入反例要求单独 \`fresh\` 重建整套引擎集群**；仅对破坏性故障场景或相互污染的写入变体要求独立全新环境。**控制 \`e2e_plan\` 总耗时在 40 分钟 E2E 门禁内可行**：当计划已包含重型正式容器 CI（\`qa/ci/run.sh\`）或 DinD 升级验证（约占 11–13 分钟，且受宿主机内存互斥约束必须与 \`./qa/env.sh\` 集群串行执行）时，禁止在次要反例上堆叠冗余的 \`fresh\` 集群重建——例如主场景已验证双向初始值（如 \`NO\`/\`YES\`）恢复时，次要缺样反例只需覆盖代表性单侧，共享同一暂停点与初始状态的探针检查（如 \`wait-before-fixture-write\` 下的超时锁探针与 TERM 中断恢复）应合并在同一套 \`fresh\` 空实例上顺序取证，在不削弱任何验收条款的前提下把全量 \`e2e_plan\` 控制在 40 分钟以内。**严禁将上轮 E2E 报告中偶发或外部桌面/OS 环境故障现场（原始 Issue 未要求的条件）倒灌改写为新的 \`e2e_checks\` 前置条件**；复审沿用既有基线，仅在收到 E2E \`return_to_review\` 交接或关联 Issue 正文已更新时才允许变更 \`e2e_checks\`。存在必验场景时使用 \`run_e2e\`。无额外必验场景或要求修改时 \`e2e_checks\` 与 \`e2e_plan\` 均填 \`[]\`。
 EOF
+
+  if (( invalid_count == 1 )); then
+    previous_output="$("$JQ_BIN" -r .report "$invalid_state")"
+    {
+      printf '\n## 修正上次评审报告（仅一次）\n宿主机拒收原因：%s。复用下方已有核验和证据，修正报告中不一致的字段后输出完整 JSON。\n' "$invalid_reason"
+      "$HEAD_BIN" -c 64000 -- "$previous_output" || true
+    } >> "$prompt_file"
+  fi
 
   round_effort="$CODEX_REASONING_EFFORT"
   if (( current_round >= 2 )) && [[ -n "$CODEX_REREVIEW_REASONING_EFFORT" ]]; then
@@ -1363,7 +1399,25 @@ EOF
   "$RM_BIN" -rf -- "$review_tmpdir" 2>/dev/null || true
 
   if (( codex_ok == 0 )); then
-    if (( codex_rc == 124 )); then
+    if (( codex_rc == 0 || invalid_count == 1 )); then
+      invalid_reason="报告未通过宿主机字段校验，见 ${verdict_file##*/}"
+      if (( codex_rc != 0 )); then
+        invalid_reason="修正报告失败（exit=$codex_rc）"
+      elif [[ ! -s "$verdict_file" ]]; then
+        invalid_reason="缺少非空评审报告"
+      elif "$JQ_BIN" -e '.verdict == "request_changes" and ((.e2e_checks | length) > 0 or (.e2e_plan | length) > 0)' "$verdict_file" >/dev/null 2>&1; then
+        invalid_reason="request_changes 要求 e2e_checks 和 e2e_plan 为空数组；需要后续实测的条款留待批准时排期"
+      fi
+      invalid_count=$((invalid_count + 1))
+      "$JQ_BIN" -n --arg key "$review_key" --arg reason "$invalid_reason" --arg report "$verdict_file" \
+        --argjson count "$invalid_count" '{key:$key, count:$count, reason:$reason, report:$report}' > "$invalid_state.tmp"
+      "$MV_BIN" -- "$invalid_state.tmp" "$invalid_state"
+      if (( invalid_count == 2 )); then
+        block_invalid_review || printf '评审阻塞交接待重试。\n' >&2
+      else
+        printf '[%s] PR #%s 报告被拒收，下一次仅修正报告：%s。\n' "$("$DATE_BIN" '+%F %T')" "$pr_num" "$invalid_reason" >&2
+      fi
+    elif (( codex_rc == 124 )); then
       printf '[%s] 警告：Codex 评审 PR #%s 超时（上限 %s，日志：%s），%ss 后重试...\n' \
         "$("$DATE_BIN" '+%F %T')" "$pr_num" "$CODEX_TIMEOUT" "$events_file" "$POLL_INTERVAL" >&2
     else
@@ -1374,6 +1428,9 @@ EOF
     continue
   fi
 
+  if (( invalid_count == 1 )); then
+    "$RM_BIN" -f -- "$invalid_state"
+  fi
   verdict="$("$JQ_BIN" -r '.verdict' "$verdict_file")"
   raw_e2e_decision="$("$JQ_BIN" -r '.e2e_decision // "run_e2e"' "$verdict_file")"
   e2e_decision_reason="$("$JQ_BIN" -r '.e2e_decision_reason // ""' "$verdict_file")"
