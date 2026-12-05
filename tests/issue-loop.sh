@@ -163,9 +163,9 @@ case "$mode" in
       printf '{"status":"completed","summary":"已修一项","blocked_reason":"","commit_message":"fix: partial","branch_name":"feat/rework-evidence","blocker_resolutions":[{"id":"blocker-a","precondition_covered":"输入 false 态","test_or_check":"pytest test_a","result":"passed"}]}\n' > "$out_file"
     else
       printf 'rework-part2\n' >> app.txt
-      printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","command":"pytest test_a","exit_code":1,"aggregated_output":"expected true got false"}}' \
-        '{"type":"item.completed","item":{"type":"command_execution","command":"pytest test_a","exit_code":0,"aggregated_output":"switch enabled passed"}}'
-      printf '{"status":"completed","summary":"已补齐全部阻塞证据","blocked_reason":"","commit_message":"fix: full evidence","branch_name":"feat/rework-evidence","blocker_resolutions":[{"id":"blocker-a","precondition_covered":"输入 false 态","test_or_check":"pytest test_a","result":"passed","regression":{"base":"00000000000000000000000000000000000000ab","command":"pytest test_a","assertion":"switch enabled","old_exit":1,"old_output":"expected true got false","candidate_exit":0,"candidate_output":"switch enabled passed"}},{"id":"blocker-b","precondition_covered":"异常退出恢复原值","test_or_check":"pytest test_b","result":"passed"}]}\n' > "$out_file"
+      printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","command":"run-baseline","exit_code":1,"aggregated_output":"test_a: expected true got false"}}' \
+        '{"type":"item.completed","item":{"type":"command_execution","command":"run-candidate","exit_code":0,"aggregated_output":"test_a: switch enabled passed"}}'
+      printf '{"status":"completed","summary":"已补齐全部阻塞证据","blocked_reason":"","commit_message":"fix: full evidence","branch_name":"feat/rework-evidence","blocker_resolutions":[{"id":"blocker-a","precondition_covered":"输入 false 态","test_or_check":"pytest test_a","result":"passed","regression":{"base":"00000000000000000000000000000000000000ab","test_id":"test_a","assertion":"switch enabled","old_exit":1,"old_output":"expected true got false","candidate_exit":0,"candidate_output":"switch enabled passed"}},{"id":"blocker-b","precondition_covered":"异常退出恢复原值","test_or_check":"pytest test_b","result":"passed"}]}\n' > "$out_file"
     fi
     ;;
   test-size-retry)
@@ -620,7 +620,9 @@ grep -Fq '异常退出恢复原值' "$state_dir/sessions/issue-19/summary.md" ||
   sed 's/switch enabled passed/unrelated test passed/g' "${events[0]}" > "$fixture/wrong-events"
   if check_blocker_evidence "${results[0]}" '[{"id":"blocker-a","regression_base":"00000000000000000000000000000000000000ab"}]' \
       "$fixture/wrong-events" > "$fixture/wrong-output"; then fail '接受了无法定位的候选结果'; fi
-  grep -Fq '候选的退出码和输出摘录未匹配' "$fixture/wrong-output"
+  grep -Fq '候选的用例标识、退出码和输出摘录未在同一执行记录中匹配' "$fixture/wrong-output"
+  sed 's/test_a: switch enabled passed/test_b: switch enabled passed/g' "${events[0]}" > "$fixture/unrelated-events"
+  if check_blocker_evidence "${results[0]}" '[]' "$fixture/unrelated-events"; then fail '接受了其他测试的通过记录'; fi
 )
 rm -f "$fixture/changes-issues.json" "$fixture/review-comment.md"
 

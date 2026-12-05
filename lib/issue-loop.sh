@@ -1423,9 +1423,9 @@ write_codex_schema() {
           "regression": {
             "type": ["object", "null"],
             "additionalProperties": false,
-            "required": ["base", "command", "assertion", "old_exit", "old_output", "candidate_exit", "candidate_output"],
+            "required": ["base", "test_id", "assertion", "old_exit", "old_output", "candidate_exit", "candidate_output"],
             "properties": {
-              "base": {"type":"string"}, "command": {"type":"string"}, "assertion": {"type":"string"},
+              "base": {"type":"string"}, "test_id": {"type":"string"}, "assertion": {"type":"string"},
               "old_exit": {"type":"integer"}, "old_output": {"type":"string"},
               "candidate_exit": {"type":"integer"}, "candidate_output": {"type":"string"}
             }
@@ -1627,7 +1627,7 @@ check_blocker_evidence() {
                 (if ($e.regression_base // "") == "" and $m.regression == null then empty
                  elif ($m.regression | type == "object" and (($e.regression_base // "") == "" or .base == $e.regression_base)
                     and (.base | type == "string" and test("^[0-9a-f]{40}$"))
-                    and ([.command,.assertion,.old_output,.candidate_output] | all(filled))
+                    and ([.test_id,.assertion,.old_output,.candidate_output] | all(filled))
                     and (.old_exit | type == "number" and . > 0) and .candidate_exit == 0)
                  then empty else "regression（指定旧版目标断言失败、同一用例在候选通过的输出）" end)
               ]) as $miss
@@ -1649,12 +1649,12 @@ check_blocker_evidence() {
     # 逐条读取本次执行的命令事件，只保留尚未匹配的输出摘录。
     missing_report="$("$JQ_BIN" -nr --slurpfile result "$result_file" '
       [$result[0].blocker_resolutions[] | select(.regression != null) |
-          {id, command:.regression.command, side:"旧版", code:.regression.old_exit, output:.regression.old_output},
-          {id, command:.regression.command, side:"候选", code:.regression.candidate_exit, output:.regression.candidate_output}] as $proof
+          {id, test_id:.regression.test_id, side:"旧版", code:.regression.old_exit, output:.regression.old_output},
+          {id, test_id:.regression.test_id, side:"候选", code:.regression.candidate_exit, output:.regression.candidate_output}] as $proof
       | reduce (inputs | select(.type == "item.completed" and .item.type == "command_execution") | .item) as $run
-          ($proof; map(select(. as $p | ($run.exit_code == $p.code and (($run.command // "") | contains($p.command)) and
-            (($run.aggregated_output // "") | contains($p.output))) | not)))
-      | .[] | "- " + .id + "：" + .side + "的退出码和输出摘录未匹配本轮实际命令记录"
+          ($proof; map(select(. as $p | ($run.exit_code == $p.code and
+            (($run.aggregated_output // "") | contains($p.test_id) and contains($p.output))) | not)))
+      | .[] | "- " + .id + "：" + .side + "的用例标识、退出码和输出摘录未在同一执行记录中匹配"
     ' "$events_file")" || { printf '无法核对本轮命令记录\n'; return 1; }
     if [[ -n "$missing_report" ]]; then
       printf '%s\n' "$missing_report"
@@ -2484,7 +2484,7 @@ while true; do
     developer_result_section="$("$CAT_BIN" <<EOF
 5. 最终按 JSON Schema 返回开发结果。
    - 开发和内部验证完成后，设置 \`status\` 为 \`completed\`，在 \`summary\` 中用中文说明改动、内部验证结果、E2E 执行情况和潜在风险。将 \`blocked_reason\` 留空。
-   - 返工及开发中确认的可复现缺陷按条件填写 \`blocker_resolutions\`：id、前提、用例和结果。用同一测试命令核对缺陷提交和候选，regression 记录共同命令、目标断言、两次退出码及输出摘录。新功能、文档、纯重构按验收条件验证，无缺陷对照时 regression 填 null；无阻塞项填空数组。
+   - 返工及开发中确认的可复现缺陷按条件填写 \`blocker_resolutions\`：id、前提、用例和结果。用同一用例核对缺陷提交和候选。regression.test_id 填两次测试输出中都能定位该用例或测试组的名称；分别摘录目标失败和候选通过的输出，记录断言与退出码。新功能、文档、纯重构按验收条件验证，无缺陷对照时 regression 填 null；无阻塞项填空数组。
    - **验证覆盖与复用表（\`verification_matrix\`）**：只要本轮新增或修改了任何内部测试或 \`qa/\` 文件，必须在 \`verification_matrix\` 中逐项列出 \`target\`（验证目标）、\`existing_entry\`（已有测试/QA 入口及源码断言）、\`gap\`（现有覆盖缺口）、\`action\`（\`REUSE\` / \`EXTEND\` / \`NEW\`）与 \`rationale\`（为何必要、少了会漏掉什么）；未改动测试与 \`qa/\` 时返回 \`[]\`。
    - **代码/测试/QA 规模与范围说明（\`size_justification\`）**：若生产代码新增超出 Issue 参考预算、测试增量超出 Issue 估算（或超过生产代码 1.5 倍且 > 80 行）、\`qa/\` 驱动新增超过 150 行（或超过生产代码增量）、功能 PR 中新增了 \`qa/test_*\` 等 QA 自身单测、或触及通用 QA 运行时/基础设施文件，应先核查并去重复用（优先收回一次性验收探针/造数及非必要 QA 单测、消除平行实现或收敛重复夹具）；确属必要时必须在 \`size_justification\` 中逐项说明理由，否则留空 \`""\`。
    - **E2E 已通过子场景防回归说明（\`e2e_regression_guard\`）**：当本轮为 E2E 返工、上方列出了「上轮 E2E 已通过子场景」且改动了 \`qa/\` 文件时，必须在 \`e2e_regression_guard\` 中说明为何不会阻断已通过子场景/清理模式及本地验证结果；其他情况留空 \`""\`。
@@ -2900,7 +2900,7 @@ EOF
         + (if ((.blocker_resolutions // []) | length) > 0 then
             "\n\n#### 本轮阻塞项逐项验证\n| 阻塞编号 | 覆盖前置/边界 | 对应测试或检查 | 结果 |\n| --- | --- | --- | --- |\n"
             + ([.blocker_resolutions[]
-                | "| `" + (.id | esc) + "` | " + (.precondition_covered | esc) + " | " + (.test_or_check | esc) + " | " + (.result | esc) + (if .regression then "<br>旧版 " + (.regression.base | esc) + " · " + (.regression.command | esc) + " · " + (.regression.assertion | esc) + " · " + (.regression.old_output | esc) + "<br>候选 · " + (.regression.candidate_output | esc) else "" end) + " |"
+                | "| `" + (.id | esc) + "` | " + (.precondition_covered | esc) + " | " + (.test_or_check | esc) + " | " + (.result | esc) + (if .regression then "<br>旧版 " + (.regression.base | esc) + " · " + (.regression.test_id | esc) + " · " + (.regression.assertion | esc) + " · " + (.regression.old_output | esc) + "<br>候选 · " + (.regression.candidate_output | esc) else "" end) + " |"
               ] | join("\n"))
           else "" end)
         + (if ((.verification_matrix // []) | length) > 0 then
