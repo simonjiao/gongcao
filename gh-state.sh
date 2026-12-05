@@ -54,6 +54,7 @@ STATES=(
   "in-progress|fbca04|Currently being processed by agy"
   "in-review|1d76db|Draft PR created or updated by agy, awaiting review"
   "changes-requested|e99695|Reviewer, E2E, or Final Gate requested changes; awaiting follow-up fixes"
+  "defect-confirmed|d93f0b|Acceptance reproduced a defect; Final Gate creates the repair issue"
   "ready-for-e2e|1d76db|Acceptance plan ready for issue-based E2E"
   "approved|2ea44f|Independent code review passed; ready for E2E verification"
   "e2e-passed|006b75|Independent E2E verification passed; ready for final gate sign-off"
@@ -83,7 +84,7 @@ usage() {
   gh-state.sh get-pr-comments <number>
   gh-state.sh get-pr-diff <number>
   gh-state.sh find-pr <head_branch>
-  gh-state.sh set-state <issue|pr> <number> <todo|in-progress|in-review|changes-requested|approved|ready-for-e2e|e2e-passed|e2e-skipped|ready-to-merge|release-pending|blocked|done>
+  gh-state.sh set-state <issue|pr> <number> <todo|in-progress|in-review|changes-requested|approved|ready-for-e2e|defect-confirmed|e2e-passed|e2e-skipped|ready-to-merge|release-pending|blocked|done>
   gh-state.sh comment <issue|pr> <number> <body | -> [marker]
   gh-state.sh get-comment <issue|pr> <number> [marker]
   gh-state.sh ensure-pr <issue_number> <head_branch> <base_branch> <title> [body_file]
@@ -745,7 +746,9 @@ cmd_create_issue() {
   # 幂等去重：若已有含相同追踪标记的 Open Issue，直接返回既有记录
   if [[ -n "$dedup_key" && "$DRY_RUN" != "1" ]]; then
     local existing_json=""
-    existing_json="$(run_gh api --paginate "repos/${repo_slug}/issues?state=open&per_page=100" --jq '.[] | select(.pull_request == null)' 2>/dev/null || true)"
+    local search_state=open
+    [[ "$dedup_key" == "<!-- gongcao-acceptance-defect:"* ]] && search_state=all
+    existing_json="$(run_gh api --paginate "repos/${repo_slug}/issues?state=${search_state}&per_page=100" --jq '.[] | select(.pull_request == null)')" || return 1
     if [[ -n "$existing_json" ]]; then
       local match_json="" existing_num="" existing_url=""
       match_json="$("$JQ_BIN" -rs --arg key "$dedup_key" \

@@ -1221,6 +1221,62 @@ evaluate_queue_next_issue() {
     '{allowed:true, number:$n, title:$t, url:$u, reason:""}'
 }
 
+# E2E publishes this handoff under the parent Issue lock after verifying the failure and archiving its evidence.
+publish_acceptance_defect() (
+  local file="$1" dir="${1%/*}" parent live body fingerprint key title created child child_dir child_live
+  parent="${dir##*/issue-}"
+  [[ "$parent" =~ ^[0-9]+$ ]] || return 1
+  exec 8>"$STATE_ROOT/issue-locks/issue-$parent.lock"
+  "$FLOCK_BIN" -n 8 || return 0
+  [[ -f "$file" && ! -f "$dir/pending-e2e.json" ]] || return 0
+  live="$(gh_state get-issue "$parent")" || return 1
+  if ! "$JQ_BIN" -e --arg label "${LABEL_PREFIX}defect-confirmed" '
+    .state=="OPEN" and any(.labels[]?; .name==$label)' <<<"$live" >/dev/null; then
+    "$MV_BIN" "$file" "$dir/defect-inactive.json"
+    return
+  fi
+  body="$("$JQ_BIN" -r .body <<<"$live")" || return 1
+  fingerprint="$(printf %s "$body" | "$SHA256SUM_BIN")" || return 1
+  if ! "$JQ_BIN" -e --slurpfile current "$dir/acceptance.json" --arg body "${fingerprint:0:16}" '
+    .plan == $current[0] and .plan.issue_body_sha == $body' "$file" >/dev/null; then
+    gh_state set-state issue "$parent" todo || return 1
+    "$MV_BIN" "$file" "$dir/defect-superseded.json"
+    return
+  fi
+  title="$("$JQ_BIN" -r '.title' <<<"$live")" || return 1
+  fingerprint="$("$SHA256SUM_BIN" < "$file")" || return 1
+  key="<!-- gongcao-acceptance-defect:$parent:${fingerprint:0:32} -->"
+  "$JQ_BIN" -r --arg parent "$parent" '
+    "来源验收单 #" + $parent + "，候选 `" + .plan.sha + "`。\n\n" +
+    (.report.failure_details | map("实际：" + .observed + "\n预期：" + .expected + "\n复现：" + .reproduction + "\n关闭条件：" + .closure_criteria) | join("\n\n")) +
+    "\n\n归档证据：" + .evidence + "\n\n修复预算由 Dev 首轮估算。\n生产代码：0 行\n内部测试：0 行\n长期 QA 预算：0 行"' "$file" > "$dir/defect-issue.md" || return 1
+  if [[ -s "$dir/defect-child-${fingerprint:0:32}" ]]; then
+    read -r child < "$dir/defect-child-${fingerprint:0:32}" || return 1
+  else
+    created="$(gh_state create-issue "修复验收缺陷：$title" "$dir/defect-issue.md" "" "$key")" || return 1
+    child="${created%%$'\t'*}"
+    [[ "$child" =~ ^[1-9][0-9]*$ && "$child" != "$parent" ]] || return 1
+    printf '%s\n' "$child" > "$dir/defect-child.tmp" && "$MV_BIN" "$dir/defect-child.tmp" "$dir/defect-child-${fingerprint:0:32}" || return 1
+  fi
+  [[ "$child" =~ ^[1-9][0-9]*$ && "$child" != "$parent" ]] || return 1
+  child_dir="${dir%/*}/issue-$child"
+  "$MKDIR_BIN" -p "$child_dir" || return 1
+  # Install the original plan before making the fix claimable. Never reset a child already claimed or closed.
+  exec 9>"$STATE_ROOT/issue-locks/issue-$child.lock"
+  "$FLOCK_BIN" -n 9 || return 0
+  child_live="$(gh_state get-issue "$child")" || return 1
+  if [[ ! -s "$child_dir/repair.json" ]]; then
+    "$CAT_BIN" "$file" > "$child_dir/repair.tmp" && "$MV_BIN" "$child_dir/repair.tmp" "$child_dir/repair.json" || return 1
+  fi
+  if "$JQ_BIN" -e --arg prefix "$LABEL_PREFIX" '.state=="OPEN" and all(.labels[]?; .name|startswith($prefix)|not)' <<<"$child_live" >/dev/null; then
+    gh_state set-state issue "$child" todo || return 1
+  fi
+  printf 'E2E 验收已复现缺陷，转由普通修复单 #%s 跟踪；修复后须重新验证原失败场景。\n' "$child" |
+    gh_state comment issue "$parent" - '<!-- gongcao-acceptance-defect-handoff -->' || return 1
+  gh_state close-issue "$parent" || return 1
+  "$MV_BIN" "$file" "$dir/defect-issued-$child.json"
+)
+
 consecutive_poll_errors=0
 idle_announced=0
 ACTIVITY_LOG="${STATE_ROOT}/activity.log"
@@ -1232,6 +1288,12 @@ while true; do
     fi
   fi
 
+  if [[ "$DRY_RUN" != 1 ]]; then
+    for defect in "${E2E_ROOT:-$STATE_ROOT/e2e}"/issue-*/defect-followup.json; do
+      [[ -s "$defect" ]] || continue
+      publish_acceptance_defect "$defect" || printf 'Final Gate 将重试缺陷建单：%s\n' "$defect" >&2
+    done
+  fi
   prs_json="[]"
   poll_failed=0
   _prs_chunks=""

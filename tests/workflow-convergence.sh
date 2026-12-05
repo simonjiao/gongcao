@@ -332,10 +332,24 @@ for n in 43 44 45; do
   if [[ "$n" == 45 ]]; then jq '.verdict="return_to_dev" | .reproducible_in_dev_sandbox=false | .failure_stage="focus-handoff"' "$fixture/failed" > "$fixture/result.json"; fi
   PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
 done
-assert_calls 1 'set-state issue 43 changes-requested'
+assert_calls 1 'set-state issue 43 defect-confirmed'
 assert_calls 1 'set-state issue 44 blocked'
 assert_calls 1 'set-state issue 45 blocked'
-[[ -s "$issue_root/issue-43/repair.json" && ! -e "$issue_root/issue-44/repair.json" && ! -e "$issue_root/issue-45/repair.json" ]] || fail 'repair.json 生成条件不符'
+[[ -s "$issue_root/issue-43/defect-followup.json" && ! -e "$issue_root/issue-43/repair.json" &&
+   ! -e "$issue_root/issue-44/defect-followup.json" && ! -e "$issue_root/issue-45/defect-followup.json" ]] || fail '缺陷移交条件不符'
+jq '.[0] + {number:43,title:"Acceptance",state:"OPEN",labels:[{name:"agy:defect-confirmed"}]}' "$fixture/open-issues.json" > "$fixture/issue-43.json"
+echo '[]' > "$fixture/open-issues.json"
+touch "$fixture/fail-close"
+E2E_ROOT="$issue_root" run_loop final-gate
+[[ -s "$issue_root/issue-99/repair.json" && -s "$issue_root/issue-43/defect-followup.json" ]]
+echo '{"number":99,"state":"OPEN","labels":[{"name":"agy:in-progress"}]}' > "$fixture/issue-99.json"
+E2E_ROOT="$issue_root" run_loop final-gate
+E2E_ROOT="$issue_root" run_loop final-gate
+assert_calls 1 'create-issue 修复验收缺陷：Acceptance'
+assert_calls 1 'set-state issue 99 todo'
+assert_calls 2 'close-issue 43'
+[[ -f "$issue_root/issue-43/defect-issued-99.json" ]]
+rm "$fixture/issue-43.json" "$fixture/issue-99.json"
 grep -Eq '^<!-- codex-e2e-meta:.* -->$' "$issue_root/issue-43/e2e-comment.md" || fail 'extra_notice 破坏了 codex-e2e-meta 行尾闭合'
 jq -Rs -e '
   "<!-- codex-e2e-meta:" as $p
@@ -357,10 +371,10 @@ jq -n '{
   requirements_coverage:[], blocking_issues:[], non_blocking_notes:[]
 }' > "$fixture/verdict.json"
 (
-  set_pr_body 'Closes #43'
+  set_pr_body 'Closes #99'
   cp "$fixture/verdict.json" "$fixture/verdict-before-repair.json"
   jq '.e2e_decision="skip_not_needed" | .e2e_checks=[]' "$fixture/verdict-before-repair.json" > "$fixture/verdict.json"
-  echo '生产代码：12 行' > "$issue_root/issue-43/repair-budget.txt"
+  echo '生产代码：12 行' > "$issue_root/issue-99/repair-budget.txt"
   E2E_ROOT="$issue_root" REVIEWS_ROOT="$fixture/repair-review" ALLOW_SKIP_E2E=1 run_loop review
   assert_calls 1 'set-state pr 7 approved'
   grep 'codex-review-meta:' "$fixture/review-comment" | grep -q '"action":"read"' || fail 'repair recheck missing'
@@ -393,13 +407,13 @@ jq -n '{
   jq -e '.requirements_coverage[0].e2e_plan_ids == ["E1-review-1"] and .requirements_coverage[1].e2e_plan_ids == ["E2"]' "$fixture/repair-review-merge/pr-7"/verdict-*.json >/dev/null || fail '合并后 requirements_coverage.e2e_plan_ids 映射错误'
   # Review 阶段有效预算格式错误（如“生产代码：待测”）必须直接 blocked，不得回落 0 放行
   : > "$fixture/calls"
-  jq -n '{number:43,title:"Repair",body:"生产代码：待测\n内部测试：0 行\n长期 QA 预算：0 行",url:"https://example.invalid/issues/43",state:"OPEN",labels:[]}' > "$fixture/issue-43.json"
-  rm -f "$issue_root/issue-43/repair-budget.txt" "$issue_root/issue-43/repair-budget.json"
+  jq -n '{number:99,title:"Repair",body:"生产代码：待测\n内部测试：0 行\n长期 QA 预算：0 行",url:"https://example.invalid/issues/99",state:"OPEN",labels:[]}' > "$fixture/issue-99.json"
+  rm -f "$issue_root/issue-99/repair-budget.txt" "$issue_root/issue-99/repair-budget.json"
   E2E_ROOT="$issue_root" REVIEWS_ROOT="$fixture/repair-review-bad-budget" ALLOW_SKIP_E2E=1 run_loop review
   assert_calls 0 codex-review
   assert_calls 1 'set-state pr 7 blocked'
-  assert_calls 1 'set-state issue 43 blocked'
-  rm -f "$fixture/issue-43.json"
+  assert_calls 1 'set-state issue 99 blocked'
+  rm -f "$fixture/issue-99.json"
   set_pr_body ''
   mv "$fixture/verdict-before-repair.json" "$fixture/verdict.json"
   : > "$fixture/calls"

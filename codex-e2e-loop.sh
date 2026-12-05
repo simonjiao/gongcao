@@ -997,7 +997,12 @@ publish_e2e_handoff() {
       fi
 
       if ! "$JQ_BIN" -e '.pr_state_written // false' "$pending_file" >/dev/null; then
-        if [[ "$final_state" == changes-requested ]]; then
+        if [[ "$final_state" == defect-confirmed ]]; then
+          "$JQ_BIN" -en --slurpfile report "$result_file" --slurpfile pending "$pending_file" --arg url "$evidence_url" '
+            $pending[0].acceptance_snapshot as $plan | select($plan.sha and ($url | length > 0))
+            | {plan:$plan,report:$report[0],evidence:$url}' > "$e2e_dir/defect.tmp" || exit 1
+          "$MV_BIN" "$e2e_dir/defect.tmp" "$e2e_dir/defect-followup.json" || exit 1
+        elif [[ "$final_state" == changes-requested ]]; then
           if "$JQ_BIN" -e '.acceptance_snapshot != null' "$pending_file" >/dev/null 2>&1; then
             "$JQ_BIN" -n --slurpfile report "$result_file" --slurpfile pending "$pending_file" \
               --arg url "$evidence_url" '{plan:$pending[0].acceptance_snapshot,report:$report[0],evidence:$url}' > "$e2e_dir/repair.tmp" || exit 1
@@ -2030,10 +2035,10 @@ EOF
         if [[ "$final_state" == blocked ]]; then
           :
         elif [[ "$cleanup_ok" == true ]] &&
-           { [[ "$preflight_short_circuited" == 1 && "$verdict" == return_to_dev ]] ||
-             "$JQ_BIN" -e -L "$SCRIPT_DIR" --argjson plan "$required_plan" --argjson files "$artifact_files" --arg root "$artifacts_dir" 'include "workflow-e2e"; confirmed_acceptance_failure($plan;$files;$root)' "$result_file" >/dev/null; }; then
-          final_state=changes-requested
-          extra_notice=$'\n\n'"> ↩️ 已记录失败断言。Dev 先估算范围内修复预算，再实现并通过 Lite、Review 和 E2E。"
+           [[ "$preflight_short_circuited" != 1 ]] &&
+           "$JQ_BIN" -e -L "$SCRIPT_DIR" --argjson plan "$required_plan" --argjson files "$artifact_files" --arg root "$artifacts_dir" 'include "workflow-e2e"; confirmed_acceptance_failure($plan;$files;$root)' "$result_file" >/dev/null; then
+          final_state=defect-confirmed
+          extra_notice=$'\n\n'"> 已实测确认缺陷。Final Gate 将依据归档证据创建独立修复 Issue。"
         else
           final_state=blocked
           verdict=blocked
