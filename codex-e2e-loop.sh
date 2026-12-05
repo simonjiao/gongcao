@@ -1856,10 +1856,29 @@ EOF
       printf '%s:%d\n' "$head_sha" "$crash_count" > "$crash_file"
     fi
 
-    if [[ -n "$crash_fatal_reason" ]] || (( crash_count >= MAX_E2E_CRASH_RETRIES )); then
+    if [[ -z "$crash_fatal_reason" ]] && (( crash_count < MAX_E2E_CRASH_RETRIES )); then
+      if (( codex_rc == 124 )); then
+        printf '[%s] 警告：Codex E2E 验收 '"${subject_kind^^}"' #%s 超时（上限 %s，异常重试 %d/%d，日志：%s），%ss 后重试...\n' \
+          "$("$DATE_BIN" '+%F %T')" "$pr_num" "$CODEX_TIMEOUT" "$crash_count" "$MAX_E2E_CRASH_RETRIES" "$events_file" "$POLL_INTERVAL" >&2
+      else
+        printf '[%s] 警告：Codex E2E 验收 '"${subject_kind^^}"' #%s 执行异常或输出不符合 Schema（exit=%d，异常重试 %d/%d，日志：%s），%ss 后重试...\n' \
+          "$("$DATE_BIN" '+%F %T')" "$pr_num" "$codex_rc" "$crash_count" "$MAX_E2E_CRASH_RETRIES" "$events_file" "$POLL_INTERVAL" >&2
+      fi
+      "$SLEEP_BIN" "$POLL_INTERVAL"
+      continue
+    fi
+
+    crash_reason_desc="${crash_fatal_reason:-Codex 连续异常退出或超时（exit=${codex_rc}，第 ${crash_count}/${MAX_E2E_CRASH_RETRIES} 次）}"
+    if [[ "$subject_kind" == issue ]]; then
+      # 由公共交接流程归档诊断，并在 Issue 锁下确认本次计划仍然有效。
+      "$JQ_BIN" -n --arg reason "$crash_reason_desc" --arg log "$events_file" --arg cleanup "$cleanup_ok" '{
+        verdict:"blocked", failure_stage:"crash", prerequisites_verified:false,
+        reproducible_in_dev_sandbox:false, environment:"Codex E2E worker",
+        summary:($reason + "。宿主机清理结果 cleanup_ok=" + $cleanup + "，本地日志：" + $log),
+        scenarios:[], failure_details:[], evidence_paths:[], remaining_risks:[]
+      }' > "$result_file"
+    else
       retry_target_label="$E2E_TARGET_LABEL"
-      [[ "$subject_kind" == issue ]] && retry_target_label="${LABEL_PREFIX}ready-for-e2e"
-      crash_reason_desc="${crash_fatal_reason:-Codex 连续异常退出或超时（exit=${codex_rc}，第 ${crash_count}/${MAX_E2E_CRASH_RETRIES} 次）}"
       crash_notice_md="$("$CAT_BIN" <<EOF
 ### Codex E2E 验收中止（\`${LABEL_PREFIX}blocked\`）
 
@@ -1893,19 +1912,9 @@ EOF
       "$SLEEP_BIN" 5
       continue
     fi
-
-    if (( codex_rc == 124 )); then
-      printf '[%s] 警告：Codex E2E 验收 '"${subject_kind^^}"' #%s 超时（上限 %s，异常重试 %d/%d，日志：%s），%ss 后重试...\n' \
-        "$("$DATE_BIN" '+%F %T')" "$pr_num" "$CODEX_TIMEOUT" "$crash_count" "$MAX_E2E_CRASH_RETRIES" "$events_file" "$POLL_INTERVAL" >&2
-    else
-      printf '[%s] 警告：Codex E2E 验收 '"${subject_kind^^}"' #%s 执行异常或输出不符合 Schema（exit=%d，异常重试 %d/%d，日志：%s），%ss 后重试...\n' \
-        "$("$DATE_BIN" '+%F %T')" "$pr_num" "$codex_rc" "$crash_count" "$MAX_E2E_CRASH_RETRIES" "$events_file" "$POLL_INTERVAL" >&2
-    fi
-    "$SLEEP_BIN" "$POLL_INTERVAL"
-    continue
   fi
 
-  if (( preflight_short_circuited == 0 )) && [[ "$DRY_RUN" != "1" ]]; then
+  if (( codex_ok && preflight_short_circuited == 0 )) && [[ "$DRY_RUN" != "1" ]]; then
     if ! run_host_e2e_cleanup "$pr_num" "$issue_num" "$head_sha" "$e2e_wt" "$run_ts" "normal"; then
       cleanup_ok="false"
       "$JQ_BIN" '
@@ -2041,6 +2050,9 @@ EOF
   : > "$archived_list_file"
 
   route_category="$(classify_e2e_route_category "$verdict" "$preflight_short_circuited")"
+  if (( codex_ok == 0 )); then
+    route_category=crash_blocked
+  fi
   iso_now="$("$DATE_BIN" --iso-8601=seconds)"
   "$JQ_BIN" -n \
     --arg verification_key "$verification_key" \

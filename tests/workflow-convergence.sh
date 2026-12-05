@@ -148,6 +148,10 @@ case "$*" in
     ;;
   'set-state issue '*)
     printf '%s\n' "$*" >> "$MOCK_DIR/calls"
+    if [[ -f "$MOCK_DIR/fail-issue-state-$3" ]]; then
+      rm "$MOCK_DIR/fail-issue-state-$3"
+      exit 1
+    fi
     if [[ "$3" == "42" && -f "$MOCK_DIR/fail-issue-state" ]]; then
       rm "$MOCK_DIR/fail-issue-state"
       exit 1
@@ -294,6 +298,30 @@ compgen -G "$issue_root/issue-48/superseded-*.json" >/dev/null || fail '新计�
 git --git-dir="$fixture/origin" ls-tree -r --name-only qa/e2e-evidence | grep -q 'issue-48/.*/manifest.json' || fail '被新计划取代的旧验收结果未归档'
 jq '.verdict="fail" | .scenarios[0].status="failed" | .failure_details=[{id:"read",observed:"missing",expected:"value",reproduction:"read",closure_criteria:"value returned"}]' "$fixture/result.json" > "$fixture/failed"
 cp "$fixture/failed" "$fixture/result.json"
+# A timeout after a replacement plan is published must only archive the old attempt.
+mkdir -p "$issue_root/issue-49"
+cp "$issue_root/issue-42/acceptance.json" "$issue_root/issue-49/acceptance.json"
+jq '.[0].number=49' "$fixture/open-issues.json" > "$fixture/current-issue"
+mv "$fixture/current-issue" "$fixture/open-issues.json"
+touch "$fixture/e2e-timeout"
+cat > "$fixture/replace-plan.sh" <<'HOOK'
+p="$E2E_ROOT/issue-$ISSUE_NUM/acceptance.json"
+jq '.plan[0].expected="new assertion"' "$p" > "$p.tmp" && mv "$p.tmp" "$p"
+HOOK
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" E2E_CLEANUP_CMD='bash "$MOCK_DIR/replace-plan.sh"' run_loop e2e
+assert_calls 0 'set-state issue 49 blocked'
+jq -e '.plan[0].expected == "new assertion"' "$issue_root/issue-49/acceptance.json" >/dev/null
+jq -e '.meta.final_state == "blocked" and .meta.failure_stage == "crash" and .evidence_published' "$issue_root/issue-49"/superseded-*.json >/dev/null
+
+# The replacement plan itself can still be blocked, with a writeback retry and no second execution.
+touch "$fixture/fail-issue-state-49"
+before_timeout="$(grep -Fxc codex-e2e "$fixture/calls")"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+[[ -s "$issue_root/issue-49/pending-e2e.json" ]]
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+assert_calls "$((before_timeout + 1))" codex-e2e
+assert_calls 2 'set-state issue 49 blocked'
+rm "$fixture/e2e-timeout"
 # Each exercise is a fresh queued Issue with an independent run identity.
 for n in 43 44 45; do
   mkdir -p "$issue_root/issue-$n"
