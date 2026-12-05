@@ -145,6 +145,23 @@ remove_worktree_safe() {
   return 0
 }
 
+remove_issue_worktree() (
+  local wt="$1" number="$2" instance="gongcao-dev-$2"
+  local journal="${DEV_LITE_ROOT:-$HOME/.local/state/workspace-dev-lite}/instances/$instance/state.json"
+  if [[ -f "$journal" ]] && "$JQ_BIN" -e --arg wt "$wt" '.worktree == $wt and .phase != "DESTROYED"' "$journal" >/dev/null; then
+    "$MKDIR_BIN" -p "${ISSUE_LOCKS_DIR:-$STATE_ROOT/issue-locks}" || return 1
+    exec 8>"${ISSUE_LOCKS_DIR:-$STATE_ROOT/issue-locks}/issue-$number.lock" || return 1
+    "$FLOCK_BIN" -n 8 || return 1
+    if [[ "$DRY_RUN" != 1 ]]; then
+      (cd -- "$wt" && DEV_LITE_ID="$instance" ./qa/dev-lite.sh destroy >/dev/null) || {
+        printf 'Issue #%s Lite 回收失败，保留 worktree 待下次重试。\n' "$number" >&2
+        return 1
+      }
+    fi
+  fi
+  remove_worktree_safe "$wt"
+)
+
 run_cleanup_pass() {
   local prs_json=""
   if ! prs_json="$(gh_state list-prs merged "" "$PR_LIMIT")" \
@@ -210,7 +227,8 @@ run_cleanup_pass() {
 
     local removed_items=""
     if [[ -n "$wt_issue" && -d "$wt_issue" ]]; then
-      remove_worktree_safe "$wt_issue" && removed_items+=" issue-${issue_num}"
+      remove_issue_worktree "$wt_issue" "$issue_num" || continue
+      removed_items+=" issue-${issue_num}"
     fi
     if [[ -d "$wt_review" ]]; then
       remove_worktree_safe "$wt_review" && removed_items+=" review-pr-${pr_num}"

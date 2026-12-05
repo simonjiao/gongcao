@@ -1338,6 +1338,7 @@ mkdir -p "$fixture/repo/qa"
 cat > "$fixture/repo/qa/dev-lite.sh" <<'EOF'
 #!/usr/bin/env bash
 set -eu
+echo "$DEV_LITE_ID $1" >> "$MOCK_DIR/lite-actions"
 case "$1" in
   up)
     jq -n --arg sha "$(git rev-parse HEAD)" --arg dir "$PWD" --arg id "$DEV_LITE_ID" \
@@ -1345,7 +1346,7 @@ case "$1" in
         credentials:(env.MOCK_DIR + "/lite-credentials.json"),containers:{frontend:{id:("a"*64)}},
         backendChangesPending:false,frontendDependenciesPending:(env.MOCK_LITE_PENDING == "1")}'
     ;;
-  destroy) exit 0 ;;
+  stop) exit 0 ;;
   *) exit 1 ;;
 esac
 EOF
@@ -1376,6 +1377,7 @@ run_dev_loop codex 1
 grep -Fq 'resume thread-abc-123' "$fixture/codex-args.log" || fail '空白 blocked.md 不应清空返工会话'
 assert_calls 1 'set-state issue 44 in-review'
 grep -Fq '上轮轻量 QA 返工反馈' "$state_dir/sessions/issue-44/prompt.md" || fail 'Dev did not receive Lite failure diagnostics'
+[[ "$(grep '^gongcao-dev-44 ' "$fixture/lite-actions")" == $'gongcao-dev-44 up\ngongcao-dev-44 stop\ngongcao-dev-44 up\ngongcao-dev-44 stop' ]] || fail '返工两轮应复用同一 Lite 实例，每轮停止服务并保留卷'
 rm "$fixture/changes-issues.json"
 set_issue 45 "Dev 漏交 Lite 用例" "要求实际运行用例；生产参考 2000 行"
 run_dev_loop codex 1 env MOCK_NO_CASES=1

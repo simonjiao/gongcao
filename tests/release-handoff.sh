@@ -66,7 +66,27 @@ jq -n --arg head "$pr_sha" --arg merge "$merge_sha" --arg body "$(release_pr_ref
   + [{number:8, body:"Closes #67", headRefName:"fix/test", labels:[{name:"agy:in-review"}]}]
 ' > "$fixture/merged.json"
 
+# Merged issue with a retained Lite instance. A failed destroy must keep its checkout for retry.
+export DEV_LITE_ROOT="$fixture/lite-state"
+wt="$STATE_ROOT/worktrees/issue-67"
+git -C "$REPO_DIR" worktree add -q --detach "$wt" HEAD
+mkdir -p "$DEV_LITE_ROOT/instances/gongcao-dev-67"
+jq -n --arg wt "$wt" '{worktree:$wt,phase:"STOPPED"}' > "$DEV_LITE_ROOT/instances/gongcao-dev-67/state.json"
+cat > "$wt/qa/dev-lite.sh" <<'EOF'
+#!/usr/bin/bash
+set -eu
+[[ "$DEV_LITE_ID" == gongcao-dev-67 && "$1" == destroy ]]
+[[ ! -e "$TEST_DIR/fail-destroy" ]]
+echo lite-destroy >> "$TEST_DIR/calls"
+EOF
+chmod +x "$wt/qa/dev-lite.sh"
+touch "$fixture/fail-destroy"
 bash "$fixture/workflow/cleanup-merged.sh" --once
+[[ -d "$wt" ]]
+rm "$fixture/fail-destroy"
+bash "$fixture/workflow/cleanup-merged.sh" --once
+[[ ! -d "$wt" ]]
+grep -Fxq lite-destroy "$fixture/calls"
 dir="$STATE_ROOT/releases/issue-66/$merge_sha"
 jq -e --arg sha "$merge_sha" '.issue == 66 and .pr == 7 and .sha == $sha' "$dir/handoff.json" >/dev/null
 grep -Fxq 'set-state issue 66 release-pending' "$fixture/calls"

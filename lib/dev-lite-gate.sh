@@ -22,7 +22,8 @@ run_dev_lite_gate() (
   if (( check_rc == 0 )); then
     run_dev_lite_cases "$report" "$cases" || check_rc=1
   fi
-  ./qa/dev-lite.sh destroy >/dev/null || return 1
+  # Keep this Issue’s migrated database for its next candidate. Merged PR cleanup owns destroy.
+  ./qa/dev-lite.sh stop >/dev/null || return 1
   return "$check_rc"
 )
 
