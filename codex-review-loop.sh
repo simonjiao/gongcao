@@ -174,6 +174,12 @@ compute_review_key() {
   body_hash="$(printf '%s' "$body" | "$SHA256SUM_BIN")"
   body_hash="${body_hash%% *}"
   printf '%s:%s' "$sha" "${body_hash:0:16}"
+  local rules_file="${GONGCAO_HOME}/e2e/${REPO_SLUG}.review-plan.md"
+  if [[ -s "$rules_file" ]]; then
+    local rules_hash
+    rules_hash="$("$SHA256SUM_BIN" < "$rules_file")" || return 1
+    printf ':plan-%s' "${rules_hash:0:16}"
+  fi
 }
 
 # 检测是否存在 E2E 针对当前 head_sha 退回复审的显式交接标记（<!-- codex-e2e-handoff:<sha>:<token> -->）
@@ -1122,6 +1128,12 @@ EOF
     mv -- "$schema_file.tmp" "$schema_file"
   fi
 
+  review_plan_rules=""
+  plan_rules_file="${GONGCAO_HOME}/e2e/${REPO_SLUG}.review-plan.md"
+  if [[ -s "$plan_rules_file" ]]; then
+    review_plan_rules="$(<"$plan_rules_file")"
+  fi
+
   "$CAT_BIN" > "$prompt_file" <<EOF
 你是一名独立、严谨的代码评审者（Independent Reviewer）。请严格依据原始 Issue 要求，评审以下 Pull Request 的实际代码变更。
 
@@ -1139,6 +1151,7 @@ ${pr_body:-"(empty)"}
 ${issue_section}${e2e_handoff_section}${final_gate_e2e_section}${e2e_baseline_section}${prev_review_section}${blocker_history_section}${rereview_delta_section}
 
 ${lite_review_section}
+${review_plan_rules}
 
 ## 变更规模与测试/QA 复核信号（宿主机实测）
 ${review_metrics_md}

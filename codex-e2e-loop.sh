@@ -1303,6 +1303,10 @@ while true; do
       checks_hash="$(printf '%s' "$required_checks" | "$SHA256SUM_BIN")"
       checks_hash="${checks_hash%% *}"
       verification_key+=":${checks_hash}"
+      if [[ "$required_plan" != "[]" ]]; then
+        plan_hash="$("$JQ_BIN" -cS . <<<"$required_plan" | "$SHA256SUM_BIN")"
+        verification_key+=":plan-${plan_hash%% *}"
+      fi
     fi
     pending_file="${E2E_ROOT}/pr-${pnum}/pending-e2e.json"
     if [[ "$DRY_RUN" != "1" && -f "$pending_file" ]] \
