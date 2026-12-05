@@ -51,7 +51,9 @@ case "$*" in
     ;;
   'get-issue '*)
     inum="${2:-}"
-    if [[ -n "$inum" && -f "$MOCK_DIR/issue-${inum}.json" ]]; then
+    if [[ -f "$MOCK_DIR/open-issues.json" ]] && jq -e --arg n "$inum" 'any(.[]; (.number|tostring)==$n and .title=="Acceptance")' "$MOCK_DIR/open-issues.json" >/dev/null; then
+      jq '.[0] + {labels:[{name:"agy:ready-for-e2e"}],state:"OPEN"}' "$MOCK_DIR/open-issues.json"
+    elif [[ -n "$inum" && -f "$MOCK_DIR/issue-${inum}.json" ]]; then
       cat "$MOCK_DIR/issue-${inum}.json"
     elif [[ -f "$MOCK_DIR/issue.json" ]]; then
       cat "$MOCK_DIR/issue.json"
@@ -72,6 +74,10 @@ case "$*" in
     else
       printf '[]\n'
     fi
+    ;;
+  'close-issue '*)
+    echo "$*" >> "$MOCK_DIR/calls"
+    if [[ -e "$MOCK_DIR/fail-close" ]]; then rm "$MOCK_DIR/fail-close"; exit 1; fi
     ;;
   'mark-pr-ready '*)
     printf '%s\n' "$*" >> "$MOCK_DIR/calls"
@@ -142,6 +148,10 @@ case "$*" in
     ;;
   'set-state issue '*)
     printf '%s\n' "$*" >> "$MOCK_DIR/calls"
+    if [[ -f "$MOCK_DIR/fail-issue-state-$3" ]]; then
+      rm "$MOCK_DIR/fail-issue-state-$3"
+      exit 1
+    fi
     if [[ "$3" == "42" && -f "$MOCK_DIR/fail-issue-state" ]]; then
       rm "$MOCK_DIR/fail-issue-state"
       exit 1
@@ -218,6 +228,124 @@ assert_calls() {
 }
 
 state_dir="$GONGCAO_HOME/state/example__fixture"
+# Issue-only E2E runs on a pinned baseline and replays an interrupted close without another run.
+cp "$fixture/pr.json" "$fixture/saved-pr.json"
+echo '[]' > "$fixture/pr.json"
+echo '[{"number":42,"title":"Acceptance","url":"https://example.invalid/issues/42","body":"verify record"}]' > "$fixture/open-issues.json"
+issue_root="$fixture/issue-acceptance"
+mkdir -p "$issue_root/issue-42"
+body_42_sha="$(printf '%s' 'verify record' | sha256sum | cut -c1-16)"
+# 42-clean Dev worktree 符合交接记录时应安全清理；含未提交改动时绝不能被强删
+git -C "$fixture/repo" worktree add -q -b _gongcao-wip/work-issue-42 "$state_dir/worktrees/issue-42" "$MOCK_SHA"
+jq -n --arg sha "$MOCK_SHA" --arg bsha "$body_42_sha" '{sha:$sha,branch:"main",worktree_branch:"_gongcao-wip/work-issue-42",issue_body_sha:$bsha,plan:[{id:"E1",scenario:"read",entrypoint:"app.txt",capability_basis:"reader",preflight_hint:"record exists",action:"read",expected:"exact value"}]}' > "$issue_root/issue-42/acceptance.json"
+echo '{"verdict":"pass","prerequisites_verified":true,"summary":"ok","environment":"fixture","scenarios":[{"id":"E1","name":"read","status":"passed","details":"verified","evidence_paths":["upgrade.log"]}],"evidence_paths":["upgrade.log"],"failure_details":[],"remaining_risks":[]}' > "$fixture/result.json"
+# Refuse the first archive publication. A restart must resume the saved handoff.
+printf '#!/bin/sh\nexit 1\n' > "$fixture/origin/hooks/pre-receive"
+chmod +x "$fixture/origin/hooks/pre-receive"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+assert_calls 0 'set-state issue 42 done'
+rm "$fixture/origin/hooks/pre-receive"
+touch "$fixture/fail-close"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+assert_calls 1 'set-state issue 42 done'
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+assert_calls 2 'close-issue 42'
+assert_calls 1 codex-e2e
+[[ ! -d "$state_dir/worktrees/e2e-issue-42" ]] || fail '关闭纯验收 Issue 后未清理 e2e-issue worktree'
+[[ ! -d "$state_dir/worktrees/issue-42" ]] || fail '干净匹配的 Dev worktree 未按交接记录清理'
+! git -C "$fixture/repo" show-ref --verify --quiet refs/heads/_gongcao-wip/work-issue-42 || fail '已清理的 _gongcao-wip 分支残留'
+# 验证：Dev worktree 有未提交改动时，纯验收关单绝不能强删用户现场
+mkdir -p "$issue_root/issue-46"
+git -C "$fixture/repo" worktree add -q -b _gongcao-wip/work-issue-46 "$state_dir/worktrees/issue-46" "$MOCK_SHA"
+printf 'keep my wip\n' > "$state_dir/worktrees/issue-46/uncommitted.txt"
+jq -n --arg sha "$MOCK_SHA" --arg bsha "$body_42_sha" '{sha:$sha,branch:"main",worktree_branch:"_gongcao-wip/work-issue-46",issue_body_sha:$bsha,plan:[{id:"E1",scenario:"read",entrypoint:"app.txt",capability_basis:"reader",preflight_hint:"record exists",action:"read",expected:"exact value"}]}' > "$issue_root/issue-46/acceptance.json"
+jq '.[0].number=46' "$fixture/open-issues.json" > "$fixture/current-issue" && mv "$fixture/current-issue" "$fixture/open-issues.json"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+assert_calls 1 'close-issue 46'
+[[ -f "$state_dir/worktrees/issue-46/uncommitted.txt" ]] || fail '含未提交改动的 Dev worktree 被误删'
+git -C "$fixture/repo" worktree remove --force "$state_dir/worktrees/issue-46"
+git -C "$fixture/repo" branch -D _gongcao-wip/work-issue-46 >/dev/null
+# 验证：归档/回写重试期间 Issue 正文发生变更 -> 禁止关闭 Issue，保留 superseded 记录并退回 todo
+mkdir -p "$issue_root/issue-47"
+cp "$issue_root/issue-42/acceptance.json" "$issue_root/issue-47/acceptance.json"
+jq '.[0].number=47 | .[0].body="verify record"' "$fixture/open-issues.json" > "$fixture/current-issue" && mv "$fixture/current-issue" "$fixture/open-issues.json"
+printf '#!/bin/sh\nexit 1\n' > "$fixture/origin/hooks/pre-receive"
+chmod +x "$fixture/origin/hooks/pre-receive"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+rm "$fixture/origin/hooks/pre-receive"
+jq '.[0].body="verify record + new requirement"' "$fixture/open-issues.json" > "$fixture/current-issue" && mv "$fixture/current-issue" "$fixture/open-issues.json"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+assert_calls 0 'close-issue 47'
+assert_calls 1 'set-state issue 47 todo'
+compgen -G "$issue_root/issue-47/superseded-*.json" >/dev/null || fail '过期回写未保留 superseded 记录'
+# 验证：失败交接重试期间 acceptance.json 被改写 -> repair.json 仍使用本轮快照计划
+jq '.[0].body="verify record"' "$fixture/open-issues.json" > "$fixture/current-issue" && mv "$fixture/current-issue" "$fixture/open-issues.json"
+git --git-dir="$fixture/origin" ls-tree -r --name-only qa/e2e-evidence | grep -q 'issue-42/.*/artifacts/acceptance-plan.json' || fail 'missing archived plan'
+# 验证：同正文但重新移交了新计划（或新 SHA）后，旧 pass 结果仅归档并保留新任务，绝不误关单
+mkdir -p "$issue_root/issue-48"
+cp "$issue_root/issue-42/acceptance.json" "$issue_root/issue-48/acceptance.json"
+jq '.[0].number=48' "$fixture/open-issues.json" > "$fixture/current-issue" && mv "$fixture/current-issue" "$fixture/open-issues.json"
+printf '#!/bin/sh\nexit 1\n' > "$fixture/origin/hooks/pre-receive"
+chmod +x "$fixture/origin/hooks/pre-receive"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+rm "$fixture/origin/hooks/pre-receive"
+jq '.plan[0].scenario="requeued-plan-v2"' "$issue_root/issue-48/acceptance.json" > "$issue_root/issue-48/acceptance.mut" && mv "$issue_root/issue-48/acceptance.mut" "$issue_root/issue-48/acceptance.json"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+assert_calls 0 'close-issue 48'
+assert_calls 0 'set-state issue 48 done'
+assert_calls 0 'set-state issue 48 todo'
+compgen -G "$issue_root/issue-48/superseded-*.json" >/dev/null || fail '新计划取代旧交接后未转存 superseded 记录'
+git --git-dir="$fixture/origin" ls-tree -r --name-only qa/e2e-evidence | grep -q 'issue-48/.*/manifest.json' || fail '被新计划取代的旧验收结果未归档'
+jq '.verdict="fail" | .scenarios[0].status="failed" | .failure_details=[{id:"read",observed:"missing",expected:"value",reproduction:"read",closure_criteria:"value returned"}]' "$fixture/result.json" > "$fixture/failed"
+cp "$fixture/failed" "$fixture/result.json"
+# A timeout after a replacement plan is published must only archive the old attempt.
+mkdir -p "$issue_root/issue-49"
+cp "$issue_root/issue-42/acceptance.json" "$issue_root/issue-49/acceptance.json"
+jq '.[0].number=49' "$fixture/open-issues.json" > "$fixture/current-issue"
+mv "$fixture/current-issue" "$fixture/open-issues.json"
+touch "$fixture/e2e-timeout"
+cat > "$fixture/replace-plan.sh" <<'HOOK'
+p="$E2E_ROOT/issue-$ISSUE_NUM/acceptance.json"
+jq '.plan[0].expected="new assertion"' "$p" > "$p.tmp" && mv "$p.tmp" "$p"
+HOOK
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" E2E_CLEANUP_CMD='bash "$MOCK_DIR/replace-plan.sh"' run_loop e2e
+assert_calls 0 'set-state issue 49 blocked'
+jq -e '.plan[0].expected == "new assertion"' "$issue_root/issue-49/acceptance.json" >/dev/null
+jq -e '.meta.final_state == "blocked" and .meta.failure_stage == "crash" and .evidence_published' "$issue_root/issue-49"/superseded-*.json >/dev/null
+
+# The replacement plan itself can still be blocked, with a writeback retry and no second execution.
+touch "$fixture/fail-issue-state-49"
+before_timeout="$(grep -Fxc codex-e2e "$fixture/calls")"
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+[[ -s "$issue_root/issue-49/pending-e2e.json" ]]
+PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+assert_calls "$((before_timeout + 1))" codex-e2e
+assert_calls 2 'set-state issue 49 blocked'
+rm "$fixture/e2e-timeout"
+# Each exercise is a fresh queued Issue with an independent run identity.
+for n in 43 44 45; do
+  mkdir -p "$issue_root/issue-$n"
+  cp "$issue_root/issue-42/acceptance.json" "$issue_root/issue-$n/acceptance.json"
+  jq --argjson n "$n" '.[0].number=$n' "$fixture/open-issues.json" > "$fixture/current-issue"
+  mv "$fixture/current-issue" "$fixture/open-issues.json"
+  if [[ "$n" == 44 ]]; then jq '.prerequisites_verified=false' "$fixture/failed" > "$fixture/result.json"; fi
+  if [[ "$n" == 45 ]]; then jq '.verdict="return_to_dev" | .reproducible_in_dev_sandbox=false | .failure_stage="focus-handoff"' "$fixture/failed" > "$fixture/result.json"; fi
+  PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
+done
+assert_calls 1 'set-state issue 43 changes-requested'
+assert_calls 1 'set-state issue 44 blocked'
+assert_calls 1 'set-state issue 45 blocked'
+[[ -s "$issue_root/issue-43/repair.json" && ! -e "$issue_root/issue-44/repair.json" && ! -e "$issue_root/issue-45/repair.json" ]] || fail 'repair.json 生成条件不符'
+grep -Eq '^<!-- codex-e2e-meta:.* -->$' "$issue_root/issue-43/e2e-comment.md" || fail 'extra_notice 破坏了 codex-e2e-meta 行尾闭合'
+jq -Rs -e '
+  "<!-- codex-e2e-meta:" as $p
+  | split("\n") | map(rtrimstr("\r") | select(startswith($p) and endswith(" -->"))) | last
+  | ltrimstr($p) | rtrimstr(" -->") | fromjson
+  | any(.action_items[]; .id == "read")
+' "$issue_root/issue-43/e2e-comment.md" >/dev/null || fail 'E2E 失败评论无法提取 action_items'
+mv "$fixture/saved-pr.json" "$fixture/pr.json"
+rm "$fixture/open-issues.json"
+: > "$fixture/calls"
 set_pr_body() {
   jq --arg body "$1" '.[0].body = $body' "$fixture/pr.json" > "$fixture/new-pr"
   mv "$fixture/new-pr" "$fixture/pr.json"
@@ -228,6 +356,54 @@ jq -n '{
   e2e_checks:["从旧状态读取，检查结果 -->"], requires_human_decision:false,
   requirements_coverage:[], blocking_issues:[], non_blocking_notes:[]
 }' > "$fixture/verdict.json"
+(
+  set_pr_body 'Closes #43'
+  cp "$fixture/verdict.json" "$fixture/verdict-before-repair.json"
+  jq '.e2e_decision="skip_not_needed" | .e2e_checks=[]' "$fixture/verdict-before-repair.json" > "$fixture/verdict.json"
+  echo '生产代码：12 行' > "$issue_root/issue-43/repair-budget.txt"
+  E2E_ROOT="$issue_root" REVIEWS_ROOT="$fixture/repair-review" ALLOW_SKIP_E2E=1 run_loop review
+  assert_calls 1 'set-state pr 7 approved'
+  grep 'codex-review-meta:' "$fixture/review-comment" | grep -q '"action":"read"' || fail 'repair recheck missing'
+  [[ -s "$fixture/repair-review/pr-7/e2e-checks-baseline.json" ]] || fail '修复评审未写入 e2e-checks-baseline.json'
+  jq -n '{
+    verdict:"approve", summary:"通过", e2e_decision:"run_e2e", e2e_decision_reason:"实测",
+    e2e_checks:["review-case-B","read"],
+    e2e_plan:[
+      {id:"E1",scenario:"review-case-B",capability_basis:"c1",entrypoint:"app.txt",preflight_hint:"p1",preserve_first_run:false},
+      {id:"E2",scenario:"read",capability_basis:"reader",entrypoint:"qa/audit.sh",preflight_hint:"enable audit",preserve_first_run:true}
+    ],
+    requires_human_decision:false,
+    requirements_coverage:[
+      {id:"R1",requirement:"新增回归 B",status:"partial",requires_real_e2e:true,disposition:"scheduled_e2e",e2e_plan_ids:["E1"],waiver_ref:"",evidence:"need e2e"},
+      {id:"R2",requirement:"同名但启用审计并保留首跑",status:"partial",requires_real_e2e:true,disposition:"scheduled_e2e",e2e_plan_ids:["E2"],waiver_ref:"",evidence:"need audit e2e"}
+    ],
+    blocking_issues:[], non_blocking_notes:[]
+  }' > "$fixture/verdict.json"
+  E2E_ROOT="$issue_root" REVIEWS_ROOT="$fixture/repair-review-merge" ALLOW_SKIP_E2E=1 run_loop review
+  jq -Rs -e -L "$fixture/workflow" '
+    include "workflow-e2e";
+    review_metadata
+    | (.e2e_plan | length) == 3
+      and (.e2e_checks | valid_e2e_checks)
+      and (.e2e_checks | sort) == ["read","read [E2]","review-case-B"]
+      and any(.e2e_plan[]; .id == "E1" and .scenario == "read" and .entrypoint == "app.txt")
+      and any(.e2e_plan[]; .id == "E1-review-1" and .scenario == "review-case-B")
+      and any(.e2e_plan[]; .id == "E2" and .scenario == "read" and .entrypoint == "qa/audit.sh" and .preserve_first_run == true)
+  ' "$fixture/review-comment" >/dev/null || fail '修复评审同名不同条件或同 ID 冲突用例合并结果不符'
+  jq -e '.requirements_coverage[0].e2e_plan_ids == ["E1-review-1"] and .requirements_coverage[1].e2e_plan_ids == ["E2"]' "$fixture/repair-review-merge/pr-7"/verdict-*.json >/dev/null || fail '合并后 requirements_coverage.e2e_plan_ids 映射错误'
+  # Review 阶段有效预算格式错误（如“生产代码：待测”）必须直接 blocked，不得回落 0 放行
+  : > "$fixture/calls"
+  jq -n '{number:43,title:"Repair",body:"生产代码：待测\n内部测试：0 行\n长期 QA 预算：0 行",url:"https://example.invalid/issues/43",state:"OPEN",labels:[]}' > "$fixture/issue-43.json"
+  rm -f "$issue_root/issue-43/repair-budget.txt" "$issue_root/issue-43/repair-budget.json"
+  E2E_ROOT="$issue_root" REVIEWS_ROOT="$fixture/repair-review-bad-budget" ALLOW_SKIP_E2E=1 run_loop review
+  assert_calls 0 codex-review
+  assert_calls 1 'set-state pr 7 blocked'
+  assert_calls 1 'set-state issue 43 blocked'
+  rm -f "$fixture/issue-43.json"
+  set_pr_body ''
+  mv "$fixture/verdict-before-repair.json" "$fixture/verdict.json"
+  : > "$fixture/calls"
+)
 cp "$fixture/verdict.json" "$fixture/approve.json"
 touch "$fixture/fail-comment" "$fixture/fail-state"
 run_loop review

@@ -65,8 +65,9 @@ def resolve_artifact_path($root; $files):
        elif test("/artifacts-[0-9]{8}-[0-9]{6}/") then sub("^.*/artifacts-[0-9]{8}-[0-9]{6}/"; "")
        else . end)
     | sub("^(\\./)+"; "")
-    | if ($files | index(.)) != null then .
-      elif startswith("artifacts/") and ($files | index(ltrimstr("artifacts/"))) != null then ltrimstr("artifacts/")
+    | . as $path
+    | if ($files | index($path)) != null then .
+      elif startswith("artifacts/") and ($files | index($path | ltrimstr("artifacts/"))) != null then ltrimstr("artifacts/")
       else null
       end
   else
@@ -104,3 +105,74 @@ def missing_e2e_checks($checks; $files; $root):
 
 def missing_e2e_checks($checks; $files):
   missing_e2e_checks($checks; $files; ""; []);
+
+def valid_acceptance_plan:
+  valid_e2e_plan
+  and ([.[].scenario] | valid_e2e_checks)
+  and all(
+    [.scenario,.entrypoint,.capability_basis,.preflight_hint,.action,.expected] | all(nonblank)
+  );
+
+def valid_repair_budget:
+  type == "object" and (.reason | nonblank)
+  and ([.production,.tests,.qa] | all(type == "number" and . >= 0 and floor == .) and add > 0);
+
+
+def confirmed_acceptance_failure($plan; $files; $root):
+  .prerequisites_verified == true
+  and (.failure_details | length > 0 and all([.observed,.expected,.reproduction,.closure_criteria] | all(nonblank)))
+  and any(.scenarios[]?;
+    .id as $id | .status == "failed" and any($plan[]; .id == $id)
+    and any(.evidence_paths[]?; resolve_artifact_path($root; $files) != null));
+
+def norm_plan_text:
+  if type == "string" then gsub("^\\s+|\\s+$"; "") else "" end;
+
+def same_e2e_plan_item($orig; $item):
+  ($orig.scenario | norm_plan_text) == ($item.scenario | norm_plan_text)
+  and ($orig.entrypoint | norm_plan_text) == ($item.entrypoint | norm_plan_text)
+  and ($orig.preflight_hint | norm_plan_text) == ($item.preflight_hint | norm_plan_text)
+  and ($orig.capability_basis | norm_plan_text) == ($item.capability_basis | norm_plan_text)
+  and (($orig.preserve_first_run == true) == ($item.preserve_first_run == true))
+  and ((($item.action // null) == null) or (($orig.action | norm_plan_text) == ($item.action | norm_plan_text)))
+  and ((($item.expected // null) == null) or (($orig.expected | norm_plan_text) == ($item.expected | norm_plan_text)));
+
+def merge_repair_e2e_plan($original):
+  (.e2e_plan // []) as $cur_plan
+  | (.e2e_checks // []) as $orig_checks
+  | ([$original[].id] + [$cur_plan[].id]) as $seed_ids
+  | (reduce $cur_plan[] as $item (
+      {plan: $original, used_ids: $seed_ids, id_map: {}};
+      ([$original[] | select(same_e2e_plan_item(.; $item))] | first) as $equiv
+      | if $equiv != null then
+          if $equiv.id != $item.id then .id_map[$item.id] = $equiv.id else . end
+        elif any($original[]; .id == $item.id) then
+          .used_ids as $used
+          | (first(range(1; 1000) | "\($item.id)-review-\(.)" | select(. as $cand | ($used | index($cand)) == null))) as $new_id
+          | .plan += [$item + {id: $new_id}]
+          | .used_ids += [$new_id]
+          | .id_map[$item.id] = $new_id
+        else
+          .plan += [$item]
+          | .used_ids += [$item.id]
+        end
+    )) as $merged
+  | ($merged.id_map) as $id_map
+  | .e2e_plan = $merged.plan
+  | .e2e_checks = (
+      (reduce $merged.plan[] as $p (
+        [];
+        if index($p.scenario) == null then . + [$p.scenario]
+        else . + ["\($p.scenario) [\($p.id)]"]
+        end
+      ))
+      + [$orig_checks[] | select(. as $c | any($merged.plan[]; .scenario == $c) | not)]
+      | unique
+    )
+  | if (.requirements_coverage | type) == "array" then
+      .requirements_coverage |= map(
+        if (.e2e_plan_ids | type) == "array" then
+          .e2e_plan_ids |= (map($id_map[.] // .) | unique)
+        else . end
+      )
+    else . end;
