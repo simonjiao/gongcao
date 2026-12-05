@@ -125,14 +125,27 @@ def confirmed_acceptance_failure($plan; $files; $root):
     .id as $id | .status == "failed" and any($plan[]; .id == $id)
     and any(.evidence_paths[]?; resolve_artifact_path($root; $files) != null));
 
+def norm_plan_text:
+  if type == "string" then gsub("^\\s+|\\s+$"; "") else "" end;
+
+def same_e2e_plan_item($orig; $item):
+  ($orig.scenario | norm_plan_text) == ($item.scenario | norm_plan_text)
+  and ($orig.entrypoint | norm_plan_text) == ($item.entrypoint | norm_plan_text)
+  and ($orig.preflight_hint | norm_plan_text) == ($item.preflight_hint | norm_plan_text)
+  and ($orig.capability_basis | norm_plan_text) == ($item.capability_basis | norm_plan_text)
+  and (($orig.preserve_first_run == true) == ($item.preserve_first_run == true))
+  and ((($item.action // null) == null) or (($orig.action | norm_plan_text) == ($item.action | norm_plan_text)))
+  and ((($item.expected // null) == null) or (($orig.expected | norm_plan_text) == ($item.expected | norm_plan_text)));
+
 def merge_repair_e2e_plan($original):
   (.e2e_plan // []) as $cur_plan
+  | (.e2e_checks // []) as $orig_checks
   | ([$original[].id] + [$cur_plan[].id]) as $seed_ids
   | (reduce $cur_plan[] as $item (
       {plan: $original, used_ids: $seed_ids, id_map: {}};
-      ([$original[] | select(.scenario == $item.scenario)] | first) as $same_scenario
-      | if $same_scenario != null then
-          if $same_scenario.id != $item.id then .id_map[$item.id] = $same_scenario.id else . end
+      ([$original[] | select(same_e2e_plan_item(.; $item))] | first) as $equiv
+      | if $equiv != null then
+          if $equiv.id != $item.id then .id_map[$item.id] = $equiv.id else . end
         elif any($original[]; .id == $item.id) then
           .used_ids as $used
           | (first(range(1; 1000) | "\($item.id)-review-\(.)" | select(. as $cand | ($used | index($cand)) == null))) as $new_id
@@ -146,7 +159,16 @@ def merge_repair_e2e_plan($original):
     )) as $merged
   | ($merged.id_map) as $id_map
   | .e2e_plan = $merged.plan
-  | .e2e_checks = ([(.e2e_checks // [])[], $merged.plan[].scenario] | unique)
+  | .e2e_checks = (
+      (reduce $merged.plan[] as $p (
+        [];
+        if index($p.scenario) == null then . + [$p.scenario]
+        else . + ["\($p.scenario) [\($p.id)]"]
+        end
+      ))
+      + [$orig_checks[] | select(. as $c | any($merged.plan[]; .scenario == $c) | not)]
+      | unique
+    )
   | if (.requirements_coverage | type) == "array" then
       .requirements_coverage |= map(
         if (.e2e_plan_ids | type) == "array" then

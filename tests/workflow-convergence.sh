@@ -277,8 +277,7 @@ compgen -G "$issue_root/issue-47/superseded-*.json" >/dev/null || fail '过期�
 # 验证：失败交接重试期间 acceptance.json 被改写 -> repair.json 仍使用本轮快照计划
 jq '.[0].body="verify record"' "$fixture/open-issues.json" > "$fixture/current-issue" && mv "$fixture/current-issue" "$fixture/open-issues.json"
 git --git-dir="$fixture/origin" ls-tree -r --name-only qa/e2e-evidence | grep -q 'issue-42/.*/artifacts/acceptance-plan.json' || fail 'missing archived plan'
-jq '.verdict="fail" | .scenarios[0].status="failed" | .failure_details=[{id:"read",observed:"missing",expected:"value",reproduction:"read",closure_criteria:"value returned"}]' "$fixture/result.json" > "$fixture/failed"
-cp "$fixture/failed" "$fixture/result.json"
+# 验证：同正文但重新移交了新计划（或新 SHA）后，旧 pass 结果仅归档并保留新任务，绝不误关单
 mkdir -p "$issue_root/issue-48"
 cp "$issue_root/issue-42/acceptance.json" "$issue_root/issue-48/acceptance.json"
 jq '.[0].number=48' "$fixture/open-issues.json" > "$fixture/current-issue" && mv "$fixture/current-issue" "$fixture/open-issues.json"
@@ -286,10 +285,15 @@ printf '#!/bin/sh\nexit 1\n' > "$fixture/origin/hooks/pre-receive"
 chmod +x "$fixture/origin/hooks/pre-receive"
 PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
 rm "$fixture/origin/hooks/pre-receive"
-jq '.plan[0].scenario="mutated-after-run"' "$issue_root/issue-48/acceptance.json" > "$issue_root/issue-48/acceptance.mut" && mv "$issue_root/issue-48/acceptance.mut" "$issue_root/issue-48/acceptance.json"
+jq '.plan[0].scenario="requeued-plan-v2"' "$issue_root/issue-48/acceptance.json" > "$issue_root/issue-48/acceptance.mut" && mv "$issue_root/issue-48/acceptance.mut" "$issue_root/issue-48/acceptance.json"
 PUBLISH_EVIDENCE=1 E2E_ROOT="$issue_root" run_loop e2e
-assert_calls 1 'set-state issue 48 changes-requested'
-jq -e '.plan.plan[0].scenario == "read"' "$issue_root/issue-48/repair.json" >/dev/null || fail 'repair.json 错误读取了变更后的 acceptance.json 而非运行快照'
+assert_calls 0 'close-issue 48'
+assert_calls 0 'set-state issue 48 done'
+assert_calls 0 'set-state issue 48 todo'
+compgen -G "$issue_root/issue-48/superseded-*.json" >/dev/null || fail '新计划取代旧交接后未转存 superseded 记录'
+git --git-dir="$fixture/origin" ls-tree -r --name-only qa/e2e-evidence | grep -q 'issue-48/.*/manifest.json' || fail '被新计划取代的旧验收结果未归档'
+jq '.verdict="fail" | .scenarios[0].status="failed" | .failure_details=[{id:"read",observed:"missing",expected:"value",reproduction:"read",closure_criteria:"value returned"}]' "$fixture/result.json" > "$fixture/failed"
+cp "$fixture/failed" "$fixture/result.json"
 # Each exercise is a fresh queued Issue with an independent run identity.
 for n in 43 44 45; do
   mkdir -p "$issue_root/issue-$n"
@@ -335,13 +339,16 @@ jq -n '{
   [[ -s "$fixture/repair-review/pr-7/e2e-checks-baseline.json" ]] || fail '修复评审未写入 e2e-checks-baseline.json'
   jq -n '{
     verdict:"approve", summary:"通过", e2e_decision:"run_e2e", e2e_decision_reason:"实测",
-    e2e_checks:["review-case-B","extra-e2"],
+    e2e_checks:["review-case-B","read"],
     e2e_plan:[
       {id:"E1",scenario:"review-case-B",capability_basis:"c1",entrypoint:"app.txt",preflight_hint:"p1",preserve_first_run:false},
-      {id:"E2",scenario:"extra-e2",capability_basis:"c2",entrypoint:"app.txt",preflight_hint:"p2",preserve_first_run:false}
+      {id:"E2",scenario:"read",capability_basis:"reader",entrypoint:"qa/audit.sh",preflight_hint:"enable audit",preserve_first_run:true}
     ],
     requires_human_decision:false,
-    requirements_coverage:[{id:"R1",requirement:"新增回归 B",status:"partial",requires_real_e2e:true,disposition:"scheduled_e2e",e2e_plan_ids:["E1"],waiver_ref:"",evidence:"need e2e"}],
+    requirements_coverage:[
+      {id:"R1",requirement:"新增回归 B",status:"partial",requires_real_e2e:true,disposition:"scheduled_e2e",e2e_plan_ids:["E1"],waiver_ref:"",evidence:"need e2e"},
+      {id:"R2",requirement:"同名但启用审计并保留首跑",status:"partial",requires_real_e2e:true,disposition:"scheduled_e2e",e2e_plan_ids:["E2"],waiver_ref:"",evidence:"need audit e2e"}
+    ],
     blocking_issues:[], non_blocking_notes:[]
   }' > "$fixture/verdict.json"
   E2E_ROOT="$issue_root" REVIEWS_ROOT="$fixture/repair-review-merge" ALLOW_SKIP_E2E=1 run_loop review
@@ -349,12 +356,22 @@ jq -n '{
     include "workflow-e2e";
     review_metadata
     | (.e2e_plan | length) == 3
-      and (.e2e_checks | sort) == ["extra-e2","read","review-case-B"]
-      and any(.e2e_plan[]; .id == "E1" and .scenario == "read")
+      and (.e2e_checks | valid_e2e_checks)
+      and (.e2e_checks | sort) == ["read","read [E2]","review-case-B"]
+      and any(.e2e_plan[]; .id == "E1" and .scenario == "read" and .entrypoint == "app.txt")
       and any(.e2e_plan[]; .id == "E1-review-1" and .scenario == "review-case-B")
-      and any(.e2e_plan[]; .id == "E2" and .scenario == "extra-e2")
-  ' "$fixture/review-comment" >/dev/null || fail '修复评审同 ID 冲突用例未重编号保留'
-  jq -e '.requirements_coverage[0].e2e_plan_ids == ["E1-review-1"]' "$fixture/repair-review-merge/pr-7"/verdict-*.json >/dev/null || fail '重编号后 requirements_coverage.e2e_plan_ids 未同步映射'
+      and any(.e2e_plan[]; .id == "E2" and .scenario == "read" and .entrypoint == "qa/audit.sh" and .preserve_first_run == true)
+  ' "$fixture/review-comment" >/dev/null || fail '修复评审同名不同条件或同 ID 冲突用例合并结果不符'
+  jq -e '.requirements_coverage[0].e2e_plan_ids == ["E1-review-1"] and .requirements_coverage[1].e2e_plan_ids == ["E2"]' "$fixture/repair-review-merge/pr-7"/verdict-*.json >/dev/null || fail '合并后 requirements_coverage.e2e_plan_ids 映射错误'
+  # Review 阶段有效预算格式错误（如“生产代码：待测”）必须直接 blocked，不得回落 0 放行
+  : > "$fixture/calls"
+  jq -n '{number:43,title:"Repair",body:"生产代码：待测\n内部测试：0 行\n长期 QA 预算：0 行",url:"https://example.invalid/issues/43",state:"OPEN",labels:[]}' > "$fixture/issue-43.json"
+  rm -f "$issue_root/issue-43/repair-budget.txt" "$issue_root/issue-43/repair-budget.json"
+  E2E_ROOT="$issue_root" REVIEWS_ROOT="$fixture/repair-review-bad-budget" ALLOW_SKIP_E2E=1 run_loop review
+  assert_calls 0 codex-review
+  assert_calls 1 'set-state pr 7 blocked'
+  assert_calls 1 'set-state issue 43 blocked'
+  rm -f "$fixture/issue-43.json"
   set_pr_body ''
   mv "$fixture/verdict-before-repair.json" "$fixture/verdict.json"
   : > "$fixture/calls"

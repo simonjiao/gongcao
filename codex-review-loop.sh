@@ -985,13 +985,47 @@ EOF
   review_diff_metrics_json="$(compute_diff_metrics "$GIT_BIN" "$JQ_BIN" "$review_wt" "origin/${base_branch}" HEAD)"
   acceptance_dir="${E2E_ROOT:-$STATE_ROOT/e2e}/issue-$issue_num"
   budget_body="$(resolve_effective_budget_body "$JQ_BIN" "$acceptance_dir" "${issue_body:-}")"
+  review_test_budget_raw="$(parse_issue_test_budget "$budget_body" missing)"
+  review_prod_budget_raw="$(parse_issue_prod_budget "$budget_body" missing)"
+  review_qa_budget_raw="$(parse_issue_qa_budget "$budget_body" missing)"
+  review_budget_error=""
+  if [[ -s "$acceptance_dir/repair.json" ]]; then
+    review_budget_error="$(issue_budget_error "$budget_body" "$review_prod_budget_raw" "$review_test_budget_raw" "$review_qa_budget_raw")"
+  elif [[ -n "$issue_num" && -n "$budget_body" ]]; then
+    _raw_budget_err="$(issue_budget_error "$budget_body" "$review_prod_budget_raw" "$review_test_budget_raw" "$review_qa_budget_raw")"
+    if [[ "$_raw_budget_err" == 无法解析已声明的预算* ]]; then
+      review_budget_error="$_raw_budget_err"
+    fi
+  fi
+  if [[ -n "$review_budget_error" ]]; then
+    budget_block_md="$("$CAT_BIN" <<EOF
+### Codex 独立评审前置拦截：Issue 预算格式无效
+
+- PR #${pr_num}（关联 Issue #${issue_num:-"(未关联)"}）当前有效预算无法解析：${review_budget_error}
+- 已将状态切为 \`${LABEL_PREFIX}blocked\`，请修正预算声明后再重新进入评审（本次不消耗评审轮次）。
+EOF
+)"
+    printf '%s\n' "$budget_block_md" | gh_state comment pr "$pr_num" - "$REVIEW_COMMENT_MARKER" || true
+    gh_state set-state pr "$pr_num" blocked || true
+    if [[ -n "$issue_num" ]]; then
+      printf '%s\n' "$budget_block_md" | gh_state comment issue "$issue_num" - "$REVIEW_COMMENT_MARKER" || true
+      gh_state set-state issue "$issue_num" blocked || true
+    fi
+    end_ts="$("$DATE_BIN" '+%F %T')"
+    printf '[%s] PR #%s 有效预算格式无效，已直接切为 %sblocked：%s\n' \
+      "$end_ts" "$pr_num" "$LABEL_PREFIX" "$review_budget_error" >&2
+    printf '[%s] [codex-review] PR #%s (Issue #%s) -> budget-blocked (%sblocked)\n' \
+      "$end_ts" "$pr_num" "${issue_num:-?}" "$LABEL_PREFIX" >> "$ACTIVITY_LOG"
+    "$SLEEP_BIN" 5
+    continue
+  fi
   if [[ -s "$acceptance_dir/repair.json" ]]; then
     _repair_raw="$(<"$acceptance_dir/repair.json")"
     e2e_baseline_section+=$'\n\n'"## 原纯验收失败上下文（修复 PR 必保留原场景复验）"$'\n'"请将原验收失败场景保留为修复后必验项，核对修复范围、单测和 Lite 覆盖。"$'\n''```json'$'\n'"${_repair_raw:0:4000}"$'\n''```'
   fi
-  review_test_budget="$(parse_issue_test_budget "$budget_body")"
-  review_prod_budget="$(parse_issue_prod_budget "$budget_body")"
-  review_qa_budget="$(parse_issue_qa_budget "$budget_body")"
+  review_test_budget="${review_test_budget_raw/missing/0}"
+  review_prod_budget="${review_prod_budget_raw/missing/0}"
+  review_qa_budget="${review_qa_budget_raw/missing/0}"
   review_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$review_diff_metrics_json" "$review_test_budget" "$review_prod_budget" "$review_qa_budget")"
 
   # 若为第 2 轮及以上复审，自动带入上一轮的阻塞问题清单与本轮增量 diff 以约束复审收敛

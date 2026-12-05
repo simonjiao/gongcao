@@ -205,6 +205,19 @@ hash_text_16() {
   printf '%s' "${h:0:16}"
 }
 
+issue_acceptance_matches_pending() {
+  local e2e_dir="$1" expected_sha="$2" expected_plan_hash="$3"
+  local acc_file="$e2e_dir/acceptance.json"
+  [[ -s "$acc_file" ]] || return 1
+  local cur_sha="" cur_plan="" cur_hash=""
+  cur_sha="$("$JQ_BIN" -r '.sha // ""' "$acc_file" 2>/dev/null || true)"
+  [[ "$cur_sha" == "$expected_sha" ]] || return 1
+  cur_plan="$("$JQ_BIN" -ce -L "$SCRIPT_DIR" 'include "workflow-e2e"; .plan | select(valid_acceptance_plan)' "$acc_file" 2>/dev/null)" || return 1
+  cur_hash="$(printf '%s' "$cur_plan" | "$SHA256SUM_BIN")"
+  cur_hash="${cur_hash%% *}"
+  [[ "$cur_hash" == "$expected_plan_hash" ]]
+}
+
 write_e2e_schema() {
   local schema_file="$1"
   local req_checks="${2:-[]}"
@@ -837,33 +850,6 @@ publish_e2e_handoff() {
   elapsed="$("$JQ_BIN" -r '.elapsed // 0' "$pending_file")" || return 1
   attempt_id="$("$JQ_BIN" -r '.attempt_id' "$pending_file")" || return 1
 
-  if [[ "$subject_kind" == issue && "$DRY_RUN" != 1 ]]; then
-    local live_issue expected_body_sha live_body live_body_sha
-    live_issue="$(gh_state get-issue "$issue_num")" || return 1
-    if ! "$JQ_BIN" -e --arg ready "${LABEL_PREFIX}ready-for-e2e" --arg dest "${LABEL_PREFIX}$final_state" '
-        any(.labels[]?.name; . == $ready or . == $dest)
-      ' <<<"$live_issue" >/dev/null; then
-      printf 'Issue #%s 已离开本次交接状态，保留结果并停止回写。\n' "$issue_num" >&2
-      "$MV_BIN" "$pending_file" "$e2e_dir/superseded-$attempt_id.json" || return 1
-      return 0
-    fi
-    expected_body_sha="$("$JQ_BIN" -r '.meta.issue_body_sha // ""' "$pending_file")"
-    if [[ -n "$expected_body_sha" ]]; then
-      live_body="$("$JQ_BIN" -r '.body // "(empty)"' <<<"$live_issue")"
-      live_body_sha="$(hash_text_16 "$live_body")"
-      if [[ "$live_body_sha" != "$expected_body_sha" ]]; then
-        printf 'Issue #%s 正文已变更（%s -> %s），保留旧验收证据并退回 %stodo 更新计划。\n' \
-          "$issue_num" "$expected_body_sha" "$live_body_sha" "$LABEL_PREFIX" >&2
-        printf 'Issue 正文在纯验收执行或回写期间已变更（`%s` -> `%s`），已保留原验收证据且未关闭 Issue，现退回 `%stodo` 由 Dev 按最新需求更新验收计划。\n' \
-          "$expected_body_sha" "$live_body_sha" "$LABEL_PREFIX" \
-          | gh_state comment issue "$issue_num" - "$E2E_COMMENT_MARKER" || return 1
-        gh_state set-state issue "$issue_num" todo || return 1
-        "$MV_BIN" "$pending_file" "$e2e_dir/superseded-$attempt_id.json" || return 1
-        return 0
-      fi
-    fi
-  fi
-
   # 若 PR 尚未切标且远端已推送新提交，作废旧 SHA 的待交接结果，避免覆盖新提交状态
   if [[ "$subject_kind" == pr ]] && ! "$JQ_BIN" -e '.pr_state_written // false' "$pending_file" >/dev/null; then
     local live_pr_json="" live_sha=""
@@ -927,6 +913,157 @@ publish_e2e_handoff() {
        | .meta.evidence_url = $ev_url' \
       "$pending_file" > "${pending_file}.tmp" || return 1
     "$MV_BIN" "${pending_file}.tmp" "$pending_file" || return 1
+  fi
+
+  # 纯验收 Issue 回写前在同一 Issue 锁下核对标签、当前交接 SHA/计划指纹与正文指纹；
+  # 若已有新交接或正文变更，旧结果仅保留归档并转存 superseded，不误关单也不覆盖新任务。
+  if [[ "$subject_kind" == issue && "$DRY_RUN" != 1 ]]; then
+    "$MKDIR_BIN" -p "${STATE_ROOT}/issue-locks"
+    local dev_lock_file="${STATE_ROOT}/issue-locks/issue-${issue_num}.lock"
+    (
+      if ! "$FLOCK_BIN" -n 8; then
+        printf '[%s] 提示：Issue #%s 锁正被占用，稍后重试 E2E 回写。\n' \
+          "$("$DATE_BIN" '+%F %T')" "$issue_num" >&2
+        exit 1
+      fi
+      local live_issue expected_body_sha live_body live_body_sha
+      live_issue="$(gh_state get-issue "$issue_num")" || exit 1
+      if ! "$JQ_BIN" -e --arg ready "${LABEL_PREFIX}ready-for-e2e" --arg dest "${LABEL_PREFIX}$final_state" '
+          any(.labels[]?.name; . == $ready or . == $dest)
+        ' <<<"$live_issue" >/dev/null; then
+        printf 'Issue #%s 已离开本次交接状态，保留已归档结果并停止回写。\n' "$issue_num" >&2
+        "$MV_BIN" "$pending_file" "$e2e_dir/superseded-$attempt_id.json" || exit 1
+        exit 0
+      fi
+      if ! issue_acceptance_matches_pending "$e2e_dir" "$head_sha" "$checks_hash"; then
+        printf 'Issue #%s 已有新的纯验收交接（SHA 或计划指纹已变更），旧结果仅保留归档，保留新任务。\n' "$issue_num" >&2
+        "$MV_BIN" "$pending_file" "$e2e_dir/superseded-$attempt_id.json" || exit 1
+        exit 0
+      fi
+      expected_body_sha="$("$JQ_BIN" -r '.meta.issue_body_sha // ""' "$pending_file")"
+      if [[ -n "$expected_body_sha" ]]; then
+        live_body="$("$JQ_BIN" -r '.body // "(empty)"' <<<"$live_issue")"
+        live_body_sha="$(hash_text_16 "$live_body")"
+        if [[ "$live_body_sha" != "$expected_body_sha" ]]; then
+          printf 'Issue #%s 正文已变更（%s -> %s），保留旧验收证据并退回 %stodo 更新计划。\n' \
+            "$issue_num" "$expected_body_sha" "$live_body_sha" "$LABEL_PREFIX" >&2
+          printf 'Issue 正文在纯验收执行或回写期间已变更（`%s` -> `%s`），已保留原验收证据且未关闭 Issue，现退回 `%stodo` 由 Dev 按最新需求更新验收计划。\n' \
+            "$expected_body_sha" "$live_body_sha" "$LABEL_PREFIX" \
+            | gh_state comment issue "$issue_num" - "$E2E_COMMENT_MARKER" || exit 1
+          gh_state set-state issue "$issue_num" todo || exit 1
+          "$MV_BIN" "$pending_file" "$e2e_dir/superseded-$attempt_id.json" || exit 1
+          exit 0
+        fi
+      fi
+
+      if ! "$JQ_BIN" -e '.pr_comment_written // false' "$pending_file" >/dev/null; then
+        "$JQ_BIN" -r '.comment' "$pending_file" | gh_state comment issue "$pr_num" - "$E2E_COMMENT_MARKER" || exit 1
+        "$JQ_BIN" '.pr_comment_written = true' "$pending_file" > "${pending_file}.tmp" || exit 1
+        "$MV_BIN" "${pending_file}.tmp" "$pending_file" || exit 1
+      fi
+
+      if ! "$JQ_BIN" -e '.local_recorded // false' "$pending_file" >/dev/null; then
+        iso_now="$("$DATE_BIN" --iso-8601=seconds)"
+        local fh_file="${e2e_dir}/e2e-failure-history.jsonl"
+        local vsha_file="${e2e_dir}/verified_shas.txt"
+        local c_file="${e2e_dir}/consecutive_failures.txt"
+        record_e2e_attempt "$e2e_dir" "$attempt_id" "$pr_num" "$issue_num" "$head_sha" "$round" \
+          "$verdict" "$final_state" "$route_category" "$raw_failure_stage" "$reproducible_in_dev_sandbox" \
+          "$host_route_override" "$cleanup_ok" "$elapsed" "$iso_now"
+        if [[ "$verdict" == "pass" || -n "$host_route_override" ]]; then
+          : > "$fh_file"
+        elif [[ "$verdict" != "blocked" && "$final_state" != "blocked" ]]; then
+          "$JQ_BIN" -cn \
+            --argjson round "$round" \
+            --arg head_sha "$head_sha" \
+            --arg verdict "$verdict" \
+            --arg failure_stage "$raw_failure_stage" \
+            --arg reproducible "$reproducible_in_dev_sandbox" \
+            --arg final_state "$final_state" \
+            --arg updated_at "$iso_now" \
+            '{round:$round, head_sha:$head_sha, verdict:$verdict, failure_stage:$failure_stage, reproducible_in_dev_sandbox:($reproducible == "true"), final_state:$final_state, updated_at:$updated_at}' \
+            >> "$fh_file"
+        fi
+        if [[ "$verdict" != "blocked" && -z "$host_route_override" ]]; then
+          "$TOUCH_BIN" "$vsha_file"
+          if ! "$GREP_BIN" -Fqx -- "$verification_key" "$vsha_file"; then
+            printf '%s\n' "$verification_key" >> "$vsha_file"
+          fi
+          printf '%d\n' "$new_consecutive_failures" > "$c_file"
+        fi
+        "$JQ_BIN" '.meta' "$pending_file" > "${e2e_dir}/meta.json" || exit 1
+        "$JQ_BIN" '.local_recorded = true' "$pending_file" > "${pending_file}.tmp" || exit 1
+        "$MV_BIN" "${pending_file}.tmp" "$pending_file" || exit 1
+      fi
+
+      if ! "$JQ_BIN" -e '.pr_state_written // false' "$pending_file" >/dev/null; then
+        if [[ "$final_state" == changes-requested ]]; then
+          if "$JQ_BIN" -e '.acceptance_snapshot != null' "$pending_file" >/dev/null 2>&1; then
+            "$JQ_BIN" -n --slurpfile report "$result_file" --slurpfile pending "$pending_file" \
+              --arg url "$evidence_url" '{plan:$pending[0].acceptance_snapshot,report:$report[0],evidence:$url}' > "$e2e_dir/repair.tmp" || exit 1
+          else
+            "$JQ_BIN" -n --slurpfile report "$result_file" --slurpfile plan "$e2e_dir/acceptance.json" \
+              --arg url "$evidence_url" '{plan:$plan[0],report:$report[0],evidence:$url}' > "$e2e_dir/repair.tmp" || exit 1
+          fi
+          "$MV_BIN" "$e2e_dir/repair.tmp" "$e2e_dir/repair.json" || exit 1
+        fi
+        gh_state set-state issue "$pr_num" "$final_state" || exit 1
+        "$JQ_BIN" '.pr_state_written = true' "$pending_file" > "${pending_file}.tmp" || exit 1
+        "$MV_BIN" "${pending_file}.tmp" "$pending_file" || exit 1
+      fi
+
+      if [[ "$final_state" == done ]]; then
+        gh_state close-issue "$issue_num" || exit 1
+        local expected_wt_branch="" dev_wt="" e2e_issue_wt=""
+        expected_wt_branch="$("$JQ_BIN" -r '.acceptance_snapshot.worktree_branch // ""' "$pending_file" 2>/dev/null || true)"
+        e2e_issue_wt="${WORKTREE_ROOT}/e2e-issue-${issue_num}"
+        dev_wt="${WORKTREE_ROOT}/issue-${issue_num}"
+        if [[ -d "$e2e_issue_wt" ]]; then
+          (
+            "$FLOCK_BIN" -x 9
+            "$GIT_BIN" -C "$REPO_ROOT" worktree remove --force "$e2e_issue_wt" >&2 || true
+            "$GIT_BIN" -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
+          ) 9>"$REPO_GIT_LOCK" || true
+        fi
+        if [[ -d "$dev_wt" && "$expected_wt_branch" == _gongcao-wip/* ]]; then
+          (
+            "$FLOCK_BIN" -x 9
+            _actual_branch="$("$GIT_BIN" -C "$dev_wt" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+            _actual_head="$("$GIT_BIN" -C "$dev_wt" rev-parse HEAD 2>/dev/null || true)"
+            _dirty="$("$GIT_BIN" -C "$dev_wt" status --porcelain 2>/dev/null || printf 'error')"
+            if [[ "$_actual_branch" == "$expected_wt_branch" && "$_actual_head" == "$head_sha" && -z "$_dirty" ]] \
+              && ! "$GIT_BIN" -C "$dev_wt" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1 \
+              && ! "$GIT_BIN" -C "$dev_wt" rev-parse -q --verify CHERRY_PICK_HEAD >/dev/null 2>&1; then
+              if "$GIT_BIN" -C "$REPO_ROOT" worktree remove "$dev_wt" >&2; then
+                "$GIT_BIN" -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
+                if "$GIT_BIN" -C "$REPO_ROOT" merge-base --is-ancestor "$expected_wt_branch" "$head_sha" 2>/dev/null; then
+                  "$GIT_BIN" -C "$REPO_ROOT" branch -D "$expected_wt_branch" >/dev/null 2>&1 || true
+                fi
+              else
+                printf '[%s] 提示：普通 worktree remove 未能清理 %s，已保留现场。\n' \
+                  "$("$DATE_BIN" '+%F %T')" "$dev_wt" >&2
+              fi
+            else
+              printf '[%s] 提示：Issue #%s 的开发 worktree 与交接记录不一致或存在未提交改动，已保留 %s。\n' \
+                "$("$DATE_BIN" '+%F %T')" "$issue_num" "$dev_wt" >&2
+            fi
+          ) 9>"$REPO_GIT_LOCK" || true
+        fi
+      fi
+
+      "$RM_BIN" -- "$pending_file" || exit 1
+      end_ts="$("$DATE_BIN" '+%F %T')"
+      printf '\n============================================================\n'
+      printf '[%s] [DONE] ISSUE #%s Codex E2E 验收完成 (本周期第 %d/%d 轮, 累计第 %d/%d 轮, 耗时 %ds)\n' \
+        "$end_ts" "$pr_num" "$cycle_round" "$MAX_E2E_ROUNDS" "$round" "$MAX_TOTAL_E2E_ROUNDS" "$elapsed"
+      printf '  E2E 结论 : %s -> %s%s\n' "$verdict" "$LABEL_PREFIX" "$final_state"
+      printf '  证据目录 : %s\n' "$artifacts_dir"
+      [[ -n "$evidence_url" ]] && printf '  远端归档 : %s\n' "$evidence_url"
+      printf '============================================================\n\n'
+      printf '[%s] [codex-e2e] ISSUE #%s (Issue #%s, r%d) -> %s (%s%s, %ds) %s\n' \
+        "$end_ts" "$pr_num" "${issue_num:-?}" "$round" "$verdict" "$LABEL_PREFIX" "$final_state" "$elapsed" "${evidence_url:-$artifacts_dir}" >> "$ACTIVITY_LOG"
+    ) 8>"$dev_lock_file"
+    return $?
   fi
 
   # 2. 写回 PR E2E 评论
