@@ -934,6 +934,8 @@ grep -Fq '重复/低价值测试膨胀' "$fixture/last-prompt" || fail 'Review �
 grep -Fq '禁止以“未见明确超限批准”为由反复退回 Dev 逐行压缩' "$fixture/last-prompt" || fail 'Review 提示词缺少仅缺超限批准时转人工裁决约束'
 grep -Fq '先做数据模型可行性自检' "$fixture/last-prompt" || fail 'Review 提示词缺少数据模型可行性自检规则'
 grep -Fq '多步人为草稿/状态折返序列' "$fixture/last-prompt" || fail 'Review 提示词缺少高轮次多步人为折返序列收敛约束'
+grep -Fq '同类根因横向一次扫全' "$fixture/last-prompt" || fail 'Review 提示词缺少首轮同类根因一次扫全规则'
+grep -Fq '复审非严重测试重复不单独阻塞' "$fixture/last-prompt" || fail 'Review 提示词缺少复审非严重测试重复不单独阻塞规则'
 
 # 10. Final Gate 合并成功后按终审研判 + 宿主机硬门禁为已解除依赖的既有 Open Issue 添加 agy:todo
 cp "$fixture/original-comment" "$fixture/review-comment"

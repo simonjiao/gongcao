@@ -1438,6 +1438,10 @@ run_dev_loop codex 2
 assert_calls 1 'set-state issue 51 in-review'
 [[ "$(<"$fixture/codex-count")" == "2" ]] || fail '21b 缺证据+超硬上限应合并为 1 次续接（共 2 次），不得串行 3 连跑'
 grep -Fq 'approval_policy="never"' "$fixture/codex-args.log" || fail '21b codex exec/resume 缺少显式 -c approval_policy="never"'
+grep -Fq 'model_reasoning_effort="high"' "$fixture/codex-args.log" || fail '21b changes-requested 返工未默认切换为 high 推理档位'
+if grep -Fq 'model_reasoning_effort="xhigh"' "$fixture/codex-args.log"; then
+  fail '21b changes-requested 返工不应继续沿用首轮 xhigh 推理档位'
+fi
 grep -Fq 'fix-core-check' "$fixture/prompt-2.txt" || fail '21b 合并重试提示词缺少缺失的阻塞证据'
 grep -Fq '单条命令执行记录中同时核对退出码' "$fixture/prompt-1.txt" || fail '21b 首轮提示词缺少通用同命令回归证据输出约束'
 grep -Fq '严禁未授权扩写共享契约（不可判即保守降级或请示）' "$fixture/prompt-1.txt" || fail '21b 首轮提示词缺少禁止未授权扩写共享契约红线'
@@ -1446,6 +1450,26 @@ grep -Fq '硬上限（165 行），至少还需精简 35 行' "$fixture/prompt-2
 grep -Fq '超预算改动复核' "$state_dir/sessions/issue-51/summary.md" || fail '21b 精简后仍超限未携带超预算复核说明送审'
 rm -f "$fixture/changes-issues.json" "$fixture/review-comment.md"
 printf 'complete' > "$fixture/codex-mode"
+
+# 21c. 返工历史会话日志超过 DEV_SESSION_MAX_BYTES 时自动归档并启干净新会话（不续接臃肿 thread）
+mkdir -p "$state_dir/sessions/issue-52"
+printf 'thread-bloated-999\n' > "$state_dir/sessions/issue-52/codex_session_id"
+printf '{"type":"event","payload":"%0160d"}\n' 1 > "$state_dir/sessions/issue-52/codex-events.jsonl"
+printf '[]\n' > "$fixture/issues.json"
+jq -n '[{number:52, title:"超长历史会话自动重置", body:"需求正文-52；生产参考 2000 行", url:"https://example.invalid/issues/52", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
+  > "$fixture/changes-issues.json"
+printf 'complete' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+: > "$fixture/codex-args.log"
+DEV_SESSION_MAX_BYTES=100 run_dev_loop codex 1
+assert_calls 1 'set-state issue 52 in-review'
+archived_events=("$state_dir/sessions/issue-52"/codex-events-*-archived.jsonl)
+[[ -f "${archived_events[0]}" ]] || fail '21c 超大历史会话日志未归档为 codex-events-*-archived.jsonl'
+if grep -Fq 'resume thread-bloated-999' "$fixture/codex-args.log"; then
+  fail '21c 超大历史会话未重置，仍尝试 resume 旧 thread'
+fi
+grep -Fq 'model_reasoning_effort="high"' "$fixture/codex-args.log" || fail '21c 返工重置新会话后未使用 high 推理档位'
+rm -f "$fixture/changes-issues.json"
 
 # Exercise the AirDB Dev handoff through the normal worker entry point.
 export REPO=simonjiao/airdb

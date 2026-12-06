@@ -42,6 +42,7 @@ case "$DEV_ENGINE" in
     TIMEOUT_BIN="$(resolve_bin timeout)"
     DEV_MODEL="${CODEX_MODEL:-gpt-6.2-sol}"
     DEV_EFFORT="${CODEX_REASONING_EFFORT-xhigh}"
+    DEV_REWORK_EFFORT="${CODEX_REWORK_REASONING_EFFORT-${DEV_EFFORT:+high}}"
     DEV_TIMEOUT="${CODEX_DEV_TIMEOUT:-40m}"
     SESSION_ID_FIELD=session_id
     SESSION_ID_LABEL="Session ID"
@@ -100,6 +101,7 @@ HEAD_BIN="$(resolve_bin head)"
 FLOCK_BIN="$(resolve_bin flock)"
 RM_BIN="$(resolve_bin rm)"
 MV_BIN="$(resolve_bin mv)"
+WC_BIN="$(resolve_bin wc)"
 SORT_BIN="$(resolve_bin sort)"
 ENV_BIN="$(resolve_bin env)"
 SHA256SUM_BIN="$(resolve_bin sha256sum)"
@@ -151,6 +153,7 @@ MAX_SHRINK_RETRIES="${MAX_SHRINK_RETRIES:-1}"   # 改动超出参考预算或 QA
 HARD_SIZE_MULTIPLIER_PCT="${HARD_SIZE_MULTIPLIER_PCT:-150}" # Issue 显式预算的硬上限倍率百分比（默认 150=1.5x；0 关闭硬拦）
 MAX_HARD_SHRINK_RETRIES="${MAX_HARD_SHRINK_RETRIES:-1}"     # 超过显式预算硬上限时续接原会话按精确缺口压缩的重试次数上限（仍超则携带理由送审）
 MAX_POLISH_RETRIES="${MAX_POLISH_RETRIES:-1}"               # 单轮开发内后置收尾重试总上限（合并证据补齐/硬精简/软自查，避免串行三连跑；0 不限）
+DEV_SESSION_MAX_BYTES="${DEV_SESSION_MAX_BYTES:-1258291}"   # 跨轮返工时旧事件日志超过此字节数（默认约 1.2MB）自动归档并开新会话防超长 context 拖慢推理；0 关闭
 MAX_WORKTREE_RETRIES="${MAX_WORKTREE_RETRIES:-3}"           # 连续准备 worktree 失败次数上限（达到后带 git 诊断转 blocked，防止 60s 无限空转）
 MAX_QUOTA_RETRIES="${MAX_QUOTA_RETRIES:-6}"     # 触发 429/RESOURCE_EXHAUSTED 配额限流或可重试 API 报错时的自动等待重试次数上限
 QUOTA_RETRY_BUFFER_SEC="${QUOTA_RETRY_BUFFER_SEC:-15}" # 配额重置倒计时额外缓冲秒数
@@ -1394,8 +1397,9 @@ run_codex_attempt() {
     -o "$attempt_result_file"
     -m "$DEV_MODEL"
   )
-  if [[ -n "$DEV_EFFORT" ]]; then
-    args+=(-c "model_reasoning_effort=\"${DEV_EFFORT}\"")
+  local eff="${DEV_ATTEMPT_EFFORT-$DEV_EFFORT}"
+  if [[ -n "$eff" ]]; then
+    args+=(-c "model_reasoning_effort=\"${eff}\"")
   fi
   if [[ -n "$current_session_id" ]]; then
     args+=(resume "$current_session_id")
@@ -2417,7 +2421,20 @@ while true; do
       "$RM_BIN" -f -- "$session_id_file" 2>/dev/null || true
     fi
   elif [[ -s "$session_id_file" ]]; then
-    IFS= read -r existing_session_id < "$session_id_file" || true
+    prev_events_bytes=0
+    if [[ -s "$events_file" ]]; then
+      prev_events_bytes="$("$WC_BIN" -c < "$events_file" 2>/dev/null || printf '0')"
+      prev_events_bytes="${prev_events_bytes//[[:space:]]/}"
+      [[ "$prev_events_bytes" =~ ^[0-9]+$ ]] || prev_events_bytes=0
+    fi
+    if [[ "$DEV_SESSION_MAX_BYTES" =~ ^[0-9]+$ ]] && (( DEV_SESSION_MAX_BYTES > 0 && prev_events_bytes >= DEV_SESSION_MAX_BYTES )); then
+      printf '[%s] 检测到 Issue #%s 历史会话日志过大 (%d >= %d bytes)，自动归档日志并清空旧会话 ID 改用干净新会话以提速。\n' \
+        "$("$DATE_BIN" '+%F %T')" "$number" "$prev_events_bytes" "$DEV_SESSION_MAX_BYTES"
+      "$MV_BIN" -f -- "$events_file" "${log_prefix}events-${run_ts}-archived.jsonl" 2>/dev/null || true
+      "$RM_BIN" -f -- "$session_id_file" 2>/dev/null || true
+    else
+      IFS= read -r existing_session_id < "$session_id_file" || true
+    fi
   fi
 
   # 1. 认领 Issue：将远端状态切为 in-progress 并更新置顶评论
@@ -2626,6 +2643,10 @@ EOF
   max_q_retries=0
   [[ "$MAX_QUOTA_RETRIES" =~ ^[0-9]+$ ]] && max_q_retries="$MAX_QUOTA_RETRIES"
   current_session_id="$existing_session_id"
+  DEV_ATTEMPT_EFFORT="$DEV_EFFORT"
+  if (( picked_from_changes_requested == 1 )) && [[ -n "${DEV_REWORK_EFFORT:-}" ]]; then
+    DEV_ATTEMPT_EFFORT="$DEV_REWORK_EFFORT"
+  fi
   current_prompt="$prompt"
   # 分配位于 Git worktree 与 /tmp 之外的独立可写临时目录，避免沙箱 /tmp/.git 干扰单测（如 mkdtemp/browser-runtime 检查）
   dev_tmpdir="${TMP_ROOT}/dev-issue-${number}-${run_ts}"

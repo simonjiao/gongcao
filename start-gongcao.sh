@@ -169,7 +169,7 @@ case "$ACTION" in
     dev_env_prefix="$env_prefix DEV_CONCURRENCY=$(printf '%q' "$dev_concurrency")"
     [[ -n "${MAX_INFLIGHT_PRS:-}" ]] && dev_env_prefix+=" MAX_INFLIGHT_PRS=$(printf '%q' "$MAX_INFLIGHT_PRS")"
     if [[ "$dev_engine" == "codex" ]]; then
-      for name in CODEX_MODEL CODEX_REASONING_EFFORT CODEX_DEV_TIMEOUT; do
+      for name in CODEX_MODEL CODEX_REASONING_EFFORT CODEX_REWORK_REASONING_EFFORT CODEX_DEV_TIMEOUT DEV_SESSION_MAX_BYTES; do
         if [[ -n "${!name:-}" ]]; then
           dev_env_prefix+=" ${name}=$(printf '%q' "${!name}")"
         fi
