@@ -1509,6 +1509,25 @@ assert_calls 1 'set-state issue 54 in-review'
 [[ "$(<"$fixture/codex-count")" == "2" ]] || fail '21d 敷衍的 SKIP_BUDGET_SHRINK: ok 不得跳过硬预算精简重试'
 printf 'complete' > "$fixture/codex-mode"
 
+# 21e. 项目专属规则目录（projects/<repo_slug>/）在 Dev 阶段仅注入 common.md 与 dev.md（不混入 review.md）
+mkdir -p "$fixture/workflow/projects/example__issue-fixture" "$fixture/home/projects/example__issue-fixture"
+printf 'DEV_COMMON_PROJECT_RULE\n' > "$fixture/workflow/projects/example__issue-fixture/common.md"
+printf 'DEV_STAGE_PROJECT_RULE\n' > "$fixture/workflow/projects/example__issue-fixture/dev.md"
+printf 'DEV_LOCAL_OVERRIDE_RULE\n' > "$fixture/home/projects/example__issue-fixture/dev.md"
+printf 'REVIEW_ONLY_SHOULD_NOT_APPEAR\n' > "$fixture/workflow/projects/example__issue-fixture/review.md"
+set_issue 55 "验证 Dev 注入项目专属规则" "需求正文-55；生产参考 2000 行"
+printf '0\n' > "$fixture/codex-count"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 55 in-review'
+grep -Fq '## 项目专属规则（example__issue-fixture · dev）' "$fixture/prompt-1.txt" || fail '21e Dev 提示词未注入项目专属规则区块'
+grep -Fq 'DEV_COMMON_PROJECT_RULE' "$fixture/prompt-1.txt" || fail '21e Dev 提示词缺少 common.md'
+grep -Fq 'DEV_STAGE_PROJECT_RULE' "$fixture/prompt-1.txt" || fail '21e Dev 提示词缺少 dev.md'
+grep -Fq 'DEV_LOCAL_OVERRIDE_RULE' "$fixture/prompt-1.txt" || fail '21e Dev 提示词缺少本机私有覆写'
+if grep -Fq 'REVIEW_ONLY_SHOULD_NOT_APPEAR' "$fixture/prompt-1.txt"; then
+  fail '21e Dev 提示词不应混入 review.md'
+fi
+rm -rf "$fixture/workflow/projects" "$fixture/home/projects"
+
 # Exercise the AirDB Dev handoff through the normal worker entry point.
 export REPO=simonjiao/airdb
 state_dir="$GONGCAO_HOME/state/simonjiao__airdb"

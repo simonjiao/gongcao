@@ -10,6 +10,7 @@ GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
 source "$SCRIPT_DIR/lib/release-handoff.sh"
 source "$SCRIPT_DIR/lib/diff-metrics.sh"
 source "$SCRIPT_DIR/lib/dev-lite-gate.sh"
+source "$SCRIPT_DIR/lib/project-rules.sh"
 
 # 解析所需命令的绝对路径（包含 linuxbrew 路径以定位 codex）
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
@@ -181,6 +182,11 @@ compute_review_key() {
     local rules_hash
     rules_hash="$("$SHA256SUM_BIN" < "$rules_file")" || return 1
     printf ':plan-%s' "${rules_hash:0:16}"
+  fi
+  local project_rules_hash=""
+  project_rules_hash="$(hash_project_rules review "$REPO_SLUG" "$SHA256SUM_BIN")"
+  if [[ -n "$project_rules_hash" ]]; then
+    printf ':proj-%s' "$project_rules_hash"
   fi
 }
 
@@ -1162,6 +1168,7 @@ EOF
   if [[ -s "$plan_rules_file" ]]; then
     review_plan_rules="$(<"$plan_rules_file")"
   fi
+  project_rules_section="$(render_project_rules_section review "$REPO_SLUG")"
 
   "$CAT_BIN" > "$prompt_file" <<EOF
 你是一名独立、严谨的代码评审者（Independent Reviewer）。请严格依据原始 Issue 要求，评审以下 Pull Request 的实际代码变更。
@@ -1180,7 +1187,7 @@ ${pr_body:-"(empty)"}
 ${issue_section}${e2e_handoff_section}${final_gate_e2e_section}${e2e_baseline_section}${prev_review_section}${blocker_history_section}${rereview_delta_section}
 
 ${lite_review_section}
-${review_plan_rules}
+${review_plan_rules}${project_rules_section}
 
 ## 变更规模与测试/QA 复核信号（宿主机实测）
 ${review_metrics_md}

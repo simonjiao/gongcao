@@ -8,6 +8,7 @@ GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
 source "$SCRIPT_DIR/lib/release-handoff.sh"
 source "$SCRIPT_DIR/lib/diff-metrics.sh"
 source "$SCRIPT_DIR/lib/dev-lite-gate.sh"
+source "$SCRIPT_DIR/lib/project-rules.sh"
 GONGCAO_HOME="${GONGCAO_HOME:-${HOME}/.gongcao}"
 
 # 解析所需命令的绝对路径（一律全路径调用）
@@ -2593,10 +2594,11 @@ EOF
 )"
   fi
 
+  project_rules_section="$(render_project_rules_section dev "$REPO_SLUG")"
   if (( picked_from_changes_requested == 1 )) && [[ -n "${merge_conflict_section}${session_handoff_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}" ]]; then
-    issue_and_feedback_block=$'\n\n'"### 关联 Issue 原始要求"$'\n'"${body}${merge_conflict_section}${session_handoff_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}"
+    issue_and_feedback_block=$'\n\n'"### 关联 Issue 原始要求"$'\n'"${body}${merge_conflict_section}${session_handoff_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}${project_rules_section}"
   else
-    issue_and_feedback_block=$'\n\n'"### Issue 内容"$'\n'"${body}${merge_conflict_section}${session_handoff_section}${review_feedback_section}"
+    issue_and_feedback_block=$'\n\n'"### Issue 内容"$'\n'"${body}${merge_conflict_section}${session_handoff_section}${review_feedback_section}${project_rules_section}"
   fi
 
   qa_handoff_rule='**目标 QA 环境的预检和实测都交给独立 E2E。** 若沙箱缺少仅在 QA 环境使用的浏览器、窗口管理器、引擎或权限，用本地测试核对入口及分支，记录目标环境的启动参数、命令和预期结果。代码修复与本地检查完成后返回 `completed`，仅缺这些实机结果无需标记 `blocked`，也不得将替身测试写成实机通过。'

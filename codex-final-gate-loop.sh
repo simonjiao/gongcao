@@ -12,6 +12,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_SOURCE[0]%/*}" || printf '.')" && pwd)"
 GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
 source "$SCRIPT_DIR/lib/release-handoff.sh"
+source "$SCRIPT_DIR/lib/project-rules.sh"
 
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
 resolve_bin() {
@@ -1781,6 +1782,7 @@ EOF
     mt_base_commits_section=$'\n'"- 目标分支 \`origin/${base_branch}\` 自公共祖先以来的新提交（最多 15 条）:"$'\n''```text'$'\n'"${mt_base_commits}"$'\n''```'
   fi
 
+  project_rules_section="$(render_project_rules_section final-gate "$REPO_SLUG")"
   "$CAT_BIN" > "$prompt_file" <<EOF
 你是本流水线的**终审合入门禁官（Final Gate / Release Reviewer）**。本 PR 通过 \`${e2e_entry_mode_desc}\` 进入终审，请你从发布合入角度，对 **原始 Issue、最终代码、远端 QA 证据/免测依据、CI 状态与 PR 信息** 做最后一次全面对账，决定是否满足合入要求，并生成最终规范化的 PR 标题、PR 正文与 Issue 收口说明。
 
@@ -1818,7 +1820,7 @@ ${mt_pr_commits:-"(空)"}
 ${mt_base_commits_section}
 
 ## 关联 Issue 要求
-${issue_section}
+${issue_section}${project_rules_section}
 
 ## 当前仓库已有 Open Issues（含标签与正文摘要，用于后续追踪去重及合并后依赖解除入队研判）
 ${open_issues_md}

@@ -13,6 +13,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_SOURCE[0]%/*}" || printf '.')" && pwd)"
 GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
 source "$SCRIPT_DIR/lib/release-handoff.sh"
+source "$SCRIPT_DIR/lib/project-rules.sh"
 
 # 解析所需命令的绝对路径（包含 linuxbrew 路径以定位 codex）
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
@@ -1716,6 +1717,7 @@ EOF
     env_file_content="$("$CAT_BIN" "$E2E_ENV_FILE")"
     env_file_section=$'\n\n'"## 外部 E2E 环境说明（来自 ${E2E_ENV_FILE}）"$'\n'"${env_file_content}"
   fi
+  project_rules_section="$(render_project_rules_section e2e "$REPO_SLUG")"
 
   failure_history_file="${e2e_dir}/e2e-failure-history.jsonl"
   failure_history_section=""
@@ -1819,7 +1821,7 @@ EOF
 ${pr_body:-"(empty)"}
 
 ## 关联 Issue 要求
-${issue_section}${env_file_section}${required_checks_section}${preflight_section}${prepare_section}${failure_history_section}${prev_e2e_section}${owner_notes_section}
+${issue_section}${project_rules_section}${env_file_section}${required_checks_section}${preflight_section}${prepare_section}${failure_history_section}${prev_e2e_section}${owner_notes_section}
 
 ## PR 变更文件摘要（按需查源码，省略全量 diff 摘录）
 \`\`\`text

@@ -1,0 +1,5 @@
+- **验收工具优先复用**：执行前先核对 `qa/README.md`（发行包场景再查 `qa/dind/README.md`），优先复用 `qa/env.sh`、`qa/dind/run.py`、`qa/ci/run.sh`、现有 Playwright 与 `qa/summarize-acceptance.py`，不重复搭建环境、浏览器驱动、汇总或清理脚本。
+- **浏览器 E2E 强制原生可见 Windows Edge Guest**：复用 `qa/browser-runtime.cjs` 固定 `channel: msedge`、`headless: false`、`--guest`；连接既有 CDP 时须核实 owner/profile、实际浏览器 PID、Guest 进程及可见窗口，不可回退 headless / Linux Chromium 或以 mock/API 替代页面验收。
+- **主流程真实页面交互**：创建、选择、编辑、保存、运行、切换、上传等主流程必须经真实鼠标键盘操作完成；API/DB 仅用于 fixture 准备清理、难等待边界构造与最终后端状态核验。
+- **安全边界与进程清理**：仅清理本次自有进程、PowerShell 窗口、profile、容器与网络；不批量结束 PowerShell，不触碰共享/生产部署或未知归属 Run/Claim，不执行 `docker prune`。
+- **SSH / Windows 命令约定**：远端测试机 SSH/SCP/SFTP/rsync 直连，不改走代理包装；Windows 命令优先 `pwsh.exe`，不可用时回退 PowerShell 5.1 并说明原因。

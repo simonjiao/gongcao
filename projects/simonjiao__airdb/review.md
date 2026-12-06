@@ -1,0 +1,4 @@
+- **QA Edge 强制 Guest 合规**：维护中的 QA 驱动须通过 `qa/browser-runtime.cjs` 启动/连接，frontend E2E 从 `tests/helpers/edge`（或其 `metadata` 转出）导入 `test`；新增或修改浏览器脚本须通过 `node qa/check-browser-entrypoints.cjs`，保持原生 Windows、可见窗口、`--guest` 与 owner/profile 校验不可覆盖。
+- **真实交互与测试层级**：用户可见主流程验收须由真实页面交互完成，禁止用 `page.request` / 直接 API / mock 替代本应由页面完成的创建、编辑、保存、运行、切换等操作；API/DB 仅用于夹具准备、难等待边界构造与最终状态核验。
+- **Test Finalization（测试资产最终态）**：合入前确认长期测试、fixture、测试环境变量按产品能力或长期契约命名，不残留 Issue/PR 编号或 review 过程命名（如 `issue53.spec.ts`、`ISSUE53_*`），不把临时截图或调试脚本带入产品分支。
+- **严禁弱化有效覆盖**：禁止通过删除、skip 或放宽既有有效断言来换取通过；变更规模与测试覆盖按「验证目标 → 已有入口 → 尚缺覆盖 → REUSE/EXTEND/NEW」核验。

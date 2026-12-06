@@ -1609,4 +1609,48 @@ if grep -Fq '自动化 E2E 评论' "$fixture/last-prompt"; then
   fail 'E2E 提示词错误重复注入了自动化标记评论'
 fi
 
+# 15. 项目专属规则目录（projects/<repo_slug>/）按阶段精准注入 + 本机私有覆写叠加 + 规则变更刷新评审去重键
+mkdir -p "$fixture/workflow/projects/example__fixture" "$fixture/home/projects/example__fixture"
+printf 'PROJECT_COMMON_INVARIANT\n' > "$fixture/workflow/projects/example__fixture/common.md"
+printf 'PROJECT_REVIEW_RULE_V1\n' > "$fixture/workflow/projects/example__fixture/review.md"
+printf 'PROJECT_REVIEW_LOCAL_OVERRIDE\n' > "$fixture/home/projects/example__fixture/review.md"
+printf 'PROJECT_E2E_ONLY_RULE\n' > "$fixture/workflow/projects/example__fixture/e2e.md"
+printf 'PROJECT_FINAL_GATE_ONLY_RULE\n' > "$fixture/workflow/projects/example__fixture/final-gate.md"
+
+proj_rev="$fixture/reviews-project-rules"
+cp "$fixture/approve.json" "$fixture/verdict.json"
+set_pr_body "Closes #42 project rules check"
+before_proj_rev="$(grep -Fxc -- 'codex-review' "$fixture/calls" || true)"
+REVIEWS_ROOT="$proj_rev" run_loop review
+assert_calls "$((before_proj_rev + 1))" codex-review
+grep -Fq '## 项目专属规则（example__fixture · review）' "$fixture/last-prompt" || fail '15 Review 提示词未注入项目专属规则区块'
+grep -Fq 'PROJECT_COMMON_INVARIANT' "$fixture/last-prompt" || fail '15 Review 提示词缺少 common.md'
+grep -Fq 'PROJECT_REVIEW_RULE_V1' "$fixture/last-prompt" || fail '15 Review 提示词缺少 review.md'
+grep -Fq 'PROJECT_REVIEW_LOCAL_OVERRIDE' "$fixture/last-prompt" || fail '15 Review 提示词缺少本机私有覆写'
+if grep -Fq 'PROJECT_E2E_ONLY_RULE' "$fixture/last-prompt" || grep -Fq 'PROJECT_FINAL_GATE_ONLY_RULE' "$fixture/last-prompt"; then
+  fail '15 Review 提示词不应混入 e2e/final-gate 阶段规则'
+fi
+# 修改 review.md 应刷新评审去重键，使同 SHA+同 PR 正文可触发重新评审
+printf 'PROJECT_REVIEW_RULE_V2\n' > "$fixture/workflow/projects/example__fixture/review.md"
+REVIEWS_ROOT="$proj_rev" run_loop review
+assert_calls "$((before_proj_rev + 2))" codex-review
+grep -Fq 'PROJECT_REVIEW_RULE_V2' "$fixture/last-prompt" || fail '15 review.md 更新后未触发重审并注入新规则'
+
+E2E_ROOT="$fixture/e2e-project-rules" run_loop e2e 1
+grep -Fq '## 项目专属规则（example__fixture · e2e）' "$fixture/last-prompt" || fail '15 E2E 提示词未注入项目专属规则'
+grep -Fq 'PROJECT_COMMON_INVARIANT' "$fixture/last-prompt" || fail '15 E2E 提示词缺少 common.md'
+grep -Fq 'PROJECT_E2E_ONLY_RULE' "$fixture/last-prompt" || fail '15 E2E 提示词缺少 e2e.md'
+if grep -Fq 'PROJECT_REVIEW_RULE_V2' "$fixture/last-prompt"; then
+  fail '15 E2E 提示词不应混入 review 阶段规则'
+fi
+
+AUTO_MERGE=0 FINAL_ROOT="$fixture/final-project-rules" run_loop final-gate
+grep -Fq '## 项目专属规则（example__fixture · final-gate）' "$fixture/last-prompt" || fail '15 Final Gate 提示词未注入项目专属规则'
+grep -Fq 'PROJECT_COMMON_INVARIANT' "$fixture/last-prompt" || fail '15 Final Gate 提示词缺少 common.md'
+grep -Fq 'PROJECT_FINAL_GATE_ONLY_RULE' "$fixture/last-prompt" || fail '15 Final Gate 提示词缺少 final-gate.md'
+if grep -Fq 'PROJECT_E2E_ONLY_RULE' "$fixture/last-prompt"; then
+  fail '15 Final Gate 提示词不应混入 e2e 阶段规则'
+fi
+rm -rf "$fixture/workflow/projects" "$fixture/home/projects"
+
 printf 'workflow convergence tests passed\n'
