@@ -986,6 +986,7 @@ assert_calls 0 'set-state issue 50 todo'
 assert_calls 0 'set-state issue 58 todo'
 grep -Fq '前置依赖：#42' "$fixture/last-prompt" || fail 'Final Gate 提示词未注入 Open Issues 正文摘要'
 grep -Fq 'queue_next_issues' "$fixture/last-prompt" || fail 'Final Gate 提示词缺少 queue_next_issues 研判准则'
+grep -Fq '长期 QA 预算：X–Y 行' "$fixture/last-prompt" || fail 'Final Gate 提示词缺少 follow_up_issues 标准三项预算格式要求'
 
 # 10b. AUTO_QUEUE_NEXT_ISSUES=0 时即使合并成功也不自动入队
 AUTO_MERGE=1 AUTO_QUEUE_NEXT_ISSUES=0 FINAL_ROOT="$fixture/final-queue-disabled" run_loop final-gate
