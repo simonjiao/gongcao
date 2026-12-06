@@ -302,6 +302,16 @@ case "$mode" in
       printf '{"status":"completed","summary":"象征性减了2行","blocked_reason":"","commit_message":"test: still oversized","branch_name":"","blocker_resolutions":[],"verification_matrix":[{"target":"功能覆盖","existing_entry":"tests/oversized.test.ts","gap":"缺边界测试","action":"NEW","rationale":"覆盖边界"}],"size_justification":"仍然保留 198 行测试。","e2e_regression_guard":""}\n' > "$out_file"
     fi
     ;;
+  evidence-and-hard-size)
+    mkdir -p tests
+    if (( count == 1 )); then
+      seq 1 200 | sed 's/^/test_case_/' > tests/oversized.test.ts
+      printf '{"status":"completed","summary":"初版修完但漏交阻塞证据且超硬上限","blocked_reason":"","commit_message":"fix: missing evidence and oversized","branch_name":"feat/merged-polish","blocker_resolutions":[],"verification_matrix":[{"target":"边界覆盖","existing_entry":"tests/oversized.test.ts","gap":"缺边界","action":"NEW","rationale":"覆盖边界"}],"size_justification":"写了 200 行测试。","e2e_regression_guard":""}\n' > "$out_file"
+    else
+      seq 1 198 | sed 's/^/test_case_/' > tests/oversized.test.ts
+      printf '{"status":"completed","summary":"一次续接同时补齐证据并说明保留测试依据","blocked_reason":"","commit_message":"fix: evidence and size note","branch_name":"feat/merged-polish","blocker_resolutions":[{"id":"fix-core-check","precondition_covered":"覆盖核心边界","test_or_check":"vitest oversized","result":"passed"}],"verification_matrix":[{"target":"边界覆盖","existing_entry":"tests/oversized.test.ts","gap":"缺边界","action":"NEW","rationale":"覆盖边界"}],"size_justification":"合并重试后保留 198 行必要回归测试。","e2e_regression_guard":""}\n' > "$out_file"
+    fi
+    ;;
   *)
     printf 'Unknown mode: %s\n' "$mode" >&2
     exit 99
@@ -1412,6 +1422,27 @@ assert_calls 1 'set-state issue 41 blocked'
 grep -Fq '宿主机连续 2 次准备独立 worktree 失败' "$state_dir/sessions/issue-41/blocked.md" || fail '21 blocked.md 缺少连续 worktree 失败说明'
 grep -Fq 'already used by worktree' "$state_dir/sessions/issue-41/blocked.md" || fail '21 blocked.md 缺少 git 原始错误诊断'
 git -C "$fixture/repo" worktree remove --force "$fixture/occupied-wt" >/dev/null 2>&1 || true
+
+# 21b. 缺阻塞证据与超 150% 硬规模上限同时命中时合并为 1 次续接（不串行 try1->try2->try3），且 exec/resume 显式传 approval_policy="never"
+printf '[]\n' > "$fixture/issues.json"
+jq -n '[{number:51, title:"合并证据与硬规模单次重试", body:"需求正文-51；生产参考 200 行，必要测试 110 行。", url:"https://example.invalid/issues/51", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
+  > "$fixture/changes-issues.json"
+cat > "$fixture/review-comment.md" <<'EOF'
+### Codex 独立评审报告
+<!-- codex-review-meta:{"head_sha":"abc123","verdict":"request_changes","blocking_issues":[{"id":"fix-core-check","severity":"major","location":"src/app.py:10","verification":"核验核心边界"}]} -->
+EOF
+printf 'evidence-and-hard-size' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+: > "$fixture/codex-args.log"
+run_dev_loop codex 2
+assert_calls 1 'set-state issue 51 in-review'
+[[ "$(<"$fixture/codex-count")" == "2" ]] || fail '21b 缺证据+超硬上限应合并为 1 次续接（共 2 次），不得串行 3 连跑'
+grep -Fq 'approval_policy="never"' "$fixture/codex-args.log" || fail '21b codex exec/resume 缺少显式 -c approval_policy="never"'
+grep -Fq 'fix-core-check' "$fixture/prompt-2.txt" || fail '21b 合并重试提示词缺少缺失的阻塞证据'
+grep -Fq '硬上限（165 行），至少还需精简 35 行' "$fixture/prompt-2.txt" || fail '21b 合并重试提示词未同步告知硬规模缺口'
+grep -Fq '超预算改动复核' "$state_dir/sessions/issue-51/summary.md" || fail '21b 精简后仍超限未携带超预算复核说明送审'
+rm -f "$fixture/changes-issues.json" "$fixture/review-comment.md"
+printf 'complete' > "$fixture/codex-mode"
 
 # Exercise the AirDB Dev handoff through the normal worker entry point.
 export REPO=simonjiao/airdb
