@@ -822,6 +822,94 @@ set_pr_body 'Closes #42 R5 同一提交无新进展'
 MAX_TOTAL_REVIEW_ROUNDS=2 REVIEWS_ROOT="$stall_rev" run_loop review
 assert_calls "$((before_prog_blk + 2))" 'set-state pr 7 blocked'
 
+# 8c. 跨阻塞停滞不被另一项关闭掩盖：A 连续同条件失败达到上限，即使 B 关闭也必须 blocked
+cross_stall_rev="$fixture/reviews-cross-stall"
+before_cs_cr="$(grep -Fxc -- 'set-state pr 7 changes-requested' "$fixture/calls" || true)"
+before_cs_blk="$(grep -Fxc -- 'set-state pr 7 blocked' "$fixture/calls" || true)"
+jq -n --arg base "$MOCK_SHA" '{
+  verdict:"request_changes", summary:"双阻塞首轮", e2e_decision:"run_e2e", e2e_decision_reason:"",
+  e2e_checks:[], requires_human_decision:false, requirements_coverage:[], non_blocking_notes:[],
+  blocking_issues:[
+    {id:"budget-cap", severity:"major", location:"t.ts:1", description:"超限", suggestion:"收拢", verification:"<=180", stage:"acceptance", failure_key:"over-limit", regression_base:""},
+    {id:"side-bug", severity:"major", location:"a.ts:1", description:"分支错", suggestion:"修", verification:"输入 A -> B", stage:"behavior", failure_key:"wrong-branch", regression_base:$base}
+  ]
+}' > "$fixture/verdict.json"
+set_pr_body 'Closes #42 跨阻塞停滞 R1'
+REVIEWS_ROOT="$cross_stall_rev" run_loop review
+assert_calls "$((before_cs_cr + 1))" 'set-state pr 7 changes-requested'
+jq --arg sha "$prior_sha" '.head_sha=$sha' "$cross_stall_rev/pr-7/meta.json" > "$cross_stall_rev/pr-7/meta.json.tmp" && mv "$cross_stall_rev/pr-7/meta.json.tmp" "$cross_stall_rev/pr-7/meta.json"
+jq -n '{
+  verdict:"request_changes", summary:"关闭 side-bug，budget-cap 仍同条件失败", e2e_decision:"run_e2e", e2e_decision_reason:"",
+  e2e_checks:[], requires_human_decision:false, requirements_coverage:[], non_blocking_notes:[],
+  previous_blocker_dispositions:[
+    {id:"side-bug", status:"closed", evidence:"回归用例通过", old_output:"fail", candidate_output:"pass"},
+    {id:"budget-cap", status:"open", evidence:"仍超限", old_output:"522", candidate_output:"522"}
+  ],
+  blocking_issues:[
+    {id:"budget-cap", severity:"major", location:"t.ts:1", description:"超限", suggestion:"收拢", verification:"<=180", stage:"acceptance", failure_key:"over-limit", regression_base:""}
+  ]
+}' > "$fixture/verdict.json"
+set_pr_body 'Closes #42 跨阻塞停滞 R2'
+MAX_STALLED_REVIEW_ROUNDS=2 REVIEWS_ROOT="$cross_stall_rev" run_loop review
+assert_calls "$((before_cs_blk + 1))" 'set-state pr 7 blocked'
+grep -Fq 'budget-cap/acceptance/over-limit' "$fixture/review-comment" || fail '另一阻塞关闭掩盖了已停滞阻塞的熔断'
+
+# 8d. 同一阻塞 ID 即使每轮宣称 progressed，连续未关闭达到 MAX_OPEN_BLOCKER_ROUNDS 也必须硬停 blocked
+persist_rev="$fixture/reviews-persist-blocker"
+before_pb_cr="$(grep -Fxc -- 'set-state pr 7 changes-requested' "$fixture/calls" || true)"
+before_pb_blk="$(grep -Fxc -- 'set-state pr 7 blocked' "$fixture/calls" || true)"
+jq -n '{
+  verdict:"request_changes", summary:"持久阻塞 R1", e2e_decision:"run_e2e", e2e_decision_reason:"",
+  e2e_checks:[], requires_human_decision:false, requirements_coverage:[], non_blocking_notes:[],
+  blocking_issues:[{id:"budget-cap", severity:"major", location:"t.ts:1", description:"超限", suggestion:"收拢", verification:"<=180", stage:"acceptance", failure_key:"over-limit", regression_base:""}]
+}' > "$fixture/verdict.json"
+set_pr_body 'Closes #42 持久阻塞 R1'
+MAX_OPEN_BLOCKER_ROUNDS=3 REVIEWS_ROOT="$persist_rev" run_loop review
+assert_calls "$((before_pb_cr + 1))" 'set-state pr 7 changes-requested'
+for step in 2 3; do
+  jq --arg sha "$prior_sha" '.head_sha=$sha' "$persist_rev/pr-7/meta.json" > "$persist_rev/pr-7/meta.json.tmp" && mv "$persist_rev/pr-7/meta.json.tmp" "$persist_rev/pr-7/meta.json"
+  jq -n --arg old "$((530 - step))" --arg cur "$((526 - step))" '{
+    verdict:"request_changes", summary:"每轮微调 4 行仍超限", e2e_decision:"run_e2e", e2e_decision_reason:"",
+    e2e_checks:[], requires_human_decision:false, requirements_coverage:[], non_blocking_notes:[],
+    previous_blocker_dispositions:[{id:"budget-cap", status:"progressed", evidence:"减少 4 行", old_output:$old, candidate_output:$cur}],
+    blocking_issues:[{id:"budget-cap", severity:"major", location:"t.ts:1", description:"超限", suggestion:"收拢", verification:"<=180", stage:"acceptance", failure_key:"over-limit", regression_base:""}]
+  }' > "$fixture/verdict.json"
+  set_pr_body "Closes #42 持久阻塞 R${step}"
+  MAX_OPEN_BLOCKER_ROUNDS=3 REVIEWS_ROOT="$persist_rev" run_loop review
+done
+assert_calls "$((before_pb_cr + 2))" 'set-state pr 7 changes-requested'
+assert_calls "$((before_pb_blk + 1))" 'set-state pr 7 blocked'
+grep -Fq '同一阻塞项连续多轮未关闭（budget-cap（连续 3 轮）' "$fixture/review-comment" || fail '持久阻塞连续未关闭达到硬上限后未暂停'
+
+# 8e. 即使每轮都关闭旧阻塞并提出新阻塞，达到 MAX_HARD_REVIEW_ROUNDS 绝对上限也必须暂停 blocked
+hard_cap_rev="$fixture/reviews-hard-cap"
+before_hc_cr="$(grep -Fxc -- 'set-state pr 7 changes-requested' "$fixture/calls" || true)"
+before_hc_blk="$(grep -Fxc -- 'set-state pr 7 blocked' "$fixture/calls" || true)"
+jq -n '{
+  verdict:"request_changes", summary:"新阻塞 b1", e2e_decision:"run_e2e", e2e_decision_reason:"",
+  e2e_checks:[], requires_human_decision:false, requirements_coverage:[], non_blocking_notes:[],
+  blocking_issues:[{id:"b1", severity:"major", location:"a.ts:1", description:"b1", suggestion:"fix", verification:"ok"}]
+}' > "$fixture/verdict.json"
+set_pr_body 'Closes #42 硬上限 R1'
+MAX_TOTAL_REVIEW_ROUNDS=2 MAX_HARD_REVIEW_ROUNDS=3 REVIEWS_ROOT="$hard_cap_rev" run_loop review
+assert_calls "$((before_hc_cr + 1))" 'set-state pr 7 changes-requested'
+for step in 2 3; do
+  prev_id="b$((step - 1))"
+  curr_id="b${step}"
+  jq --arg sha "$prior_sha" '.head_sha=$sha' "$hard_cap_rev/pr-7/meta.json" > "$hard_cap_rev/pr-7/meta.json.tmp" && mv "$hard_cap_rev/pr-7/meta.json.tmp" "$hard_cap_rev/pr-7/meta.json"
+  jq -n --arg pid "$prev_id" --arg cid "$curr_id" '{
+    verdict:"request_changes", summary:("关闭 " + $pid + "，新增 " + $cid), e2e_decision:"run_e2e", e2e_decision_reason:"",
+    e2e_checks:[], requires_human_decision:false, requirements_coverage:[], non_blocking_notes:[],
+    previous_blocker_dispositions:[{id:$pid, status:"closed", evidence:"已修", old_output:"fail", candidate_output:"pass"}],
+    blocking_issues:[{id:$cid, severity:"major", location:"a.ts:1", description:$cid, suggestion:"fix", verification:"ok"}]
+  }' > "$fixture/verdict.json"
+  set_pr_body "Closes #42 硬上限 R${step}"
+  MAX_TOTAL_REVIEW_ROUNDS=2 MAX_HARD_REVIEW_ROUNDS=3 REVIEWS_ROOT="$hard_cap_rev" run_loop review
+done
+assert_calls "$((before_hc_cr + 2))" 'set-state pr 7 changes-requested'
+assert_calls "$((before_hc_blk + 1))" 'set-state pr 7 blocked'
+grep -Fq '绝对最大总评审轮次硬上限（累计 3 / 3 轮）' "$fixture/review-comment" || fail '达到绝对最大总评审轮次硬上限后未暂停'
+
 # 9. Review 提示词注入宿主机实测变更规模与测试/QA 复核信号，并包含重复测试/通用 QA 底座双向规则
 mkdir -p "$fixture/repo/frontend/src" "$fixture/repo/qa"
 seq 1 90 | sed 's/^/t_/' > "$fixture/repo/frontend/src/demo.test.ts"
@@ -843,6 +931,7 @@ grep -Fq '超出 Issue 估算上限 75 行' "$fixture/last-prompt" || fail 'Revi
 grep -Fq 'qa/browser-runtime.cjs' "$fixture/last-prompt" || fail 'Review 提示词未标出通用 QA 运行时改动'
 grep -Fq '不得在功能 PR 复审中追加跨单通用 QA 底座需求作为阻塞项' "$fixture/last-prompt" || fail 'Review 提示词缺少不追加通用 QA 底座需求的双向约束'
 grep -Fq '重复/低价值测试膨胀' "$fixture/last-prompt" || fail 'Review 提示词缺少重复测试膨胀阻塞准则'
+grep -Fq '禁止以“未见明确超限批准”为由反复退回 Dev 逐行压缩' "$fixture/last-prompt" || fail 'Review 提示词缺少仅缺超限批准时转人工裁决约束'
 
 # 10. Final Gate 合并成功后按终审研判 + 宿主机硬门禁为已解除依赖的既有 Open Issue 添加 agy:todo
 cp "$fixture/original-comment" "$fixture/review-comment"

@@ -71,7 +71,9 @@ CODEX_SANDBOX="${CODEX_SANDBOX:-read-only}"
 CODEX_TIMEOUT="${CODEX_TIMEOUT:-15m}"    # 单次 codex 评审超时上限，防止进程卡死
 MAX_DIFF_BYTES="${MAX_DIFF_BYTES:-60000}" # 嵌入 prompt 的 diff 最大字节数（超长截断，Codex 可在 worktree 中查完整 diff）
 MAX_STALLED_REVIEW_ROUNDS="${MAX_STALLED_REVIEW_ROUNDS:-2}" # 同一条件和原因连续实测失败的轮数上限
+MAX_OPEN_BLOCKER_ROUNDS="${MAX_OPEN_BLOCKER_ROUNDS:-5}" # 同一阻塞 ID 连续多轮未关闭的硬上限（即使每轮宣称有进展；0 关闭）
 MAX_TOTAL_REVIEW_ROUNDS="${MAX_TOTAL_REVIEW_ROUNDS:-8}" # 累计达到此轮数后，仅有已核验进展的返工可继续
+MAX_HARD_REVIEW_ROUNDS="${MAX_HARD_REVIEW_ROUNDS:-$((MAX_TOTAL_REVIEW_ROUNDS + 4))}" # 单 PR 绝对总评审轮次硬上限（达到后无论进展如何均暂停交人工；0 关闭）
 AUTO_REQUEUE_ISSUE="${AUTO_REQUEUE_ISSUE:-1}" # 评审不通过时是否同步将关联 Issue 切为 changes-requested（触发 agy 自动修复）
 INIT_LABELS="${INIT_LABELS:-1}"
 PR_LIMIT="${PR_LIMIT:-20}"
@@ -144,8 +146,8 @@ printf '  Codex 配置 : %s\n' "$CODEX_PROFILE_DIR"
 printf '  工作主目录 : %s\n' "$GONGCAO_HOME"
 printf '  主仓库目录 : %s\n' "$REPO_ROOT"
 printf '  评审档案根 : %s\n' "$REVIEWS_ROOT"
-printf '  监听标签   : %s (MAX_STALLED_REVIEW_ROUNDS=%s, MAX_TOTAL_REVIEW_ROUNDS=%s, ALLOW_SKIP_E2E=%s, AUTO_REQUEUE_ISSUE=%s, DRY_RUN=%s)\n' \
-  "$REVIEW_LABEL" "$MAX_STALLED_REVIEW_ROUNDS" "$MAX_TOTAL_REVIEW_ROUNDS" "$ALLOW_SKIP_E2E" "$AUTO_REQUEUE_ISSUE" "$DRY_RUN"
+printf '  监听标签   : %s (MAX_STALLED_REVIEW_ROUNDS=%s, MAX_OPEN_BLOCKER_ROUNDS=%s, MAX_TOTAL_REVIEW_ROUNDS=%s, MAX_HARD_REVIEW_ROUNDS=%s, ALLOW_SKIP_E2E=%s, AUTO_REQUEUE_ISSUE=%s, DRY_RUN=%s)\n' \
+  "$REVIEW_LABEL" "$MAX_STALLED_REVIEW_ROUNDS" "$MAX_OPEN_BLOCKER_ROUNDS" "$MAX_TOTAL_REVIEW_ROUNDS" "$MAX_HARD_REVIEW_ROUNDS" "$ALLOW_SKIP_E2E" "$AUTO_REQUEUE_ISSUE" "$DRY_RUN"
 
 LABELS_READY=0
 if [[ "$INIT_LABELS" == "1" ]]; then
@@ -1169,7 +1171,7 @@ EOF
 - 标题: ${pr_title}
 - 分支: \`${head_branch}\` -> \`${base_branch}\`
 - 最新 Commit: \`${head_sha}\`
-- 评审轮次: 本周期第 ${cycle_round} 轮（累计第 ${current_round} / ${MAX_TOTAL_REVIEW_ROUNDS} 轮，同条件连续失败 ${prev_stalled_rounds} / ${MAX_STALLED_REVIEW_ROUNDS} 轮）
+- 评审轮次: 本周期第 ${cycle_round} 轮（累计第 ${current_round} / ${MAX_TOTAL_REVIEW_ROUNDS} 轮，绝对硬上限 ${MAX_HARD_REVIEW_ROUNDS} 轮；同条件连续失败 ${prev_stalled_rounds} / ${MAX_STALLED_REVIEW_ROUNDS} 轮，单阻塞连开上限 ${MAX_OPEN_BLOCKER_ROUNDS} 轮）
 
 ### PR 描述
 ${pr_body:-"(empty)"}
@@ -1204,7 +1206,7 @@ ${pr_diff_section}
 1. 当前工作目录是 PR 最新提交（\`${head_sha}\`）的只读检出，请按需阅读完整源文件、调用点与相关单元测试以核实证据，不要轻信 PR 描述中的自我声明。你当前运行在离线 \`read-only\` 沙箱中，网络与 \`gh\` CLI 访问已被有意禁用；所有 GitHub PR/Issue/E2E 快照已由宿主机脚本通过 \`gh-state.sh\` 注入本提示词，**禁止在沙箱内执行 \`gh\` 命令**，也不要在 \`non_blocking_notes\` 中抱怨或记录沙箱禁止 \`gh\` 访问。
 2. 逐项核对原始 Issue 需求是否完整实现，重点检查：正确性、边界条件、方言/兼容性、安全与并发隐患、回归风险、以及是否补充了合理的内部单元测试。
    - 若改动扩展了兼容行为或改变共享模块、持久化数据、状态机等现有契约，请核对 Issue 中的具体要求或已有授权。将当前 PR 引入的未授权扩展列为阻塞项，指出需要收回的改动或待确认的范围。
-   - 修复建议也须遵守相同的授权范围。发现读取或展示口径不一致时，优先建议在读取或展示层处理，并核查是否能保留现有写入、摘要和重放行为。证据无法确认根因时注明证据缺口。若满足 Issue 必须变更持久化或共享契约且缺少授权，输出 \`request_changes\`，将 \`requires_human_decision\` 设为 \`true\`，并在修复建议中写明待授权的契约和影响。其余情况该字段为 \`false\`。
+   - 修复建议也须遵守相同的授权范围。发现读取或展示口径不一致时，优先建议在读取或展示层处理，并核查是否能保留现有写入、摘要和重放行为。证据无法确认根因时注明证据缺口。若满足 Issue 必须变更持久化或共享契约且缺少授权，或某项未关闭阻塞的唯一缺口是需要 Owner/人工明确批准或豁免（例如 Issue 显式设定的硬门限/范围豁免，且当前实现与测试已去重收拢、无法靠 Dev 继续改代码满足），输出 \`request_changes\`，将 \`requires_human_decision\` 设为 \`true\`，并在修复建议中写明待授权的契约、豁免项和影响（严禁在仅缺人工批准时填 \`false\` 退回 Dev 空转）。其余情况该字段为 \`false\`。
 3. **关于 E2E 验证、测试规模与产品验收边界（严禁将产品验收扩散到 QA 自身可靠性）**：本工作流明确约定开发阶段仅做内部验证（构建/类型检查/单元测试），**不要因为“未执行 E2E 测试”而给出 request_changes**；若需提示人工验收点，可写在 \`non_blocking_notes\` 中。若目标仓库维护了可复用 QA/E2E 入口，且本 PR 为新增**长期核心用户主链路**按仓库 \`REUSE / EXTEND\` 规范对既有入口/驱动做了最小扩展（并通过静态/路由/入口守卫检查），视为合理的测试资产沉淀，**不要将其误判为范围蔓延或要求开发期实跑真实 E2E**；但必须严格守住三条红线：
    - **严禁把 QA 脚手架自身可靠性当成产品 PR 阻塞项或 E2E 场景**：功能 PR 的 Review 与 \`e2e_plan\` 只验证产品需求与业务边界；隔离实例的异常兜底销毁由宿主机清理钩子与 \`./qa/env.sh destroy\` 统一负责。**Review 不得在功能 PR 复审中追加跨单通用 QA 底座需求作为阻塞项，也禁止在功能 PR 中要求新增 QA 故障注入探针（如 \`fail-before-guest\`、\`missing-current-sample\`、\`wait-before-fixture-write\`、\`revoke-before-exit\`）、按次恢复/重试状态机、或专门验证 QA 脚本自身异常恢复分支的 \`blocking_issues\` / \`e2e_plan\` 场景**（此类通用 QA 底座需求一律记入 \`non_blocking_notes\` 供终审沉淀为独立 QA 基础设施 Issue，不得阻塞功能 PR）。
    - **严禁把一次性验收代码沉淀为长期维护 \`qa/\` 代码**：一次性性能压测、大批量合成造数、临时表锁/故障复现等仅服务于单次 Issue 验收的脚本，应由独立 E2E 在临时目录执行并归档到 \`qa/e2e-evidence\`，**禁止要求 Dev 将其合入仓库长期维护的 \`qa/\` 目录**；若发现功能 PR 在 \`qa/\` 中堆砌了大量一次性造数/探针代码或改动通用 QA 运行时底座（如 \`qa/browser-runtime*\`、\`qa/env.*\`），应要求收回/精简。
@@ -1222,7 +1224,7 @@ ${pr_diff_section}
    - 若内部测试或长期 QA 超限，对照当前 SHA 的用例与夹具 diff、Issue 验收项及 Dev 的逐文件说明，在评审总结中写明是否认可及对应断言。认可必要覆盖且其他检查通过时返回 approve，继续 QA；发现重复时返回 request_changes，指出具体文件、用例、重复验证的断言和可复用的已有用例，交回 Dev。仅行数超出估算无需人工调整预算。
    - 仅将「违反原始 Issue 明确验收标准、真实运行崩溃（如空指针 / \`TypeError\`）、本次改动引入的真实数据正确性/安全回归、缺少关键内部单测、或对照上方宿主机实测变更规模与 PR 验证覆盖表存在明显的**重复/低价值测试膨胀、无正当理由超出生产/测试/QA 规模估算、为单一功能平行重造仓库既有机制、把一次性验收探针/造数沉淀为长期 \`qa/\` 代码、在功能 PR 中夹带通用 QA 运行时底座改造或新增非必要 QA 自身单测（\`qa/test_*\`）**」列入 \`blocking_issues\` 并返回 \`request_changes\`（指明应复用收拢或精简拆出的具体文件与范围）。
    - **首轮复用核查与缺陷优先（禁止因超规模提前早退）**：**安全、数据正确性、并发与状态机缺陷的优先级永远高于规模/复用**。当生产代码或测试/QA 增量超出 Issue 参考上限，或宿主机实测「最大新增文件」中出现体量较大的 \`[新建]\` 文件时，首轮评审应核查仓库是否已有同类模块/生命周期/夹具可复用扩展，发现平行重造时在首轮即以单一根因要求收拢复用；但**严禁在发现超规模或平行重造后就提前结束评审或略过其余文件**——diff 摘录被截断时必须在只读工作区用 \`git diff\` 覆盖全部变更文件，并在同一轮把所有真实功能/安全/数据缺陷与复用收拢项一并报出。
-   - 超过预算阈值的生产代码、内部测试或长期 QA，由 Review 按验收条件逐项裁定。必要且验证充分时，在摘要说明认可理由，其他检查通过即可 approve；有可精简的实现或用例时，指出具体位置和可复用入口后退回 Dev。
+   - 超过预算阈值的生产代码、内部测试或长期 QA，由 Review 按验收条件逐项裁定。必要且验证充分时，在摘要说明认可理由，其他检查通过即可 approve；有可精简的实现或用例时，指出具体位置和可复用入口后退回 Dev。若 Issue 正文或既有阻塞条件明确要求对硬门限给出 Owner 豁免批准，且剩余实现/测试已确认必要、无可再删的重复项，必须将 \`requires_human_decision\` 设为 \`true\` 暂停等待人工裁决，禁止以“未见明确超限批准”为由反复退回 Dev 逐行压缩。
    - **提关闭条件时尊重预算**：在 \`blocking_issues[].verification\` 中要求补齐测试或 QA 覆盖时，优先要求复用既有夹具并以表驱动/参数化合并同类边界，避免在单条阻塞里堆砌过多重复故障变体或脚手架把测试/QA 规模推爆 Issue 预算。
    - **以下情况若认为有参考价值，一律放入 \`non_blocking_notes\`（作为非阻塞项记录），不得阻塞通过**：
      - 超出原始 Issue 范围的延伸需求、次要/极端边缘的 UI 展示优化、仓库历史既有问题或轻微风格建议；
@@ -1445,6 +1447,7 @@ EOF
   e2e_reused_sha=""
   e2e_downgrade_note=""
   failed_conditions='{}'
+  open_blocker_rounds='{}'
 
   new_consecutive_rejections=0
   new_stalled_rounds=0
@@ -1540,8 +1543,10 @@ EOF
     fi
     progress_ids='[]'
     prior_conditions='{}'
+    prior_open_blockers='{}'
     if (( cycle_round >= 2 )) && [[ -s "$review_dir/meta.json" ]]; then
       prior_conditions="$("$JQ_BIN" -c '.failed_conditions // {}' "$review_dir/meta.json")"
+      prior_open_blockers="$("$JQ_BIN" -c '.open_blocker_rounds // {}' "$review_dir/meta.json")"
       if "$JQ_BIN" -e --arg sha "$head_sha" '.head_sha != null and .head_sha != $sha' "$review_dir/meta.json" >/dev/null; then
         progress_ids="$("$JQ_BIN" -c --argjson prev "$prev_blocker_ids_json" '
           [.previous_blocker_dispositions[]? | select(.status == "closed" or
@@ -1556,17 +1561,29 @@ EOF
         | .[$key] = (if ($progress | index($b.id)) != null then 0 else ($prior[$key] // 0) + 1 end))
     ' "$verdict_file")"
     new_stalled_rounds="$("$JQ_BIN" '([.[]] | max) // 0' <<<"$failed_conditions")"
+    open_blocker_rounds="$("$JQ_BIN" -c --argjson prior "$prior_open_blockers" '
+      reduce ([.blocking_issues[].id] | unique[]) as $id ({};
+        .[$id] = (($prior[$id] // 0) + 1))
+    ' "$verdict_file")"
+    max_open_blocker_rounds="$("$JQ_BIN" '([.[]] | max) // 0' <<<"$open_blocker_rounds")"
 
     if "$JQ_BIN" -e '.requires_human_decision' "$verdict_file" >/dev/null; then
       final_pr_state="blocked"
-      extra_notice=$'\n\n'"> 本轮有变更现有契约的事项待人工授权。暂停自动返工。"
-    elif [[ "$progress_ids" != '[]' ]]; then
-      final_pr_state="changes-requested"
-      extra_notice=$'\n\n'"> 已核验原关闭条件取得进展（$("$JQ_BIN" -r 'join(", ")' <<<"$progress_ids")），剩余问题交回 Dev。"
+      extra_notice=$'\n\n'"> 本轮有变更现有契约的事项待人工授权（或存在需人工裁决/批准的门限豁免）。暂停自动返工。"
     elif (( new_stalled_rounds >= 2 && new_stalled_rounds >= MAX_STALLED_REVIEW_ROUNDS )); then
       final_pr_state="blocked"
       stalled_keys="$("$JQ_BIN" -r --argjson limit "$MAX_STALLED_REVIEW_ROUNDS" 'to_entries | map(select(.value >= 2 and .value >= $limit) | .key) | join(", ")' <<<"$failed_conditions")"
       extra_notice=$'\n\n'"> 同一关闭条件连续实测失败（${stalled_keys}），已暂停自动返工。"
+    elif (( MAX_OPEN_BLOCKER_ROUNDS > 0 && max_open_blocker_rounds >= MAX_OPEN_BLOCKER_ROUNDS )); then
+      final_pr_state="blocked"
+      persistent_ids="$("$JQ_BIN" -r --argjson limit "$MAX_OPEN_BLOCKER_ROUNDS" 'to_entries | map(select(.value >= $limit) | "\(.key)（连续 \(.value) 轮）") | join(", ")' <<<"$open_blocker_rounds")"
+      extra_notice=$'\n\n'"> ⚠️ 同一阻塞项连续多轮未关闭（${persistent_ids}，上限 ${MAX_OPEN_BLOCKER_ROUNDS} 轮），状态已切为 \`${LABEL_PREFIX}blocked\`，请人工介入裁决。"
+    elif (( MAX_HARD_REVIEW_ROUNDS > 0 && current_round >= MAX_HARD_REVIEW_ROUNDS )); then
+      final_pr_state="blocked"
+      extra_notice=$'\n\n'"> ⚠️ 已达到单 PR 绝对最大总评审轮次硬上限（累计 ${current_round} / ${MAX_HARD_REVIEW_ROUNDS} 轮），状态已切为 \`${LABEL_PREFIX}blocked\`，请人工介入裁决。"
+    elif [[ "$progress_ids" != '[]' ]]; then
+      final_pr_state="changes-requested"
+      extra_notice=$'\n\n'"> 已核验原关闭条件取得进展（$("$JQ_BIN" -r 'join(", ")' <<<"$progress_ids")），剩余问题交回 Dev。"
     elif (( current_round >= MAX_TOTAL_REVIEW_ROUNDS )); then
       final_pr_state="blocked"
       extra_notice=$'\n\n'"> ⚠️ 已达到单 PR 最大总评审轮次上限（累计 ${current_round} / ${MAX_TOTAL_REVIEW_ROUNDS} 轮），状态已切为 \`${LABEL_PREFIX}blocked\`，请人工介入裁决。"
@@ -1599,8 +1616,11 @@ EOF
     --argjson consecutive_rejections "$new_consecutive_rejections" \
     --argjson stalled_rounds "$new_stalled_rounds" \
     --argjson failed_conditions "$failed_conditions" \
+    --argjson open_blocker_rounds "$open_blocker_rounds" \
     --argjson closed_prev_blockers "$closed_prev_blockers_json" \
     --argjson max_total_rounds "$MAX_TOTAL_REVIEW_ROUNDS" \
+    --argjson max_hard_rounds "$MAX_HARD_REVIEW_ROUNDS" \
+    --argjson max_open_blocker_rounds "$MAX_OPEN_BLOCKER_ROUNDS" \
     --arg verdict "$verdict" \
     --arg e2e_decision "$effective_e2e_decision" \
     --arg e2e_decision_reason "${e2e_decision_reason}${e2e_downgrade_note}" \
@@ -1632,7 +1652,10 @@ EOF
         stalled_rounds: $stalled_rounds,
         closed_prev_blockers: $closed_prev_blockers,
         failed_conditions: $failed_conditions,
+        open_blocker_rounds: $open_blocker_rounds,
         max_total_rounds: $max_total_rounds,
+        max_hard_rounds: $max_hard_rounds,
+        max_open_blocker_rounds: $max_open_blocker_rounds,
         verdict: $verdict,
         e2e_decision: $e2e_decision,
         e2e_decision_reason: $e2e_decision_reason,
