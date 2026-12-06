@@ -1466,10 +1466,11 @@ grep -Fq '超预算改动复核' "$state_dir/sessions/issue-51/summary.md" || fa
 rm -f "$fixture/changes-issues.json" "$fixture/review-comment.md"
 printf 'complete' > "$fixture/codex-mode"
 
-# 21c. 返工历史会话日志超过 DEV_SESSION_MAX_BYTES 时自动归档并启干净新会话（不续接臃肿 thread）
+# 21c. 返工历史会话日志超过 DEV_SESSION_MAX_BYTES 时自动归档并启干净新会话（不续接臃肿 thread），同时注入上轮摘要等精简交接上下文
 mkdir -p "$state_dir/sessions/issue-52"
 printf 'thread-bloated-999\n' > "$state_dir/sessions/issue-52/codex_session_id"
 printf '{"type":"event","payload":"%0160d"}\n' 1 > "$state_dir/sessions/issue-52/codex-events.jsonl"
+printf '上轮已完成核心修复并验证 FooTest#bar 通过。\n' > "$state_dir/sessions/issue-52/summary.md"
 printf '[]\n' > "$fixture/issues.json"
 jq -n '[{number:52, title:"超长历史会话自动重置", body:"需求正文-52；生产参考 2000 行", url:"https://example.invalid/issues/52", state:"OPEN", labels:[{name:"agy:changes-requested"}]}]' \
   > "$fixture/changes-issues.json"
@@ -1484,6 +1485,8 @@ if grep -Fq 'resume thread-bloated-999' "$fixture/codex-args.log"; then
   fail '21c 超大历史会话未重置，仍尝试 resume 旧 thread'
 fi
 grep -Fq 'model_reasoning_effort="high"' "$fixture/codex-args.log" || fail '21c 返工重置新会话后未使用 high 推理档位'
+grep -Fq '历史会话重置后的精简交接上下文' "$fixture/prompt-1.txt" || fail '21c 重置新会话未注入精简交接上下文标题'
+grep -Fq '上轮已完成核心修复并验证 FooTest#bar 通过。' "$fixture/prompt-1.txt" || fail '21c 重置新会话未注入上一轮开发摘要摘录'
 rm -f "$fixture/changes-issues.json"
 
 # 21d. Agent 在 size_justification 中按规范声明 SKIP_BUDGET_SHRINK（含具体依据）可跳过硬预算二次精简重试，同时保留超预算复核说明给 Review；敷衍理由不得跳过

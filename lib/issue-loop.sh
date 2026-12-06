@@ -2272,6 +2272,12 @@ while true; do
     prev_session_was_blocked=1
   fi
 
+  # 在清空本轮缓存前保存上一轮开发摘要（UTF-8 安全截断），供大日志重置开新会话时注入精简交接上下文
+  prev_summary_snippet=""
+  if [[ -s "$summary_file" ]]; then
+    prev_summary_snippet="$("$JQ_BIN" -Rs 'if length > 2200 then .[0:2200] + "\n...（已截断）" else . end' "$summary_file" 2>/dev/null || true)"
+  fi
+
   # 清空上一轮的缓存，避免误复用旧状态
   : > "$summary_file"
   : > "$blocked_file"
@@ -2444,6 +2450,7 @@ while true; do
 
   # 读取已有会话 ID（若存在且上一轮非 blocked 则自动续接；解除 blocked 后强制启新会话防过期记忆污染）
   existing_session_id=""
+  session_handoff_section=""
   if (( prev_session_was_blocked == 1 )); then
     if [[ -s "$session_id_file" ]]; then
       printf '[%s] 检测到 Issue #%s 上一轮处于 blocked 状态，自动清空旧会话 ID 以避免过期阻塞记忆污染。\n' \
@@ -2462,6 +2469,16 @@ while true; do
         "$("$DATE_BIN" '+%F %T')" "$number" "$prev_events_bytes" "$DEV_SESSION_MAX_BYTES"
       "$MV_BIN" -f -- "$events_file" "${log_prefix}events-${run_ts}-archived.jsonl" 2>/dev/null || true
       "$RM_BIN" -f -- "$session_id_file" 2>/dev/null || true
+      handoff_commits="$("$GIT_BIN" -C "$wt_dir" log --oneline -n 8 "${base_ref}..HEAD" 2>/dev/null || true)"
+      if [[ -n "$handoff_commits" || -n "$prev_summary_snippet" ]]; then
+        session_handoff_section=$'\n\n'"### 历史会话重置后的精简交接上下文（旧会话日志已归档）"$'\n'"因前序会话日志过大，本轮已开启干净新会话以提速；以下为本分支既有进展摘录（权威事实仍以当前 worktree 代码与上方最新反馈为准）："
+        if [[ -n "$handoff_commits" ]]; then
+          session_handoff_section+=$'\n'"- **本分支相对 \`${base_ref}\` 的近期提交**："$'\n''```text'$'\n'"${handoff_commits}"$'\n''```'
+        fi
+        if [[ -n "$prev_summary_snippet" ]]; then
+          session_handoff_section+=$'\n'"- **上一轮开发摘要摘录**："$'\n'"${prev_summary_snippet}"
+        fi
+      fi
     else
       IFS= read -r existing_session_id < "$session_id_file" || true
     fi
@@ -2576,10 +2593,10 @@ EOF
 )"
   fi
 
-  if (( picked_from_changes_requested == 1 )) && [[ -n "${merge_conflict_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}" ]]; then
-    issue_and_feedback_block=$'\n\n'"### 关联 Issue 原始要求"$'\n'"${body}${merge_conflict_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}"
+  if (( picked_from_changes_requested == 1 )) && [[ -n "${merge_conflict_section}${session_handoff_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}" ]]; then
+    issue_and_feedback_block=$'\n\n'"### 关联 Issue 原始要求"$'\n'"${body}${merge_conflict_section}${session_handoff_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}"
   else
-    issue_and_feedback_block=$'\n\n'"### Issue 内容"$'\n'"${body}${merge_conflict_section}${review_feedback_section}"
+    issue_and_feedback_block=$'\n\n'"### Issue 内容"$'\n'"${body}${merge_conflict_section}${session_handoff_section}${review_feedback_section}"
   fi
 
   qa_handoff_rule='**目标 QA 环境的预检和实测都交给独立 E2E。** 若沙箱缺少仅在 QA 环境使用的浏览器、窗口管理器、引擎或权限，用本地测试核对入口及分支，记录目标环境的启动参数、命令和预期结果。代码修复与本地检查完成后返回 `completed`，仅缺这些实机结果无需标记 `blocked`，也不得将替身测试写成实机通过。'
