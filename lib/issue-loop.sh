@@ -1730,6 +1730,36 @@ check_verification_and_size_evidence() {
   return 0
 }
 
+# 从 Agent 返回的 size_justification 中提取显式预算精简跳过声明：
+# 要求存在 `SKIP_BUDGET_SHRINK: <具体依据>`（支持可选方括号/列表前缀及中英文冒号），
+# 且依据不少于 12 个非空白字符、整体 size_justification 不少于 24 个非空白字符，防止无依据随手跳过。
+extract_budget_shrink_skip_reason() {
+  local result_file="$1"
+  local reason=""
+  reason="$("$JQ_BIN" -r '
+    def nonws_len: gsub("\\s+"; "") | length;
+    (.size_justification // "") as $raw
+    | if ($raw | type) != "string" or ($raw | nonws_len) < 24 then ""
+      else
+        (
+          $raw
+          | split("\n")
+          | map(
+              capture("^\\s*(?:[-*]\\s+)?\\[?\\s*SKIP_BUDGET_SHRINK\\s*[:：]\\s*(?<reason>.+?)\\s*\\]?\\s*$"; "i")?
+              | .reason
+            )
+          | map(select(type == "string" and (nonws_len >= 12)))
+          | first // ""
+        )
+      end
+  ' "$result_file" 2>/dev/null || true)"
+  if [[ -n "$reason" ]]; then
+    printf '%s\n' "$reason"
+    return 0
+  fi
+  return 1
+}
+
 # 宿主机确定性软自查门禁：当完成态改动超出 Issue 参考预算（prod/test/qa）或未写 QA 预算时超出 QA 默认复核阈值，
 # 触发一次同会话去重/复用自查（不强制砍到阈值以下，重点消除重复样板与平行实现）。
 should_trigger_shrink_pass() {
@@ -2523,7 +2553,7 @@ while true; do
    - 返工及开发中确认的可复现缺陷按条件填写 \`blocker_resolutions\`：id、前提、用例和结果。用同一用例核对缺陷提交和候选。regression.test_id 填两次测试输出中都能定位该用例或测试组的名称；分别摘录目标失败和候选通过的输出，记录断言与退出码。宿主机校验会在单条命令执行记录中同时核对退出码、\`test_id\` 与 \`old_output\`/\`candidate_output\` 摘录：对照测试命令须直接将用例标识与目标断言输出到标准输出并保留原退出码（若测试工具默认将详情写入报告文件，须在同一条命令内打印对应摘录后再以原退出码退出，不要重定向后用另一条退出码为 0 的命令读取）。新功能、文档、纯重构按验收条件验证，无缺陷对照时 regression 填 null；无阻塞项填空数组。
    - **严禁未授权扩写共享契约（不可判即保守降级或请示）**：禁止为了修补 Review 阻塞而擅自新增或扩写共享契约（如公开审计动作、共享 API 返回字段、全局写入副作用或持久化 Schema）。若不改现有持久化/共享契约就无法无歧义区分某多步草稿/历史中间态，**优先采用保守安全口径**（如明确拒绝/降级为 409 或 \`UNKNOWN\` 并提供重存/恢复路径），或直接返回 \`status="blocked"\` 请 Owner 在「保守降级 / 授权改契约」间裁决，严禁叠启发式补丁或偷写新审计事件。
    - **验证覆盖与复用表（\`verification_matrix\`）**：只要本轮新增或修改了任何内部测试或 \`qa/\` 文件，必须在 \`verification_matrix\` 中逐项列出 \`target\`（验证目标）、\`existing_entry\`（已有测试/QA 入口及源码断言）、\`gap\`（现有覆盖缺口）、\`action\`（\`REUSE\` / \`EXTEND\` / \`NEW\`）与 \`rationale\`（为何必要、少了会漏掉什么）；未改动测试与 \`qa/\` 时返回 \`[]\`。
-   - **代码/测试/QA 规模与范围说明（\`size_justification\`）**：若生产代码新增超出 Issue 参考预算、测试增量超出 Issue 估算（或超过生产代码 1.5 倍且 > 80 行）、\`qa/\` 驱动新增超过 150 行（或超过生产代码增量）、功能 PR 中新增了 \`qa/test_*\` 等 QA 自身单测、或触及通用 QA 运行时/基础设施文件，应先核查并去重复用（优先收回一次性验收探针/造数及非必要 QA 单测、消除平行实现或收敛重复夹具）；确属必要时必须在 \`size_justification\` 中逐项说明理由，否则留空 \`""\`。
+   - **代码/测试/QA 规模与范围说明（\`size_justification\`）**：若生产代码新增超出 Issue 参考预算、测试增量超出 Issue 估算（或超过生产代码 1.5 倍且 > 80 行）、\`qa/\` 驱动新增超过 150 行（或超过生产代码增量）、功能 PR 中新增了 \`qa/test_*\` 等 QA 自身单测、或触及通用 QA 运行时/基础设施文件，应先核查并去重复用（优先收回一次性验收探针/造数及非必要 QA 单测、消除平行实现或收敛重复夹具）；确属必要时必须在 \`size_justification\` 中逐项说明理由，否则留空 \`""\`。若满足以下任一正当条件——① Issue/PR 已有 Owner 明确预算豁免；② 返工轮次中上轮 Review 已认可既有基线规模，本轮仅补充 Review 指定的修复或回归断言；③ 已逐文件完成去重复用、继续压缩将删除必需验收覆盖——且已写清逐文件或豁免依据，可在 \`size_justification\` 首行注明 \`SKIP_BUDGET_SHRINK: <具体依据>\` 跳过宿主机预算二次精简重试（宿主机仍会把实测超限明细与该依据一并呈交独立 Review 审查；严禁在初版未做去重自查时滥用）。
    - **E2E 已通过子场景防回归说明（\`e2e_regression_guard\`）**：当本轮为 E2E 返工、上方列出了「上轮 E2E 已通过子场景」且改动了 \`qa/\` 文件时，必须在 \`e2e_regression_guard\` 中说明为何不会阻断已通过子场景/清理模式及本地验证结果；其他情况留空 \`""\`。
    - 生产代码、内部测试或长期 QA 超出规模上限且验证完成时，返回 \`completed\`，在 \`size_justification\` 逐文件说明复用尝试、保留的行为或断言及删减后无法满足的验收条件，交由独立 Review 裁定。遇到其他无法处理的阻塞时，设置 \`status\` 为 \`blocked\`，在 \`blocked_reason\` 中说明阻塞原因和所需的人工输入（\`blocker_resolutions\` 与 \`verification_matrix\` 可为空数组 \`[]\`，\`size_justification\` 与 \`e2e_regression_guard\` 可为空 \`""\`）。
    - \`commit_message\` 可填写一行简明的提交消息。按以下要求填写 \`branch_name\`，无需命名时留空。${branch_prompt_line}
@@ -2704,6 +2734,15 @@ EOF
         fi
         result_status="$("$JQ_BIN" -r '.status // ""' "$attempt_result_file" 2>/dev/null || true)"
         hard_breaches="$(evaluate_hard_size_breaches "$JQ_BIN" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget" "$HARD_SIZE_MULTIPLIER_PCT")"
+        skip_budget_shrink_reason=""
+        if [[ "$result_status" != "blocked" ]] && skip_budget_shrink_reason="$(extract_budget_shrink_skip_reason "$attempt_result_file")"; then
+          if [[ -n "$hard_breaches" ]]; then
+            budget_review="$hard_breaches"
+            hard_breaches=""
+            printf '[%s] Issue #%s Agent 声明跳过预算二次精简（直交独立评审复核）：%s\n' \
+              "$("$DATE_BIN" '+%F %T')" "$number" "$skip_budget_shrink_reason" >&2
+          fi
+        fi
         if [[ -n "$hard_breaches" ]] && (( hard_shrink_retries >= max_hard_shrink_retries || (max_polish_retries > 0 && polish_retries >= max_polish_retries) )); then
           if [[ "$result_status" == "blocked" ]]; then
             hard_breaches=""
@@ -2732,7 +2771,7 @@ EOF
           printf '宿主机实测变更超出 Issue 显式预算硬上限：\n%s\n' "$hard_breaches" >> "$attempt_stderr_file"
           is_hard_size_error=1
           attempt_rc=1
-        elif [[ -z "$budget_review" ]] && (( shrink_retries < max_shrink_retries )) && (( max_polish_retries == 0 || polish_retries < max_polish_retries )) && should_trigger_shrink_pass "$attempt_result_file" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget"; then
+        elif [[ -z "$budget_review" && -z "$skip_budget_shrink_reason" ]] && (( shrink_retries < max_shrink_retries )) && (( max_polish_retries == 0 || polish_retries < max_polish_retries )) && should_trigger_shrink_pass "$attempt_result_file" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget"; then
           printf '宿主机实测代码/测试/QA 变更触发软自查阈值，将触发一次同会话去重与复用精简自查。\n' >> "$attempt_stderr_file"
           is_shrink_pass=1
           attempt_rc=1

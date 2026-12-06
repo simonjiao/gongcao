@@ -312,6 +312,21 @@ case "$mode" in
       printf '{"status":"completed","summary":"一次续接同时补齐证据并说明保留测试依据","blocked_reason":"","commit_message":"fix: evidence and size note","branch_name":"feat/merged-polish","blocker_resolutions":[{"id":"fix-core-check","precondition_covered":"覆盖核心边界","test_or_check":"vitest oversized","result":"passed"}],"verification_matrix":[{"target":"边界覆盖","existing_entry":"tests/oversized.test.ts","gap":"缺边界","action":"NEW","rationale":"覆盖边界"}],"size_justification":"合并重试后保留 198 行必要回归测试。","e2e_regression_guard":""}\n' > "$out_file"
     fi
     ;;
+  skip-hard-size-valid)
+    mkdir -p tests
+    seq 1 200 | sed 's/^/test_case_/' > tests/oversized.test.ts
+    printf '{"status":"completed","summary":"按 Owner 预算豁免与评审要求补齐回归断言","blocked_reason":"","commit_message":"test: waived budget regression","branch_name":"feat/skip-hard-size","blocker_resolutions":[],"verification_matrix":[{"target":"回归覆盖","existing_entry":"tests/oversized.test.ts","gap":"缺豁免回归","action":"EXTEND","rationale":"覆盖评审关闭条件"}],"size_justification":"SKIP_BUDGET_SHRINK: Owner 已在 Issue 正文豁免预算，本轮仅新增评审指定的必需回归断言。\\ntests/oversized.test.ts 已复用既有夹具，无法继续删减。","e2e_regression_guard":""}\n' > "$out_file"
+    ;;
+  skip-hard-size-trivial)
+    mkdir -p tests
+    if (( count == 1 )); then
+      seq 1 200 | sed 's/^/test_case_/' > tests/oversized.test.ts
+      printf '{"status":"completed","summary":"尝试敷衍跳过预算检查","blocked_reason":"","commit_message":"test: trivial skip","branch_name":"feat/trivial-skip","blocker_resolutions":[],"verification_matrix":[{"target":"回归覆盖","existing_entry":"tests/oversized.test.ts","gap":"缺边界","action":"NEW","rationale":"覆盖边界"}],"size_justification":"SKIP_BUDGET_SHRINK: ok","e2e_regression_guard":""}\n' > "$out_file"
+    else
+      seq 1 198 | sed 's/^/test_case_/' > tests/oversized.test.ts
+      printf '{"status":"completed","summary":"被拦下后执行二次精简","blocked_reason":"","commit_message":"test: retried after trivial skip","branch_name":"feat/trivial-skip","blocker_resolutions":[],"verification_matrix":[{"target":"回归覆盖","existing_entry":"tests/oversized.test.ts","gap":"缺边界","action":"NEW","rationale":"覆盖边界"}],"size_justification":"重审后仍保留 198 行必要测试。","e2e_regression_guard":""}\n' > "$out_file"
+    fi
+    ;;
   *)
     printf 'Unknown mode: %s\n' "$mode" >&2
     exit 99
@@ -1470,6 +1485,26 @@ if grep -Fq 'resume thread-bloated-999' "$fixture/codex-args.log"; then
 fi
 grep -Fq 'model_reasoning_effort="high"' "$fixture/codex-args.log" || fail '21c 返工重置新会话后未使用 high 推理档位'
 rm -f "$fixture/changes-issues.json"
+
+# 21d. Agent 在 size_justification 中按规范声明 SKIP_BUDGET_SHRINK（含具体依据）可跳过硬预算二次精简重试，同时保留超预算复核说明给 Review；敷衍理由不得跳过
+set_issue 53 "规范声明跳过硬预算二次精简" "需求正文-53；生产参考 200 行，必要测试 110 行。"
+printf 'skip-hard-size-valid' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+run_dev_loop codex 1
+assert_calls 1 'set-state issue 53 in-review'
+[[ "$(<"$fixture/codex-count")" == "1" ]] || fail '21d 规范声明 SKIP_BUDGET_SHRINK 时不应强制触发第 2 次精简重试'
+grep -Fq 'SKIP_BUDGET_SHRINK:' "$fixture/prompt-1.txt" || fail '21d 提示词缺少 SKIP_BUDGET_SHRINK 规范说明'
+grep -Fq '超预算改动复核' "$state_dir/sessions/issue-53/summary.md" || fail '21d 跳过二次精简后仍须在 summary.md 保留超预算改动复核明细'
+grep -Fq '硬上限（165 行），至少还需精简 35 行' "$state_dir/sessions/issue-53/summary.md" || fail '21d summary.md 缺少实测超限明细'
+grep -Fq 'SKIP_BUDGET_SHRINK:' "$state_dir/sessions/issue-53/summary.md" || fail '21d summary.md 缺少 Agent 跳过依据供 Review 审查'
+
+set_issue 54 "敷衍跳过声明不得绕过硬预算检查" "需求正文-54；生产参考 200 行，必要测试 110 行。"
+printf 'skip-hard-size-trivial' > "$fixture/codex-mode"
+printf '0\n' > "$fixture/codex-count"
+run_dev_loop codex 2
+assert_calls 1 'set-state issue 54 in-review'
+[[ "$(<"$fixture/codex-count")" == "2" ]] || fail '21d 敷衍的 SKIP_BUDGET_SHRINK: ok 不得跳过硬预算精简重试'
+printf 'complete' > "$fixture/codex-mode"
 
 # Exercise the AirDB Dev handoff through the normal worker entry point.
 export REPO=simonjiao/airdb
