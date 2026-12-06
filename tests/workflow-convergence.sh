@@ -723,6 +723,7 @@ jq -n '{
 REVIEWS_ROOT="$handoff_rev" run_loop review
 assert_calls "$((before_rev_handoff + 1))" codex-review
 grep -Fq 'E2E 退回复审交接' "$fixture/last-prompt" || fail 'Review 复审提示词未注入 E2E 退回复审交接说明'
+grep -Fq '禁止借 E2E 退回二次扩面重审' "$fixture/last-prompt" || fail 'Review E2E 退回复审提示词缺少禁止二次扩面重审收敛边界'
 # 同一交接标记再次轮询不应重复触发评审（防止死循环）
 REVIEWS_ROOT="$handoff_rev" run_loop review
 assert_calls "$((before_rev_handoff + 1))" codex-review
@@ -936,6 +937,7 @@ grep -Fq '先做数据模型可行性自检' "$fixture/last-prompt" || fail 'Rev
 grep -Fq '多步人为草稿/状态折返序列' "$fixture/last-prompt" || fail 'Review 提示词缺少高轮次多步人为折返序列收敛约束'
 grep -Fq '同类根因横向一次扫全' "$fixture/last-prompt" || fail 'Review 提示词缺少首轮同类根因一次扫全规则'
 grep -Fq '复审非严重测试重复不单独阻塞' "$fixture/last-prompt" || fail 'Review 提示词缺少复审非严重测试重复不单独阻塞规则'
+grep -Fq '区分本 PR 回归与既有周边入口历史缺口' "$fixture/last-prompt" || fail 'Review 提示词缺少 r3+ 既有周边入口历史缺口拆分收敛规则'
 
 # 10. Final Gate 合并成功后按终审研判 + 宿主机硬门禁为已解除依赖的既有 Open Issue 添加 agy:todo
 cp "$fixture/original-comment" "$fixture/review-comment"
