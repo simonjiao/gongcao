@@ -1733,6 +1733,72 @@ EOF
     fi
   fi
 
+  prev_e2e_section=""
+  if [[ -s "$meta_file" ]]; then
+    prev_e2e_verdict="$("$JQ_BIN" -r '.verdict // ""' "$meta_file" 2>/dev/null || true)"
+    if [[ -n "$prev_e2e_verdict" && "$prev_e2e_verdict" != "pass" ]]; then
+      prev_e2e_round="$("$JQ_BIN" -r '.round // "?"' "$meta_file" 2>/dev/null || printf '?')"
+      prev_e2e_sha="$("$JQ_BIN" -r '.head_sha // ""' "$meta_file" 2>/dev/null || true)"
+      prev_e2e_stage="$("$JQ_BIN" -r '.failure_stage // ""' "$meta_file" 2>/dev/null || true)"
+      prev_e2e_artifacts="$("$JQ_BIN" -r '.artifacts_dir // ""' "$meta_file" 2>/dev/null || true)"
+      prev_e2e_result=""
+      if [[ "$prev_e2e_artifacts" == */artifacts-* ]]; then
+        prev_e2e_ts="${prev_e2e_artifacts##*/artifacts-}"
+        [[ -s "${e2e_dir}/result-${prev_e2e_ts}.json" ]] && prev_e2e_result="${e2e_dir}/result-${prev_e2e_ts}.json"
+      fi
+      _prev_md=""
+      if [[ -n "$prev_e2e_result" ]]; then
+        _prev_md="$("$JQ_BIN" -r \
+          --arg round "$prev_e2e_round" \
+          --arg sha "${prev_e2e_sha:0:10}" \
+          --arg verdict "$prev_e2e_verdict" \
+          --arg stage "$prev_e2e_stage" '
+          "- 上轮记录：r" + $round + " (`" + $sha + "`)" + "，verdict=`" + $verdict + "`"
+            + (if $stage != "" then "，failure_stage=`" + $stage + "`" else "" end) + "\n"
+          + "- 上轮总结：" + ((.summary // "(无)")[0:400]) + "\n"
+          + (if ((.scenarios // []) | length) > 0 then
+              "- 上轮场景结果：\n" + ([.scenarios[] | "  - `" + (.id // "-") + "` (" + (.status // "") + "): " + ((.details // "")[0:240])] | join("\n")) + "\n"
+            else "" end)
+          + (if ((.failure_details // []) | length) > 0 then
+              "- 上轮阻塞/失败详情与关闭条件：\n" + ([.failure_details[] |
+                "  - `" + (.id // "-") + "` **" + (.title // "") + "**"
+                + " | 实际：" + ((.observed // "")[0:240])
+                + " | 期望：" + ((.expected // "")[0:240])
+                + (if ((.closure_criteria // "") != "") then " | 关闭条件：" + ((.closure_criteria // "")[0:300]) else "" end)
+              ] | join("\n"))
+            else "" end)
+        ' "$prev_e2e_result" 2>/dev/null || true)"
+      elif [[ -s "$comment_file" ]]; then
+        _prev_md="$("$HEAD_BIN" -c 2400 "$comment_file" 2>/dev/null || true)"
+      fi
+      if [[ -n "$_prev_md" ]]; then
+        prev_e2e_section=$'\n\n'"## 上一轮 E2E 阻塞 / 失败上下文（重跑前先规避同一检查点与夹具遗漏）"$'\n'"${_prev_md}"$'\n'"- 若上轮因隔离环境目标库、外部 Catalog 或夹具预检遗漏导致阻塞/失败，本轮提交业务运行前必须先完成对应预检与准备。"
+      fi
+    fi
+  fi
+
+  owner_notes_section=""
+  _raw_comments="$(gh_state get-pr-comments "$pr_num" 2>/dev/null || printf '[]')"
+  if "$JQ_BIN" -e 'type == "array" and length > 0' >/dev/null 2>&1 <<<"$_raw_comments"; then
+    _notes_md="$("$JQ_BIN" -r '
+      [
+        .[]
+        | select(((.author_association // "") | ascii_upcase) as $a | (["OWNER", "ADMIN", "MAINTAIN", "MEMBER", "COLLABORATOR"] | index($a)) != null)
+        | (.body // "") as $b
+        | select(($b | test("\\S"))
+            and (($b | contains("<!-- agy-status-comment -->")) | not)
+            and (($b | contains("<!-- codex-review-comment -->")) | not)
+            and (($b | contains("<!-- codex-e2e-comment -->")) | not)
+            and (($b | contains("<!-- codex-final-gate-comment -->")) | not)
+            and (($b | contains("<!-- gongcao-release-comment -->")) | not))
+        | "- @" + (.author // "owner") + " (" + (.updated_at // "") + "):\n" + ($b[0:800])
+      ] | .[-3:] | join("\n\n")
+    ' <<<"$_raw_comments" 2>/dev/null || true)"
+    if [[ -n "$_notes_md" ]]; then
+      owner_notes_section=$'\n\n'"## 近期 Owner / 维护者补充说明与解阻指引（仅采纳授权成员评论）"$'\n'"${_notes_md}"
+    fi
+  fi
+
   issue_acceptance_rule=""
   if [[ "$subject_kind" == issue ]]; then
     issue_acceptance_rule=$'\n'"7. **纯验收 Issue 附加规则**：本轮针对固定基线提交执行纯验收（无 PR 代码改动）。仅当在真实目标环境中逐项观察到本场景前置条件成立时才将 \`prerequisites_verified\` 设为 \`true\`；前置条件未满足时设为 \`false\` 并返回 \`blocked\`（或 \`return_to_review\`）。返回 \`pass\` 前须确保全部必验场景均有真实产物并完成环境回收；返回 \`fail\` / \`return_to_dev\` 时须记录真实失败断言、关闭条件与原始产物路径，宿主机核验通过后才会退回 Dev 规划修复。"
@@ -1753,7 +1819,7 @@ EOF
 ${pr_body:-"(empty)"}
 
 ## 关联 Issue 要求
-${issue_section}${env_file_section}${required_checks_section}${preflight_section}${prepare_section}${failure_history_section}
+${issue_section}${env_file_section}${required_checks_section}${preflight_section}${prepare_section}${failure_history_section}${prev_e2e_section}${owner_notes_section}
 
 ## PR 变更文件摘要（按需查源码，省略全量 diff 摘录）
 \`\`\`text

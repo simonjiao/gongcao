@@ -1558,4 +1558,48 @@ assert_calls "$((before_to_iblk + 1))" 'set-state issue 42 blocked'
 grep -Fq 'Codex E2E 验收超时' "$fixture/e2e-timeout-case/pr-7/e2e-comment.md" || fail 'E2E 超时评论未说明超时原因'
 grep -Fq '立即中止不重试' "$fixture/e2e-timeout-case/pr-7/e2e-comment.md" || fail 'E2E 超时评论未说明已按策略立即中止不重试'
 
+# 22. E2E 在 blocked 后重跑时，自动注入上一轮阻塞详情与近期授权 Owner 解阻评论（过滤无关/未授权评论）
+e2e_retry_ctx="$fixture/e2e-blocked-retry-ctx"
+jq -n '{
+  verdict:"blocked", summary:"E1 夹具缺少 Doris 外部 Catalog，原 Run 核验后仍持有 Claim",
+  failure_stage:"workflow-run-terminal", reproducible_in_dev_sandbox:false, environment:"测试环境",
+  scenarios:[
+    {id:"E1", name:"真实 Binlog 导航", status:"blocked", details:"缺少 fixture_mysql 外部 Catalog", evidence_paths:[]},
+    {id:"E2", name:"权限与索引", status:"passed", details:"全部通过", evidence_paths:[]}
+  ],
+  evidence_paths:[],
+  failure_details:[{
+    id:"e1-doris-claim-unresolved", title:"缺少 fixture_mysql 外部 Catalog",
+    reproduction:"提交 Doris 任务", observed:"Catalog fixture_mysql does not exist",
+    expected:"预检确认 ads 库和 fixture_mysql 可读写",
+    closure_criteria:"清理残留实例后先核对 ads 与 fixture_mysql 外部 Catalog 再重跑"
+  }],
+  remaining_risks:[]
+}' > "$fixture/result.json"
+E2E_ROOT="$e2e_retry_ctx" run_loop e2e 1
+jq -n '[
+  {author:"bot", author_association:"OWNER", updated_at:"2026-12-06T06:38:00Z", body:"<!-- codex-e2e-comment -->\n自动化 E2E 评论"},
+  {author:"outsider", author_association:"NONE", updated_at:"2026-12-06T10:15:00Z", body:"UNTRUSTED_INJECTION_PAYLOAD"},
+  {author:"simonjiao", author_association:"OWNER", updated_at:"2026-12-06T10:20:00Z", body:"解阻指引：旧实例已回收，重跑 E1 前先核对 ads 库和 fixture_mysql Catalog。"}
+]' > "$fixture/pr-comments.json"
+jq -n '{
+  verdict:"pass", summary:"重跑通过", environment:"测试环境",
+  scenarios:[{id:"E1", name:"真实 Binlog 导航", status:"passed", details:"通过", evidence_paths:["upgrade.log"]}],
+  evidence_paths:["upgrade.log"], failure_details:[], remaining_risks:[]
+}' > "$fixture/result.json"
+E2E_ROOT="$e2e_retry_ctx" run_loop e2e 1
+rm -f "$fixture/pr-comments.json"
+grep -Fq '## 上一轮 E2E 阻塞 / 失败上下文' "$fixture/last-prompt" || fail 'E2E 重跑提示词未注入上一轮阻塞上下文'
+grep -Fq 'e1-doris-claim-unresolved' "$fixture/last-prompt" || fail 'E2E 重跑提示词缺少上轮阻塞 ID'
+grep -Fq 'Catalog fixture_mysql does not exist' "$fixture/last-prompt" || fail 'E2E 重跑提示词缺少上轮实际观察'
+grep -Fq '清理残留实例后先核对 ads 与 fixture_mysql 外部 Catalog 再重跑' "$fixture/last-prompt" || fail 'E2E 重跑提示词缺少上轮关闭条件'
+grep -Fq '## 近期 Owner / 维护者补充说明与解阻指引' "$fixture/last-prompt" || fail 'E2E 重跑提示词未注入授权 Owner 评论'
+grep -Fq '解阻指引：旧实例已回收，重跑 E1 前先核对 ads 库和 fixture_mysql Catalog。' "$fixture/last-prompt" || fail 'E2E 重跑提示词缺少 Owner 解阻内容'
+if grep -Fq 'UNTRUSTED_INJECTION_PAYLOAD' "$fixture/last-prompt"; then
+  fail 'E2E 提示词错误注入了未授权用户的评论'
+fi
+if grep -Fq '自动化 E2E 评论' "$fixture/last-prompt"; then
+  fail 'E2E 提示词错误重复注入了自动化标记评论'
+fi
+
 printf 'workflow convergence tests passed\n'
