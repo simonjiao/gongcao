@@ -2503,7 +2503,7 @@ while true; do
     developer_result_section="$("$CAT_BIN" <<EOF
 5. 最终按 JSON Schema 返回开发结果。
    - 开发和内部验证完成后，设置 \`status\` 为 \`completed\`，在 \`summary\` 中用中文说明改动、内部验证结果、E2E 执行情况和潜在风险。将 \`blocked_reason\` 留空。
-   - 返工及开发中确认的可复现缺陷按条件填写 \`blocker_resolutions\`：id、前提、用例和结果。用同一用例核对缺陷提交和候选。regression.test_id 填两次测试输出中都能定位该用例或测试组的名称；分别摘录目标失败和候选通过的输出，记录断言与退出码。新功能、文档、纯重构按验收条件验证，无缺陷对照时 regression 填 null；无阻塞项填空数组。
+   - 返工及开发中确认的可复现缺陷按条件填写 \`blocker_resolutions\`：id、前提、用例和结果。用同一用例核对缺陷提交和候选。regression.test_id 填两次测试输出中都能定位该用例或测试组的名称；分别摘录目标失败和候选通过的输出，记录断言与退出码。宿主机校验会在单条命令执行记录中同时核对退出码、\`test_id\` 与 \`old_output\`/\`candidate_output\` 摘录：对照测试命令须直接将用例标识与目标断言输出到标准输出并保留原退出码（若测试工具默认将详情写入报告文件，须在同一条命令内打印对应摘录后再以原退出码退出，不要重定向后用另一条退出码为 0 的命令读取）。新功能、文档、纯重构按验收条件验证，无缺陷对照时 regression 填 null；无阻塞项填空数组。
    - **验证覆盖与复用表（\`verification_matrix\`）**：只要本轮新增或修改了任何内部测试或 \`qa/\` 文件，必须在 \`verification_matrix\` 中逐项列出 \`target\`（验证目标）、\`existing_entry\`（已有测试/QA 入口及源码断言）、\`gap\`（现有覆盖缺口）、\`action\`（\`REUSE\` / \`EXTEND\` / \`NEW\`）与 \`rationale\`（为何必要、少了会漏掉什么）；未改动测试与 \`qa/\` 时返回 \`[]\`。
    - **代码/测试/QA 规模与范围说明（\`size_justification\`）**：若生产代码新增超出 Issue 参考预算、测试增量超出 Issue 估算（或超过生产代码 1.5 倍且 > 80 行）、\`qa/\` 驱动新增超过 150 行（或超过生产代码增量）、功能 PR 中新增了 \`qa/test_*\` 等 QA 自身单测、或触及通用 QA 运行时/基础设施文件，应先核查并去重复用（优先收回一次性验收探针/造数及非必要 QA 单测、消除平行实现或收敛重复夹具）；确属必要时必须在 \`size_justification\` 中逐项说明理由，否则留空 \`""\`。
    - **E2E 已通过子场景防回归说明（\`e2e_regression_guard\`）**：当本轮为 E2E 返工、上方列出了「上轮 E2E 已通过子场景」且改动了 \`qa/\` 文件时，必须在 \`e2e_regression_guard\` 中说明为何不会阻断已通过子场景/清理模式及本地验证结果；其他情况留空 \`""\`。
@@ -2768,7 +2768,7 @@ EOF
       printf '[%s] 警告：Issue #%s 第 %d 次执行缺少评审阻塞或测试规模证据，3s 后续接原会话 (%s) 补齐（第 %d/%d 次重试）...\n' \
         "$("$DATE_BIN" '+%F %T')" "$number" "$attempt" "${current_session_id:-new}" "$evidence_retries" "$max_e_retries" >&2
       live_metrics_md="$(render_diff_metrics_markdown "$JQ_BIN" "$live_metrics_json" "$issue_test_budget" "$issue_prod_budget" "$issue_qa_budget")"
-      current_prompt="你上一次提交的结果缺少以下必交证据（宿主机实测工作树相对 ${base_ref} 的变更规模如下）："$'\n'"${live_metrics_md}"$'\n\n'"缺少项："$'\n'"${missing_evidence}${merged_hard_size_note}"$'\n\n'"请保留当前 worktree 中已完成的有效代码改动（不要执行 git commit/push）："$'\n'"1. 补齐评审阻塞项中前置状态、边界输入和失败恢复的本地定向测试。${qa_handoff_rule}"$'\n'"2. 若触发了代码/测试/QA 规模或通用 QA 运行时复核信号，请先自查并复用仓库既有模块、消除平行实现与重复测试/夹具，或收回非必要改动；确属必要则在 size_justification 中写清原因；"$'\n'"3. 若本轮为 E2E 返工且改动了 qa/ 文件，请核查未收紧公共前置 gate 破坏上轮已通过的子场景，并在 e2e_regression_guard 中写明保护方式与本地验证结果；"$'\n'"4. 在 verification_matrix 中逐项补齐每个测试/QA 改动的 target、existing_entry、gap、action（REUSE/EXTEND/NEW）与 rationale，并按 JSON Schema 返回完整结果。"
+      current_prompt="你上一次提交的结果缺少以下必交证据（宿主机实测工作树相对 ${base_ref} 的变更规模如下）："$'\n'"${live_metrics_md}"$'\n\n'"缺少项："$'\n'"${missing_evidence}${merged_hard_size_note}"$'\n\n'"请保留当前 worktree 中已完成的有效代码改动（不要执行 git commit/push）："$'\n'"1. 补齐评审阻塞项中前置状态、边界输入和失败恢复的本地定向测试；若需提供旧版/候选对照（regression），须在单条命令的标准输出中同时打印 test_id 与目标断言摘录并保留测试命令原退出码（切勿拆成另一条退出码为 0 的日志读取命令）。${qa_handoff_rule}"$'\n'"2. 若触发了代码/测试/QA 规模或通用 QA 运行时复核信号，请先自查并复用仓库既有模块、消除平行实现与重复测试/夹具，或收回非必要改动；确属必要则在 size_justification 中写清原因；"$'\n'"3. 若本轮为 E2E 返工且改动了 qa/ 文件，请核查未收紧公共前置 gate 破坏上轮已通过的子场景，并在 e2e_regression_guard 中写明保护方式与本地验证结果；"$'\n'"4. 在 verification_matrix 中逐项补齐每个测试/QA 改动的 target、existing_entry、gap、action（REUSE/EXTEND/NEW）与 rationale，并按 JSON Schema 返回完整结果。"
       if [[ -z "$current_session_id" ]]; then
         current_prompt="${prompt}"$'\n\n'"${current_prompt}"
       fi

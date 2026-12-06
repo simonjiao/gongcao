@@ -1439,6 +1439,8 @@ assert_calls 1 'set-state issue 51 in-review'
 [[ "$(<"$fixture/codex-count")" == "2" ]] || fail '21b 缺证据+超硬上限应合并为 1 次续接（共 2 次），不得串行 3 连跑'
 grep -Fq 'approval_policy="never"' "$fixture/codex-args.log" || fail '21b codex exec/resume 缺少显式 -c approval_policy="never"'
 grep -Fq 'fix-core-check' "$fixture/prompt-2.txt" || fail '21b 合并重试提示词缺少缺失的阻塞证据'
+grep -Fq '单条命令执行记录中同时核对退出码' "$fixture/prompt-1.txt" || fail '21b 首轮提示词缺少通用同命令回归证据输出约束'
+grep -Fq '单条命令的标准输出中同时打印 test_id' "$fixture/prompt-2.txt" || fail '21b 补齐提示词缺少通用同命令回归证据输出约束'
 grep -Fq '硬上限（165 行），至少还需精简 35 行' "$fixture/prompt-2.txt" || fail '21b 合并重试提示词未同步告知硬规模缺口'
 grep -Fq '超预算改动复核' "$state_dir/sessions/issue-51/summary.md" || fail '21b 精简后仍超限未携带超预算复核说明送审'
 rm -f "$fixture/changes-issues.json" "$fixture/review-comment.md"
