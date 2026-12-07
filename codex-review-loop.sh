@@ -11,6 +11,7 @@ source "$SCRIPT_DIR/lib/release-handoff.sh"
 source "$SCRIPT_DIR/lib/diff-metrics.sh"
 source "$SCRIPT_DIR/lib/dev-lite-gate.sh"
 source "$SCRIPT_DIR/lib/project-rules.sh"
+source "$SCRIPT_DIR/lib/owner-notes.sh"
 
 # 解析所需命令的绝对路径（包含 linuxbrew 路径以定位 codex）
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
@@ -191,6 +192,17 @@ compute_review_key() {
 }
 
 # 检测是否存在 E2E 针对当前 head_sha 退回复审的显式交接标记（<!-- codex-e2e-handoff:<sha>:<token> -->）
+extract_owner_notes_for_review() {
+  local pr_num="$1"
+  local issue_num="${2:-}"
+  local pr_comments="[]" issue_comments="[]"
+  [[ -n "$pr_num" ]] && pr_comments="$(gh_state get-pr-comments "$pr_num" 2>/dev/null || printf '[]')"
+  if [[ -n "$issue_num" && "$issue_num" != "$pr_num" ]]; then
+    issue_comments="$(gh_state get-pr-comments "$issue_num" 2>/dev/null || printf '[]')"
+  fi
+  extract_owner_notes_md "$JQ_BIN" "$issue_comments" "$pr_comments"
+}
+
 extract_e2e_handoff_token() {
   local pr_num="$1"
   local head_sha="$2"
@@ -782,6 +794,15 @@ while true; do
       _handoff_tok="$(extract_e2e_handoff_token "$pnum" "$psha")"
       if [[ -n "$_handoff_tok" ]]; then
         pkey="${pkey}:e2e-${_handoff_tok}"
+      else
+        _pbranch="$("$JQ_BIN" -r '.headRefName // ""' <<<"$row")"
+        _pissue="$(extract_linked_issue "$pbody" "$_pbranch")"
+        _powner="$(extract_owner_notes_for_review "$pnum" "$_pissue")"
+        if [[ -n "$_powner" ]]; then
+          _powner_hash="$(printf '%s' "$_powner" | "$SHA256SUM_BIN")"
+          _powner_hash="${_powner_hash%% *}"
+          pkey="${pkey}:owner-${_powner_hash:0:16}"
+        fi
       fi
     fi
     if [[ "$DRY_RUN" != "1" && -f "$pending_file" ]] \
@@ -852,6 +873,14 @@ EOF
     active_e2e_handoff_token="$(extract_e2e_handoff_token "$pr_num" "$head_sha")"
     if [[ -n "$active_e2e_handoff_token" ]]; then
       review_key="${review_key}:e2e-${active_e2e_handoff_token}"
+    else
+      _sel_issue="$(extract_linked_issue "$pr_body" "$head_branch")"
+      _sel_owner="$(extract_owner_notes_for_review "$pr_num" "$_sel_issue")"
+      if [[ -n "$_sel_owner" ]]; then
+        _sel_owner_hash="$(printf '%s' "$_sel_owner" | "$SHA256SUM_BIN")"
+        _sel_owner_hash="${_sel_owner_hash%% *}"
+        review_key="${review_key}:owner-${_sel_owner_hash:0:16}"
+      fi
     fi
   fi
   pending_file="${review_dir}/pending-review.json"
@@ -1169,6 +1198,11 @@ EOF
     review_plan_rules="$(<"$plan_rules_file")"
   fi
   project_rules_section="$(render_project_rules_section review "$REPO_SLUG")"
+  owner_notes_section=""
+  _review_owner_notes="$(extract_owner_notes_for_review "$pr_num" "$issue_num")"
+  if [[ -n "$_review_owner_notes" ]]; then
+    owner_notes_section=$'\n\n'"## 近期 Owner / 维护者裁决与补充指引（仅采纳授权成员评论）"$'\n'"${_review_owner_notes}"
+  fi
 
   "$CAT_BIN" > "$prompt_file" <<EOF
 你是一名独立、严谨的代码评审者（Independent Reviewer）。请严格依据原始 Issue 要求，评审以下 Pull Request 的实际代码变更。
@@ -1184,7 +1218,7 @@ EOF
 ${pr_body:-"(empty)"}
 
 ## 关联 Issue 要求
-${issue_section}${e2e_handoff_section}${final_gate_e2e_section}${e2e_baseline_section}${prev_review_section}${blocker_history_section}${rereview_delta_section}
+${issue_section}${owner_notes_section}${e2e_handoff_section}${final_gate_e2e_section}${e2e_baseline_section}${prev_review_section}${blocker_history_section}${rereview_delta_section}
 
 ${lite_review_section}
 ${review_plan_rules}${project_rules_section}

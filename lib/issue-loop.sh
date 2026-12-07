@@ -9,6 +9,7 @@ source "$SCRIPT_DIR/lib/release-handoff.sh"
 source "$SCRIPT_DIR/lib/diff-metrics.sh"
 source "$SCRIPT_DIR/lib/dev-lite-gate.sh"
 source "$SCRIPT_DIR/lib/project-rules.sh"
+source "$SCRIPT_DIR/lib/owner-notes.sh"
 GONGCAO_HOME="${GONGCAO_HOME:-${HOME}/.gongcao}"
 
 # 解析所需命令的绝对路径（一律全路径调用）
@@ -2499,23 +2500,35 @@ while true; do
   fi
 
   # 若本轮是评审、E2E 或终审打回（changes-requested），拉取最新反馈并提取结构化阻塞清单与 E2E 已通过子场景保护清单
+  owner_notes_section=""
   review_feedback_section=""
   rework_checklist_section=""
   e2e_regression_guard_section=""
   expected_review_blockers_json="[]"
   e2e_passed_scenarios_json="[]"
+  rework_pr_num=""
+  if [[ "$GH_SYNC_ENABLED" == "1" ]]; then
+    if [[ -s "$meta_file" ]]; then
+      rework_pr_num="$("$JQ_BIN" -r 'first((.pr_url // "") | capture("/pull/(?<n>[0-9]+)").n) // ""' "$meta_file" 2>/dev/null || true)"
+    fi
+    if [[ -z "$rework_pr_num" ]] && (( picked_from_changes_requested == 1 )); then
+      _pr_lu="$(gh_state find-pr "$branch" 2>/dev/null || true)"
+      [[ -n "$_pr_lu" ]] && rework_pr_num="${_pr_lu%%$'\t'*}"
+    fi
+    _issue_owner_comments="$(gh_state get-pr-comments "$number" 2>/dev/null || printf '[]')"
+    _pr_owner_comments="[]"
+    if [[ -n "$rework_pr_num" && "$rework_pr_num" != "$number" ]]; then
+      _pr_owner_comments="$(gh_state get-pr-comments "$rework_pr_num" 2>/dev/null || printf '[]')"
+    fi
+    _owner_notes_md="$(extract_owner_notes_md "$JQ_BIN" "$_issue_owner_comments" "$_pr_owner_comments")"
+    if [[ -n "$_owner_notes_md" ]]; then
+      owner_notes_section=$'\n\n'"### 近期 Owner / 维护者裁决与补充指引（仅采纳授权成员评论）"$'\n'"${_owner_notes_md}"
+    fi
+  fi
   if (( picked_from_changes_requested == 1 )) && [[ "$GH_SYNC_ENABLED" == "1" ]]; then
     review_feedback="$(gh_state get-comment issue "$number" "$REVIEW_COMMENT_MARKER" 2>/dev/null || true)"
     e2e_feedback="$(gh_state get-comment issue "$number" "$E2E_COMMENT_MARKER" 2>/dev/null || true)"
     final_gate_feedback="$(gh_state get-comment issue "$number" "$FINAL_GATE_COMMENT_MARKER" 2>/dev/null || true)"
-    rework_pr_num=""
-    if [[ -s "$meta_file" ]]; then
-      rework_pr_num="$("$JQ_BIN" -r 'first((.pr_url // "") | capture("/pull/(?<n>[0-9]+)").n) // ""' "$meta_file" 2>/dev/null || true)"
-    fi
-    if [[ -z "$rework_pr_num" ]]; then
-      _pr_lu="$(gh_state find-pr "$branch" 2>/dev/null || true)"
-      [[ -n "$_pr_lu" ]] && rework_pr_num="${_pr_lu%%$'\t'*}"
-    fi
     if [[ -n "$e2e_feedback" || -n "$rework_pr_num" ]]; then
       e2e_passed_scenarios_json="$(extract_e2e_passed_scenarios_json "$rework_pr_num" "$e2e_feedback")"
       if [[ "$e2e_passed_scenarios_json" != "[]" ]]; then
@@ -2595,10 +2608,10 @@ EOF
   fi
 
   project_rules_section="$(render_project_rules_section dev "$REPO_SLUG")"
-  if (( picked_from_changes_requested == 1 )) && [[ -n "${merge_conflict_section}${session_handoff_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}" ]]; then
-    issue_and_feedback_block=$'\n\n'"### 关联 Issue 原始要求"$'\n'"${body}${merge_conflict_section}${session_handoff_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}${project_rules_section}"
+  if (( picked_from_changes_requested == 1 )) && [[ -n "${owner_notes_section}${merge_conflict_section}${session_handoff_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}" ]]; then
+    issue_and_feedback_block=$'\n\n'"### 关联 Issue 原始要求"$'\n'"${body}${owner_notes_section}${merge_conflict_section}${session_handoff_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}${project_rules_section}"
   else
-    issue_and_feedback_block=$'\n\n'"### Issue 内容"$'\n'"${body}${merge_conflict_section}${session_handoff_section}${review_feedback_section}${project_rules_section}"
+    issue_and_feedback_block=$'\n\n'"### Issue 内容"$'\n'"${body}${owner_notes_section}${merge_conflict_section}${session_handoff_section}${review_feedback_section}${project_rules_section}"
   fi
 
   qa_handoff_rule='**目标 QA 环境的预检和实测都交给独立 E2E。** 若沙箱缺少仅在 QA 环境使用的浏览器、窗口管理器、引擎或权限，用本地测试核对入口及分支，记录目标环境的启动参数、命令和预期结果。代码修复与本地检查完成后返回 `completed`，仅缺这些实机结果无需标记 `blocked`，也不得将替身测试写成实机通过。'

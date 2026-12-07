@@ -14,6 +14,7 @@ SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_S
 GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
 source "$SCRIPT_DIR/lib/release-handoff.sh"
 source "$SCRIPT_DIR/lib/project-rules.sh"
+source "$SCRIPT_DIR/lib/owner-notes.sh"
 
 # 解析所需命令的绝对路径（包含 linuxbrew 路径以定位 codex）
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
@@ -1780,25 +1781,19 @@ EOF
   fi
 
   owner_notes_section=""
-  _raw_comments="$(gh_state get-pr-comments "$pr_num" 2>/dev/null || printf '[]')"
-  if "$JQ_BIN" -e 'type == "array" and length > 0' >/dev/null 2>&1 <<<"$_raw_comments"; then
-    _notes_md="$("$JQ_BIN" -r '
-      [
-        .[]
-        | select(((.author_association // "") | ascii_upcase) as $a | (["OWNER", "ADMIN", "MAINTAIN", "MEMBER", "COLLABORATOR"] | index($a)) != null)
-        | (.body // "") as $b
-        | select(($b | test("\\S"))
-            and (($b | contains("<!-- agy-status-comment -->")) | not)
-            and (($b | contains("<!-- codex-review-comment -->")) | not)
-            and (($b | contains("<!-- codex-e2e-comment -->")) | not)
-            and (($b | contains("<!-- codex-final-gate-comment -->")) | not)
-            and (($b | contains("<!-- gongcao-release-comment -->")) | not))
-        | "- @" + (.author // "owner") + " (" + (.updated_at // "") + "):\n" + ($b[0:800])
-      ] | .[-3:] | join("\n\n")
-    ' <<<"$_raw_comments" 2>/dev/null || true)"
-    if [[ -n "$_notes_md" ]]; then
-      owner_notes_section=$'\n\n'"## 近期 Owner / 维护者补充说明与解阻指引（仅采纳授权成员评论）"$'\n'"${_notes_md}"
+  _raw_pr_comments="[]"
+  _raw_issue_comments="[]"
+  if [[ "$subject_kind" == issue ]]; then
+    _raw_issue_comments="$(gh_state get-pr-comments "$pr_num" 2>/dev/null || printf '[]')"
+  else
+    _raw_pr_comments="$(gh_state get-pr-comments "$pr_num" 2>/dev/null || printf '[]')"
+    if [[ -n "$issue_num" && "$issue_num" != "$pr_num" ]]; then
+      _raw_issue_comments="$(gh_state get-pr-comments "$issue_num" 2>/dev/null || printf '[]')"
     fi
+  fi
+  _notes_md="$(extract_owner_notes_md "$JQ_BIN" "$_raw_issue_comments" "$_raw_pr_comments" 5 1200)"
+  if [[ -n "$_notes_md" ]]; then
+    owner_notes_section=$'\n\n'"## 近期 Owner / 维护者补充说明与解阻指引（仅采纳授权成员评论）"$'\n'"${_notes_md}"
   fi
 
   issue_acceptance_rule=""

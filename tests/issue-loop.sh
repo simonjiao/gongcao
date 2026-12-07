@@ -1601,4 +1601,28 @@ run_dev_loop codex 1 env MOCK_NO_CASES=1
 assert_calls 1 'set-state issue 45 changes-requested'
 assert_calls 0 'set-state issue 45 in-review'
 
+# 23. 授权维护者评论提取（lib/owner-notes.sh）：合并 Issue + PR 评论、按时间排序、过滤机器人标记与非授权评论
+bash -c '
+  set -euo pipefail
+  source "'"$repo_dir"'/lib/owner-notes.sh"
+  issue_c='\''[
+    {"author":"owner1","author_association":"OWNER","body":"<!-- codex-review-comment -->\nauto review","updated_at":"2026-12-07T01:00:00Z"},
+    {"author":"stranger","author_association":"NONE","body":"untrusted comment","updated_at":"2026-12-07T01:30:00Z"},
+    {"author":"owner1","author_association":"OWNER","body":"Owner ruling on Issue: Option A approved","updated_at":"2026-12-07T02:00:00Z"}
+  ]'\''
+  pr_c='\''[
+    {"author":"maint1","author_association":"MEMBER","body":"PR follow-up guidance","updated_at":"2026-12-07T02:05:00Z"},
+    {"author":"owner1","author_association":"OWNER","body":"<!-- agy-status-comment -->\nstatus","updated_at":"2026-12-07T02:10:00Z"}
+  ]'\''
+  out="$(extract_owner_notes_md jq "$issue_c" "$pr_c")"
+  grep -Fq "Owner ruling on Issue: Option A approved" <<<"$out"
+  grep -Fq "PR follow-up guidance" <<<"$out"
+  ! grep -Fq "untrusted comment" <<<"$out"
+  ! grep -Fq "auto review" <<<"$out"
+  ! grep -Fq "agy-status-comment" <<<"$out"
+  line_issue="$(grep -n "Owner ruling on Issue" <<<"$out" | cut -d: -f1)"
+  line_pr="$(grep -n "PR follow-up guidance" <<<"$out" | cut -d: -f1)"
+  (( line_issue < line_pr ))
+' || fail 'owner-notes 授权评论提取校验失败'
+
 printf 'issue loop tests passed\n'
