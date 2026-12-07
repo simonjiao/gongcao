@@ -155,6 +155,9 @@ case "$mode" in
   complete)
     if [[ "$REPO" == simonjiao/airdb && "${MOCK_NO_CASES:-0}" != 1 ]]; then
       printf '%s\n' "import test from 'node:test'; test('changed API returns expected value', () => {});" > "$TMPDIR/dev-lite.test.mjs"
+      if [[ -n "${MOCK_SUREFIRE_SELECTORS:-}" ]]; then
+        printf '%b\n' "$MOCK_SUREFIRE_SELECTORS" > "$TMPDIR/dev-lite-surefire.txt"
+      fi
     fi
     printf 'change-%s\n' "$count" >> app.txt
     printf '{"status":"completed","summary":"已完成开发","blocked_reason":"","commit_message":"feat: mock change","branch_name":"feat/mock-codex"}\n' > "$out_file"
@@ -1543,6 +1546,18 @@ jq -n '{WORKSPACE_USER:"dev",WORKSPACE_PASSWORD:"test",QA_CATALOG_VIEWER_USER:"v
 cat > "$fixture/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 set -eu
+if [[ "$*" == *"--entrypoint mvn"* ]]; then
+  [[ "$*" == *"--network none"* ]] || exit 11
+  [[ "$*" == *" -o "* ]] || exit 12
+  [[ "$*" == *"-Dsurefire.failIfNoSpecifiedTests=true"* ]] || exit 13
+  printf '%s\n' "$*" >> "$MOCK_DIR/docker-surefire.log"
+  if [[ "${MOCK_SUREFIRE_FAIL:-0}" == 1 ]]; then
+    printf '[ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0\n[INFO] BUILD FAILURE\n'
+    exit 1
+  fi
+  printf '[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0\n[INFO] BUILD SUCCESS\n'
+  exit 0
+fi
 grep -Fq 'changed API returns expected value' || exit 2
 if [[ "${MOCK_CASE_FAIL:-0}" == 1 ]]; then
   printf 'not ok 1 - changed API returns expected value\n# pass 0\n# fail 1\n'
@@ -1624,5 +1639,57 @@ bash -c '
   line_pr="$(grep -n "PR follow-up guidance" <<<"$out" | cut -d: -f1)"
   (( line_issue < line_pr ))
 ' || fail 'owner-notes 授权评论提取校验失败'
+
+# 24. Dev Lite 隔离回环 Surefire 门禁：选择器校验、离线仅回环容器执行、通过归档与失败退回
+mkdir -p "$fixture/repo/backend" "$fixture/m2"
+printf '<project/>\n' > "$fixture/repo/backend/pom.xml"
+git -C "$fixture/repo" add backend/pom.xml
+git -C "$fixture/repo" commit -qm 'fixture: backend pom'
+git -C "$fixture/repo" push -q origin main
+
+bash -c '
+  set -euo pipefail
+  source "'"$repo_dir"'/lib/dev-lite-gate.sh"
+  tmp="$(mktemp)"
+  trap '\''rm -f "$tmp"'\'' EXIT
+  printf "  DsBatchPublisherTest#passiveScheduleChecksKeepIntentAndRequireFreshProcessVerification \n\ncn.dataworkspace.graph.DsBatchPublisherTest#a+b\nDsBatchPublisherTest#passiveScheduleChecksKeepIntentAndRequireFreshProcessVerification\n" > "$tmp"
+  got="$(parse_dev_lite_surefire_selectors "$tmp")"
+  [[ "$got" == "DsBatchPublisherTest#passiveScheduleChecksKeepIntentAndRequireFreshProcessVerification,cn.dataworkspace.graph.DsBatchPublisherTest#a+b" ]]
+  for bad in "-Dtest=Foo" "Foo;id" "Foo bar" "../Foo" "Foo*" "Foo#bar#baz"; do
+    printf "%s\n" "$bad" > "$tmp"
+    if parse_dev_lite_surefire_selectors "$tmp" >/dev/null 2>&1; then
+      exit 1
+    fi
+  done
+' || fail '24a Dev Lite Surefire 选择器校验失败'
+
+: > "$fixture/docker-surefire.log"
+set_issue 56 "Dev Lite 回环 Surefire 通过" "验证宿主机回环单测；生产参考 2000 行"
+run_dev_loop codex 1 env DEV_LITE_SUREFIRE_M2="$fixture/m2" MOCK_SUREFIRE_SELECTORS="DsBatchPublisherTest#passiveScheduleChecksKeepIntentAndRequireFreshProcessVerification"
+assert_calls 1 'set-state issue 56 in-review'
+grep -Fq -- '-Dtest=DsBatchPublisherTest#passiveScheduleChecksKeepIntentAndRequireFreshProcessVerification' "$fixture/docker-surefire.log" || fail '24b 未在离线隔离容器执行指定 Surefire 选择器'
+grep -Fq '宿主机隔离回环 Surefire 通过' "$state_dir/sessions/issue-56/pr-body.md" || fail '24b PR 正文缺少宿主机 Surefire 通过摘要'
+sha_56="$(git -C "$state_dir/worktrees/issue-56" rev-parse HEAD)"
+bash -c '
+  set -euo pipefail
+  JQ_BIN=jq
+  source "'"$repo_dir"'/lib/dev-lite-gate.sh"
+  cases="$(dev_lite_review_cases "'"$state_dir"'/sessions/issue-56" 56 "'"$sha_56"'")"
+  log="${cases%.test.mjs}-'"$sha_56"'.surefire.log"
+  dev_lite_surefire_passed "$log"
+' || fail '24b Review 未能核验固定 SHA 的 Surefire 归档日志'
+
+set_issue 57 "Dev Lite 回环 Surefire 失败" "验证失败退回 Dev；生产参考 2000 行"
+run_dev_loop codex 1 env DEV_LITE_SUREFIRE_M2="$fixture/m2" MOCK_SUREFIRE_SELECTORS="DsBatchPublisherTest#passiveScheduleChecksKeepIntentAndRequireFreshProcessVerification" MOCK_SUREFIRE_FAIL=1
+assert_calls 1 'set-state issue 57 changes-requested'
+assert_calls 0 'set-state issue 57 in-review'
+grep -Fq '.surefire.log' "$state_dir/sessions/issue-57/dev-lite-rework.md" || fail '24c Surefire 失败返工反馈缺少日志路径'
+
+: > "$fixture/docker-surefire.log"
+set_issue 58 "Dev Lite 回环 Surefire 非法选择器拒绝" "验证注入拒绝；生产参考 2000 行"
+run_dev_loop codex 1 env DEV_LITE_SUREFIRE_M2="$fixture/m2" MOCK_SUREFIRE_SELECTORS="DsBatchPublisherTest;rm -rf /"
+assert_calls 1 'set-state issue 58 changes-requested'
+assert_calls 0 'set-state issue 58 in-review'
+[[ ! -s "$fixture/docker-surefire.log" ]] || fail '24d 非法选择器不应触发 docker maven 执行'
 
 printf 'issue loop tests passed\n'

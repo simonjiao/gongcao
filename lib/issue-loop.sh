@@ -1107,17 +1107,23 @@ sync_worktree_with_remote() {
 
 check_dev_handoff() {
   (( dev_lite_required == 1 )) || return 0
-  local sha report
+  local sha report surefire_log surefire_summary selectors
   dev_lite_note="无法读取 Dev Lite 待验证提交。"
   sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD)" || return 1
   report="${session_dir}/dev-lite-${run_ts}-${sha}.json"
-  if ! run_dev_lite_gate "$wt_dir" "$number" "$report" "$sha" "$dev_lite_cases" 2>"${report%.json}.log"; then
-    dev_lite_note="Dev Lite 未通过，候选 \`${sha}\`。已退回 Dev。请核对本轮用例 \`${dev_lite_cases}\`、测试输出 \`${report%.json}.tap\`（如已执行）和日志 \`${report%.json}.log\`。"
+  if ! run_dev_lite_gate "$wt_dir" "$number" "$report" "$sha" "$dev_lite_cases" "${dev_lite_surefire:-}" 2>"${report%.json}.log"; then
+    dev_lite_note="Dev Lite 未通过，候选 \`${sha}\`。已退回 Dev。请核对本轮用例 \`${dev_lite_cases}\`、测试输出 \`${report%.json}.tap\`（如已执行）、定向 Surefire 日志 \`${report%.json}.surefire.log\`（如已执行）和日志 \`${report%.json}.log\`。"
     printf '%s\n' "$dev_lite_note" > "$session_dir/dev-lite-rework.md"
     return 1
   fi
   "$RM_BIN" -f "$session_dir/dev-lite-rework.md"
   dev_lite_note="Dev Lite 通过，候选 \`${sha}\`。已通过 \`qa/dev-lite.sh up\` 实测 MySQL 夹具、Flyway、经前端代理登录及会话和 Source API；本次改动的 Lite 用例通过。"$'\n'"$("$GREP_BIN" -E '^ok [0-9]+( |$)' "${report%.json}.tap" || true)"
+  surefire_log="${report%.json}.surefire.log"
+  if [[ -n "${dev_lite_surefire:-}" && -s "$surefire_log" ]]; then
+    selectors="$(parse_dev_lite_surefire_selectors "$dev_lite_surefire" 2>/dev/null || true)"
+    surefire_summary="$("$GREP_BIN" -E 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' "$surefire_log" | "$TAIL_BIN" -n 1 || true)"
+    dev_lite_note+=$'\n'"宿主机隔离回环 Surefire 通过（\`${selectors}\`）：${surefire_summary}"
+  fi
 }
 
 # 推送分支并在遭遇 non-fast-forward 时按 2x2 拓扑规则自动收敛：
@@ -2621,7 +2627,7 @@ EOF
   }; then
     dev_lite_required=1
     qa_handoff_rule='Dev 负责改动相关的定向验证，在摘要记录操作、预期、实际结果和仍需全量 QA 的部分。你只需准备可重复执行的 Lite 用例，夹具应能在本 Issue 的已有数据库上重复运行。不要在 agent 沙箱启动 Lite 或请求 Docker 权限。开发代码提交后，宿主机在本工作树执行 qa/dev-lite.sh up，检查真实 MySQL、Flyway、登录和平台 API，记录候选 SHA。轻量 QA 通过后才交给 Review。真实引擎和跨系统流程由独立 QA 在固定候选上验收。'
-    qa_handoff_rule+=$'\n   - 依据本次 diff 和 Issue 验收条件设计可执行 Lite 用例，将独立 ES 模块写入 $TMPDIR/dev-lite.test.mjs。使用 node:test 和 node:assert/strict，命名说明前置条件、操作及预期，针对受影响的业务行为断言实际响应，并覆盖相关的边界或失败路径。逐项对照验收条件、Review 阻塞项及 E2E 失败场景，说明单测与 Lite 的用例名、触发条件和关键断言。返工时覆盖原失败分支（含实际异常类型及包装方式），检查旧实现会在对应断言失败。只有真实环境可复现的部分注明原因并交接 E2E。\n   - 用例在候选 Lite 实例旁的 Node 24 容器运行，使用 fetch(process.env.DEV_LITE_URL + 路径)，认证读取 WORKSPACE_USER、WORKSPACE_PASSWORD 或 QA_CATALOG_VIEWER_USER、QA_CATALOG_VIEWER_PASSWORD，MySQL 只读夹具可用 SOURCE_PASSWORD。仅使用本实例，勿打印凭据。宿主机会执行并保存 TAP 结果；缺少用例或验证失败均退回 Dev。'
+    qa_handoff_rule+=$'\n   - 依据本次 diff 和 Issue 验收条件设计可执行 Lite 用例，将独立 ES 模块写入 $TMPDIR/dev-lite.test.mjs。使用 node:test 和 node:assert/strict，命名说明前置条件、操作及预期，针对受影响的业务行为断言实际响应，并覆盖相关的边界或失败路径。逐项对照验收条件、Review 阻塞项及 E2E 失败场景，说明单测与 Lite 的用例名、触发条件和关键断言。返工时覆盖原失败分支（含实际异常类型及包装方式），检查旧实现会在对应断言失败。只有真实环境可复现的部分注明原因并交接 E2E。\n   - 用例在候选 Lite 实例旁的 Node 24 容器运行，使用 fetch(process.env.DEV_LITE_URL + 路径)，认证读取 WORKSPACE_USER、WORKSPACE_PASSWORD 或 QA_CATALOG_VIEWER_USER、QA_CATALOG_VIEWER_PASSWORD，MySQL 只读夹具可用 SOURCE_PASSWORD。仅使用本实例，勿打印凭据。宿主机会执行并保存 TAP 结果；缺少用例或验证失败均退回 Dev。\n   - 若改动涉及的后端定向单测依赖本地回环套接字（127.0.0.1，例如 HttpServer 回环夹具）而在离线 Dev 沙箱内返回 EPERM，**保留原回环夹具与断言，不要为此删改夹具或标记 blocked**：将受影响的精确 Surefire 选择器逐行写入 $TMPDIR/dev-lite-surefire.txt（格式为 ClassName 或 ClassName#methodName，每行一项、至多 20 项，禁止附带命令参数）；宿主机将在无外网、仅回环隔离 Maven 容器内对固定候选 SHA 离线执行 mvn test 并归档 Surefire 日志，失败时退回 Dev。'
     if [[ -s "$session_dir/dev-lite-rework.md" ]]; then
       qa_handoff_rule+=$'\n   - 上轮轻量 QA 返工反馈：'"$(<"$session_dir/dev-lite-rework.md")"
     fi
@@ -3008,10 +3014,15 @@ EOF
     break
   done
 
+  dev_lite_surefire=""
   if (( dev_lite_required == 1 && run_ok == 1 )); then
     dev_lite_cases="$session_dir/dev-lite-${run_ts}.test.mjs"
     if [[ -f "$dev_tmpdir/dev-lite.test.mjs" && ! -L "$dev_tmpdir/dev-lite.test.mjs" ]]; then
       "$MV_BIN" -- "$dev_tmpdir/dev-lite.test.mjs" "$dev_lite_cases"
+    fi
+    if [[ -f "$dev_tmpdir/dev-lite-surefire.txt" && ! -L "$dev_tmpdir/dev-lite-surefire.txt" && -s "$dev_tmpdir/dev-lite-surefire.txt" ]]; then
+      dev_lite_surefire="$session_dir/dev-lite-${run_ts}.surefire.txt"
+      "$MV_BIN" -- "$dev_tmpdir/dev-lite-surefire.txt" "$dev_lite_surefire"
     fi
   fi
   proposal=""

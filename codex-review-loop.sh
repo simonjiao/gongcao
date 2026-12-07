@@ -1180,7 +1180,11 @@ EOF
     if [[ -n "$issue_num" ]] && lite_cases="$(dev_lite_review_cases "${SESSIONS_ROOT:-$STATE_ROOT/sessions}/issue-$issue_num" "$issue_num" "$head_sha")"; then
       lite_review_state=ready
       lite_tap="${lite_cases%.test.mjs}-$head_sha.tap"
+      lite_surefire="${lite_cases%.test.mjs}-$head_sha.surefire.log"
       lite_review_section="当前 SHA 的 Dev Lite 源文件为 $lite_cases，宿主机 TAP 为 $lite_tap。逐个读取用例、断言和 TAP。"
+      if [[ -s "$lite_surefire" ]] && dev_lite_surefire_passed "$lite_surefire"; then
+        lite_review_section+="宿主机隔离回环 Surefire 日志为 $lite_surefire（固定 SHA 已通过校验，可据此核实回环 HTTP 单测结果）。"
+      fi
     fi
     lite_review_section+=$'\n逐项从 Issue、diff、历轮阻塞和 E2E 失败记录独立列出要验证的行为，含失败路径。核对候选单测源码与 Lite 用例的前置条件、实际调用和断言，说明旧实现会在哪条断言失败。将核对结果写入每项 requirements_coverage 的 unit_test_review 和 lite_test_review，以及相关 previous_blocker_dispositions 的 evidence；引用测试文件、用例名和断言。某层无法覆盖时写明原因和其他层证据。仅实机可验的部分关联具体 E2E 场景，仍须验证本地可复现部分。缺断言、mock 绕开被修分支或缺少本地可做的回归用例时，给出 request_changes 和具体补测条件。'
     "$JQ_BIN" '
@@ -1253,6 +1257,7 @@ ${pr_diff_section}
    - **严禁把一次性验收代码沉淀为长期维护 \`qa/\` 代码**：一次性性能压测、大批量合成造数、临时表锁/故障复现等仅服务于单次 Issue 验收的脚本，应由独立 E2E 在临时目录执行并归档到 \`qa/e2e-evidence\`，**禁止要求 Dev 将其合入仓库长期维护的 \`qa/\` 目录**；若发现功能 PR 在 \`qa/\` 中堆砌了大量一次性造数/探针代码或改动通用 QA 运行时底座（如 \`qa/browser-runtime*\`、\`qa/env.*\`），应要求收回/精简。
    - **严禁在功能 PR 中派生「针对 QA 的单元测试（QA-of-QA）」**：\`qa/test_*\`、\`qa/test-*\` 等针对 QA 脚本自身的单测仅随独立的 QA 基础设施 Issue 维护；功能 PR 对 \`qa/\` 入口的轻量业务扩展只需通过语法/入口守卫检查，**禁止以“缺少 QA 脚本分支/故障恢复单测”退回 Dev**；若功能 PR 新增了大量非必要的 \`qa/test_*\` 代码，应视为范围膨胀要求收回。
    - **目标 QA 环境的预检和实测都交给独立 E2E。** 可在 Dev 验证的代码缺陷与测试缺口按原流程关闭。仅在目标环境可执行的关闭条件（含真实二进制的轻量预检），在核实候选入口与本地证据后作为必验项写入 \`requirements_coverage\`（\`requires_real_e2e=true\`、\`scheduled_e2e\`）并关联 \`e2e_plan\`。实机步骤尚未执行本身不构成 Dev 阻塞，也不能被替身测试当成实机通过。复审可据此关闭已验证的代码缺陷，证据写明剩余实测对应的场景 ID。
+   - **区分 Dev 离线沙箱回环端口限制（\`EPERM\`）**：Codex Dev 运行在禁网络沙箱中，无法直接绑定 \`127.0.0.1\` 回环端口（如本地 \`HttpServer\` 夹具）。在启用宿主机 Dev Lite 的仓库中，若某定向后端单测因回环 \`EPERM\` 缺少宿主机通过记录，应指示 Dev 保留原回环夹具与断言并将精确选择器写入 \`\$TMPDIR/dev-lite-surefire.txt\`，由宿主机隔离回环容器在固定候选 SHA 执行并归档 Surefire 日志（严禁要求 Dev 在离线沙箱内直接跑通回环套接字测试造成死循环）；若测试依赖真实外部引擎或完整宿主机网络且源码与等价对照已确认，则按上条纳入 \`e2e_plan\` 由独立 E2E 在固定 SHA 执行。
    - **Review 必须先核对每条 E2E 必验项的前置条件（且在首轮即一次性核对完毕）**：你列出的每一条 \`e2e_checks\` 都要能明确指出账号、权限、数据与服务如何准备，并核对候选版本实际具备该能力。把场景所需启动参数放进 \`e2e_plan[].entrypoint\` 和对应的 \`preflight_hint\`，让 QA 在目标环境按场景启用。配置中已有的路径按项目环境说明取值。当 PR 涉及目标引擎默认关闭的可选开关/插件/权限/工作负载组时，首轮说明正常启用与常规 \`try/finally\` 恢复方式即可，**不得借此在功能 PR 追加故障注入探针或 QA 自身容错状态机**。
      - 若某条必验场景依赖**长期复用的核心页面主链路**且现有维护入口缺少基本执行入口，才可要求 Dev 在同一 PR 做最小业务入口扩展；若仅需一次性造数、压测或临时故障复现步骤，直接写清步骤交由独立 E2E 临场执行并归档证据，**不要为此退回 Dev 改写 \`qa/\`**。
      - 若某条设想场景依赖候选版本尚未支持的能力（例如候选后端仅接受单组登录凭据却要求实测双账号登录），**禁止将不可执行的前置条件写入 \`e2e_checks\`**；应先核对 Issue 范围及已有单测/组件测试是否已满足对应回归，仅保留候选版本可真实执行的 E2E 必验项，或明确可用的准备路径后再裁定。
