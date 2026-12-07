@@ -79,7 +79,7 @@ filter_total_budget_text() {
   printf '%s' "${1:-}" | grep -viE '(剩余[[:space:]]*(生产|产品|部署|内部测试|测试|长期[[:space:]]*QA|QA|代码|增量)|增量预计|本轮增量|返工增量)' || true
 }
 
-# 从 Issue 正文中提取「生产代码 / 生产约 / 生产参考」行数估算上限（提取不到返回 0）
+# 从 Issue 正文中提取「生产代码 / 生产约 / 生产参考 / 生产 BE...共 X–Y 行」行数估算上限（提取不到返回 0）
 parse_issue_prod_budget() {
   local text="${1:-}"
   local match="" nums="" upper="0" n=""
@@ -89,7 +89,20 @@ parse_issue_prod_budget() {
   fi
 
   text="$(filter_total_budget_text "$text")"
-  match="$(printf '%s' "$text" | grep -oiE '((^|[^a-zA-Z0-9_])prod(uction)?([[:space:]]+code)?([[:space:]]+budget)?|生产代码|生产参考|生产规模|生产新增|生产约|产品代码)[^0-9，,；;。、]{0,12}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
+  match="$(printf '%s' "$text" | grep -oiE '((^|[^a-zA-Z0-9_])prod(uction)?([[:space:]]+code)?([[:space:]]+budget)?|生产代码|生产参考|生产规模|生产新增|生产约|产品代码)[^0-9，,；;。、\n]{0,12}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
+  if [[ -z "$match" ]]; then
+    # 兼容中文拆分汇总写法，如「生产 BE 230–380、FE 60–100，共 290–480 行」
+    match="$(printf '%s' "$text" | grep -oiE '生产([[:space:]]*(BE|FE|后端|前端|服务端|客户端)|(代码|参考|规模|新增|约))[^；;。\n]{0,60}(共|合计|总计)[[:space:]]*约?[[:space:]]*[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?([[:space:]]*(行|lines?)|[[:space:]]*[、，,][^。\n]{0,60}行)' | head -n 1 || true)"
+    if [[ -n "$match" ]]; then
+      match="$(printf '%s' "$match" | sed -E 's/^.*(共|合计|总计)//')"
+      match="${match%%[、，,]*}"
+    fi
+  fi
+  if [[ -z "$match" ]]; then
+    # 兼容同句末共用单位写法，如「生产代码 200–300、内部测试 80–120 行」（仅限直接整单数字，禁止误把 BE/FE 分项当整单）
+    match="$(printf '%s' "$text" | grep -oiE '(生产代码|生产参考|生产规模|生产新增|生产约|产品代码)[[:space:]:：约粗估算预算参考]{0,8}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*[、，,][^。\n]{0,60}行' | head -n 1 || true)"
+    [[ -n "$match" ]] && match="${match%%[、，,]*}"
+  fi
   if [[ -z "$match" ]]; then
     printf '%s' "${2:-0}"
     return
@@ -115,7 +128,12 @@ parse_issue_test_budget() {
   fi
 
   text="$(filter_total_budget_text "$text")"
-  match="$(printf '%s' "$text" | grep -oiE '(必要测试|内部测试|单元测试|测试代码|测试规模|test budget|tests?)[^0-9，,；;。、]{0,12}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
+  match="$(printf '%s' "$text" | grep -oiE '(必要测试|内部测试|单元测试|测试代码|测试规模|test budget|tests?)[^0-9，,；;。、\n]{0,12}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
+  if [[ -z "$match" ]]; then
+    # 兼容同句末共用单位写法，如「内部测试 90–150、长期 QA 0–50、文档 20–35 行」
+    match="$(printf '%s' "$text" | grep -oiE '(必要测试|内部测试|单元测试|测试代码|测试规模)[^0-9，,；;。、\n]{0,12}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*[、，,][^。\n]{0,60}行' | head -n 1 || true)"
+    [[ -n "$match" ]] && match="${match%%[、，,]*}"
+  fi
   if [[ -z "$match" ]]; then
     printf '%s' "${2:-0}"
     return
@@ -383,7 +401,12 @@ parse_issue_qa_budget() {
   fi
 
   text="$(filter_total_budget_text "$text")"
-  match="$(printf '%s' "$text" | grep -oiE '((^|[^a-zA-Z0-9_])(qa|e2e)[[:space:]]+(driver|script|budget)|QA[[:space:]]*(驱动|入口|脚本|估算|预算|参考|约)|长期[[:space:]]*QA[[:space:]]*(约|估算|预算|参考))[:：约 ]{0,6}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
+  match="$(printf '%s' "$text" | grep -oiE '((^|[^a-zA-Z0-9_])(qa|e2e)[[:space:]]+(driver|script|budget)|QA[[:space:]]*(驱动|入口|脚本|估算|预算|参考|约|增量)|长期[[:space:]]*QA([[:space:]]*(约|估算|预算|参考|增量))?)[:：约 ]{0,6}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*(行|lines?)' | head -n 1 || true)"
+  if [[ -z "$match" ]]; then
+    # 兼容同句末共用单位写法，如「内部测试 90–150、长期 QA 0–50、文档 20–35 行」
+    match="$(printf '%s' "$text" | grep -oiE '(QA[[:space:]]*(驱动|入口|脚本|估算|预算|参考|约|增量)|长期[[:space:]]*QA([[:space:]]*(约|估算|预算|参考|增量))?)[:：约 ]{0,6}[0-9]+([[:space:]]*[-–—~至到][[:space:]]*[0-9]+)?[[:space:]]*[、，,][^。\n]{0,60}行' | head -n 1 || true)"
+    [[ -n "$match" ]] && match="${match%%[、，,]*}"
+  fi
   if [[ -z "$match" ]]; then
     printf '%s' "${2:-0}"
     return
