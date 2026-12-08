@@ -1653,4 +1653,37 @@ if grep -Fq 'PROJECT_E2E_ONLY_RULE' "$fixture/last-prompt"; then
 fi
 rm -rf "$fixture/workflow/projects" "$fixture/home/projects"
 
+# 16. 未发布的孤儿 verdict-*.json 不得污染首轮 cycle_round / consecutive_rejections 计数
+orphan_rev="$fixture/reviews-orphan-verdict"
+mkdir -p "$orphan_rev/pr-7"
+jq -n '{
+  verdict:"request_changes", summary:"中断未发布的孤儿评审", e2e_decision:"run_e2e", e2e_decision_reason:"",
+  e2e_checks:[], requires_human_decision:false, requirements_coverage:[], non_blocking_notes:[],
+  blocking_issues:[{id:"orphan-b", severity:"major", location:"a.ts:1", description:"orphan", suggestion:"fix", verification:"ok", stage:"behavior", failure_key:"orphan-k", regression_base:"'"$MOCK_SHA"'"}]
+}' > "$orphan_rev/pr-7/verdict-20261208-071300.json"
+jq -n '{
+  verdict:"request_changes", summary:"真正首轮评审", e2e_decision:"run_e2e", e2e_decision_reason:"",
+  e2e_checks:[], requires_human_decision:false, requirements_coverage:[], non_blocking_notes:[],
+  blocking_issues:[{id:"real-b", severity:"major", location:"a.ts:1", description:"real", suggestion:"fix", verification:"ok", stage:"behavior", failure_key:"real-k", regression_base:"'"$MOCK_SHA"'"}]
+}' > "$fixture/verdict.json"
+set_pr_body "Closes #42 orphan verdict guard r1"
+REVIEWS_ROOT="$orphan_rev" run_loop review
+jq -e '.round == 1 and .cycle_round == 1 and .consecutive_rejections == 1' "$orphan_rev/pr-7/meta.json" >/dev/null \
+  || { cat "$orphan_rev/pr-7/meta.json" >&2; fail '16a 未发布孤儿 verdict-*.json 污染了首轮 cycle_round 计数'; }
+[[ "$(<"$orphan_rev/pr-7/consecutive_rejections.txt")" == "1" ]] || fail '16a consecutive_rejections.txt 应为 1'
+if grep -Fq '## 上一轮阻塞问题清单' "$fixture/last-prompt"; then
+  fail '16a 首轮提示词不应带入未发布孤儿 verdict 的阻塞清单'
+fi
+
+# 16b. 仅有 round-history.jsonl（缺 consecutive_rejections.txt）且存在孤儿 request_changes verdict 时，仅按已发布历史重建 cycle_round
+orphan_rev2="$fixture/reviews-orphan-verdict-history"
+mkdir -p "$orphan_rev2/pr-7"
+printf '%s:old\n' "$MOCK_SHA" > "$orphan_rev2/pr-7/reviewed_shas.txt"
+printf '{"round":1,"cycle_round":1,"verdict":"approve"}\n' > "$orphan_rev2/pr-7/round-history.jsonl"
+cp "$orphan_rev/pr-7/verdict-20261208-071300.json" "$orphan_rev2/pr-7/verdict-20261208-080000.json"
+set_pr_body "Closes #42 orphan verdict guard r2"
+REVIEWS_ROOT="$orphan_rev2" run_loop review
+jq -e '.round == 2 and .cycle_round == 1 and .consecutive_rejections == 1' "$orphan_rev2/pr-7/meta.json" >/dev/null \
+  || { cat "$orphan_rev2/pr-7/meta.json" >&2; fail '16b 缺 consecutive_rejections.txt 时应按 round-history.jsonl 重建并忽略孤儿 verdict'; }
+
 printf 'workflow convergence tests passed\n'

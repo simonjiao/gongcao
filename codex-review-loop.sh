@@ -904,23 +904,26 @@ EOF
 
   consec_file="${review_dir}/consecutive_rejections.txt"
   prev_consecutive_rejections=0
-  if [[ -f "$consec_file" ]]; then
-    _raw_consec="$(<"$consec_file")"
-    _raw_consec="${_raw_consec//$'\r'/}"
-    _raw_consec="${_raw_consec//$'\n'/}"
-    if [[ "$_raw_consec" =~ ^[0-9]+$ ]]; then
-      prev_consecutive_rejections="$_raw_consec"
-    fi
-  else
-    for _vf in "${review_dir}"/verdict-*.json; do
-      [[ -s "$_vf" ]] || continue
-      _v="$("$JQ_BIN" -r '.verdict // empty' "$_vf" 2>/dev/null || true)"
-      if [[ "$_v" == "approve" ]]; then
-        prev_consecutive_rejections=0
-      elif [[ "$_v" == "request_changes" ]]; then
-        prev_consecutive_rejections=$((prev_consecutive_rejections + 1))
+  if (( prev_rounds > 0 )); then
+    if [[ -f "$consec_file" ]]; then
+      _raw_consec="$(<"$consec_file")"
+      _raw_consec="${_raw_consec//$'\r'/}"
+      _raw_consec="${_raw_consec//$'\n'/}"
+      if [[ "$_raw_consec" =~ ^[0-9]+$ ]]; then
+        prev_consecutive_rejections="$_raw_consec"
       fi
-    done
+    elif [[ -s "${review_dir}/round-history.jsonl" ]]; then
+      while IFS= read -r _v; do
+        if [[ "$_v" == "approve" ]]; then
+          prev_consecutive_rejections=0
+        elif [[ "$_v" == "request_changes" ]]; then
+          prev_consecutive_rejections=$((prev_consecutive_rejections + 1))
+        fi
+      done < <("$JQ_BIN" -r '.verdict // empty' "${review_dir}/round-history.jsonl" 2>/dev/null || true)
+    fi
+    if (( prev_consecutive_rejections > prev_rounds )); then
+      prev_consecutive_rejections="$prev_rounds"
+    fi
   fi
   cycle_round=$((prev_consecutive_rejections + 1))
 
@@ -1121,9 +1124,6 @@ EOF
       prev_verdict_file="${review_dir}/last_verdict.json"
       if [[ ! -s "$prev_verdict_file" ]]; then
         prev_verdict_file=""
-        for _vf in "${review_dir}"/verdict-*.json; do
-          [[ -s "$_vf" ]] && prev_verdict_file="$_vf"
-        done
       fi
       if [[ -n "$prev_verdict_file" && -s "$prev_verdict_file" ]]; then
         prev_blocking="$("$JQ_BIN" -r '
