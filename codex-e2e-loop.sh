@@ -28,7 +28,23 @@ resolve_bin() {
   printf '%s' "$resolved"
 }
 
-CODEX_BIN="$(resolve_bin codex)"
+E2E_ENGINE="${E2E_ENGINE:-${AGENT_ENGINE:-codex}}"
+case "$E2E_ENGINE" in
+  agy|codex) ;;
+  *)
+    printf '错误：E2E_ENGINE=%q 无效，支持 agy 和 codex。\n' "$E2E_ENGINE" >&2
+    exit 2
+    ;;
+esac
+
+if [[ "$E2E_ENGINE" == "agy" ]]; then
+  AGY_BIN="$(resolve_bin agy)"
+  CODEX_BIN=""
+else
+  CODEX_BIN="$(resolve_bin codex)"
+  AGY_BIN=""
+fi
+ENV_BIN="$(resolve_bin env)"
 JQ_BIN="$(resolve_bin jq)"
 GIT_BIN="$(resolve_bin git)"
 GREP_BIN="$(resolve_bin grep)"
@@ -54,9 +70,15 @@ STATE_BASE="${STATE_BASE:-${GONGCAO_HOME}/state}"
 
 # shellcheck source=lib/codex-profile.sh
 source "${SCRIPT_DIR}/lib/codex-profile.sh"
+# shellcheck source=lib/agy-runner.sh
+source "${SCRIPT_DIR}/lib/agy-runner.sh"
 # shellcheck source=lib/git-worktree.sh
 source "${SCRIPT_DIR}/lib/git-worktree.sh"
-init_codex_review_profile "codex-e2e-loop.sh" "${1:-run}"
+if [[ "$E2E_ENGINE" == "agy" ]]; then
+  init_agy_review_profile "codex-e2e-loop.sh" "${1:-run}"
+else
+  init_codex_review_profile "codex-e2e-loop.sh" "${1:-run}"
+fi
 
 REPO="${REPO:-}"                             # 目标 GitHub 仓库 "owner/repo"
 REPO_NAME="${REPO_NAME:-}"                   # 可选：~/.gongcao/repos/<REPO_NAME>
@@ -72,6 +94,8 @@ E2E_EVIDENCE_BRANCH="${E2E_EVIDENCE_BRANCH:-qa/e2e-evidence}" # 独立孤立证�
 MAX_EVIDENCE_FILE_MB="${MAX_EVIDENCE_FILE_MB:-20}" # 单个证据文件最大体积（MB），超出跳过推送避免触发远端限制
 CODEX_MODEL="${CODEX_MODEL:-gpt-6.2-sol}"    # 默认使用 GPT-6.2-Sol
 CODEX_REASONING_EFFORT="${CODEX_REASONING_EFFORT:-xhigh}" # 默认推理强度 xhigh
+AGY_MODEL="${AGY_E2E_MODEL:-${AGY_MODEL:-gemini-4-hydrogen-xhigh}}"
+AGY_EFFORT="${AGY_E2E_EFFORT:-${AGY_EFFORT:-}}"
 # E2E 需要启服务、访问本地数据库/端口/浏览器等；默认使用 danger-full-access 且免交互确认
 CODEX_E2E_SANDBOX="${CODEX_E2E_SANDBOX:-danger-full-access}"
 CODEX_E2E_BYPASS_APPROVALS="${CODEX_E2E_BYPASS_APPROVALS:-1}" # 1=传 --dangerously-bypass-approvals-and-sandbox；0=仅传 -s "$CODEX_E2E_SANDBOX"
@@ -164,11 +188,17 @@ gh_state() {
   "$GH_STATE_BIN" "$@"
 }
 
-printf '[%s] 启动 codex-e2e-loop\n' "$("$DATE_BIN" '+%F %T')"
-printf '  Codex 命令 : %s (model=%s, effort=%s, bypass=%s, sandbox=%s)\n' \
-  "$CODEX_BIN" "${CODEX_MODEL:-(codex 默认)}" "${CODEX_REASONING_EFFORT:-(默认)}" \
-  "$CODEX_E2E_BYPASS_APPROVALS" "$CODEX_E2E_SANDBOX"
-printf '  Codex 配置 : %s\n' "$CODEX_PROFILE_DIR"
+printf '[%s] 启动 codex-e2e-loop (engine=%s)\n' "$("$DATE_BIN" '+%F %T')" "$E2E_ENGINE"
+if [[ "$E2E_ENGINE" == "agy" ]]; then
+  printf '  agy 命令   : %s (model=%s, effort=%s, bypass=%s)\n' \
+    "$AGY_BIN" "${AGY_MODEL:-(agy 默认)}" "${AGY_EFFORT:-(默认)}" "$CODEX_E2E_BYPASS_APPROVALS"
+  printf '  agy 配置   : %s\n' "$AGY_PROFILE_DIR"
+else
+  printf '  Codex 命令 : %s (model=%s, effort=%s, bypass=%s, sandbox=%s)\n' \
+    "$CODEX_BIN" "${CODEX_MODEL:-(codex 默认)}" "${CODEX_REASONING_EFFORT:-(默认)}" \
+    "$CODEX_E2E_BYPASS_APPROVALS" "$CODEX_E2E_SANDBOX"
+  printf '  Codex 配置 : %s\n' "$CODEX_PROFILE_DIR"
+fi
 printf '  工作主目录 : %s\n' "$GONGCAO_HOME"
 printf '  主仓库目录 : %s\n' "$REPO_ROOT"
 printf '  E2E 档案根 : %s\n' "$E2E_ROOT"
@@ -1873,7 +1903,24 @@ EOF
     if [[ "$DRY_RUN" != "1" ]]; then
       write_e2e_lease "$pr_num" "$issue_num" "$head_sha" "$run_ts" "$e2e_wt"
     fi
-    if "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
+    e2e_exec_ok=0
+    if [[ "$E2E_ENGINE" == "agy" ]]; then
+      agy_e2e_sandbox="0"
+      [[ "$CODEX_E2E_BYPASS_APPROVALS" == "1" ]] || agy_e2e_sandbox="1"
+      if run_agy_structured_exec "$e2e_wt" "$prompt_file" "$schema_file" "$result_file" "$events_file" \
+        "${e2e_dir}/agy-cli-${run_ts}.log" "$CODEX_TIMEOUT" "$AGY_MODEL" "$AGY_EFFORT" "auto" "$agy_e2e_sandbox" "1" "" "$artifacts_dir"; then
+        e2e_exec_ok=1
+      else
+        codex_rc=$?
+      fi
+    else
+      if "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
+        e2e_exec_ok=1
+      else
+        codex_rc=$?
+      fi
+    fi
+    if (( e2e_exec_ok == 1 )); then
       if [[ -s "$result_file" ]] && "$JQ_BIN" -e '
         (.verdict == "pass" or .verdict == "fail" or .verdict == "return_to_dev" or .verdict == "return_to_review" or .verdict == "blocked")
         and (.reproducible_in_dev_sandbox == null or (.reproducible_in_dev_sandbox | type == "boolean"))
@@ -1882,8 +1929,6 @@ EOF
       ' "$result_file" >/dev/null 2>&1; then
         codex_ok=1
       fi
-    else
-      codex_rc=$?
     fi
 
     # 清理 E2E 过程中可能在 worktree 产生的未跟踪文件，保持 worktree 干净

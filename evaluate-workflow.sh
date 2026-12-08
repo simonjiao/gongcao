@@ -47,11 +47,29 @@ SINCE_DATE=""
 OUTPUT_FILE=""
 FILTER_PRS=()
 
+EVAL_ENGINE="${EVAL_ENGINE:-${AGENT_ENGINE:-codex}}"
+case "$EVAL_ENGINE" in
+  agy|codex) ;;
+  *)
+    printf '错误：EVAL_ENGINE=%q 无效，支持 agy 和 codex。\n' "$EVAL_ENGINE" >&2
+    exit 2
+    ;;
+esac
+AGY_MODEL="${AGY_EVAL_MODEL:-${AGY_MODEL:-gemini-4-hydrogen-xhigh}}"
+AGY_EFFORT="${AGY_EVAL_EFFORT:-${AGY_EFFORT:-}}"
+
 if [[ "${1:-}" == "login" ]]; then
-  CODEX_BIN="$(resolve_bin codex)"
-  # shellcheck source=lib/codex-profile.sh
-  source "${SCRIPT_DIR}/lib/codex-profile.sh"
-  init_codex_review_profile "evaluate-workflow.sh" login
+  if [[ "$EVAL_ENGINE" == "agy" ]]; then
+    AGY_BIN="$(resolve_bin agy)"
+    # shellcheck source=lib/agy-runner.sh
+    source "${SCRIPT_DIR}/lib/agy-runner.sh"
+    init_agy_review_profile "evaluate-workflow.sh" login
+  else
+    CODEX_BIN="$(resolve_bin codex)"
+    # shellcheck source=lib/codex-profile.sh
+    source "${SCRIPT_DIR}/lib/codex-profile.sh"
+    init_codex_review_profile "evaluate-workflow.sh" login
+  fi
 fi
 
 while (( $# > 0 )); do
@@ -125,10 +143,17 @@ EVAL_ROOT="${EVAL_ROOT:-${STATE_ROOT}/evaluations}"
 "$MKDIR_BIN" -p "$EVAL_ROOT"
 
 if (( METRICS_ONLY == 0 )); then
-  CODEX_BIN="$(resolve_bin codex)"
-  # shellcheck source=lib/codex-profile.sh
-  source "${SCRIPT_DIR}/lib/codex-profile.sh"
-  init_codex_review_profile "evaluate-workflow.sh" run
+  if [[ "$EVAL_ENGINE" == "agy" ]]; then
+    AGY_BIN="$(resolve_bin agy)"
+    # shellcheck source=lib/agy-runner.sh
+    source "${SCRIPT_DIR}/lib/agy-runner.sh"
+    init_agy_review_profile "evaluate-workflow.sh" run
+  else
+    CODEX_BIN="$(resolve_bin codex)"
+    # shellcheck source=lib/codex-profile.sh
+    source "${SCRIPT_DIR}/lib/codex-profile.sh"
+    init_codex_review_profile "evaluate-workflow.sh" run
+  fi
 fi
 
 run_ts="$("$DATE_BIN" '+%Y%m%d-%H%M%S')"
@@ -511,13 +536,26 @@ codex_args=(
 [[ -n "$CODEX_REASONING_EFFORT" ]] && codex_args+=(-c "model_reasoning_effort=\"${CODEX_REASONING_EFFORT}\"")
 codex_args+=(-)
 
-printf '[%s] 开始 Codex 深度流程评估（repo=%s, model=%s, effort=%s, profile=%s）...\n' \
-  "$("$DATE_BIN" '+%F %T')" "$REPO_LABEL" "$CODEX_MODEL" "${CODEX_REASONING_EFFORT:-(默认)}" "$CODEX_PROFILE_DIR"
+eval_exec_ok=0
+if [[ "$EVAL_ENGINE" == "agy" ]]; then
+  printf '[%s] 开始 agy 深度流程评估（repo=%s, model=%s, effort=%s, profile=%s）...\n' \
+    "$("$DATE_BIN" '+%F %T')" "$REPO_LABEL" "$AGY_MODEL" "${AGY_EFFORT:-(默认)}" "$AGY_PROFILE_DIR"
+  if run_agy_structured_exec "$SCRIPT_DIR" "$prompt_file" "$schema_file" "$eval_json" "$events_out" \
+    "${work_dir}/agy-cli.log" "$CODEX_TIMEOUT" "$AGY_MODEL" "$AGY_EFFORT" "auto" "1" "1" ""; then
+    eval_exec_ok=1
+  fi
+else
+  printf '[%s] 开始 Codex 深度流程评估（repo=%s, model=%s, effort=%s, profile=%s）...\n' \
+    "$("$DATE_BIN" '+%F %T')" "$REPO_LABEL" "$CODEX_MODEL" "${CODEX_REASONING_EFFORT:-(默认)}" "$CODEX_PROFILE_DIR"
+  if "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_out"; then
+    eval_exec_ok=1
+  fi
+fi
 
-if ! "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_out" \
+if (( eval_exec_ok == 0 )) \
   || [[ ! -s "$eval_json" ]] \
   || ! "$JQ_BIN" -e 'type == "object" and (.executive_summary | type == "string") and (.gongcao_optimizations | type == "array")' "$eval_json" >/dev/null 2>&1; then
-  printf '错误：Codex 评估执行失败或输出不符合 Schema（日志：%s）\n' "$events_out" >&2
+  printf '错误：%s 评估执行失败或输出不符合 Schema（日志：%s）\n' "$EVAL_ENGINE" "$events_out" >&2
   exit 1
 fi
 

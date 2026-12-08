@@ -25,7 +25,22 @@ resolve_bin() {
   printf '%s' "$resolved"
 }
 
-CODEX_BIN="$(resolve_bin codex)"
+REVIEW_ENGINE="${REVIEW_ENGINE:-${AGENT_ENGINE:-codex}}"
+case "$REVIEW_ENGINE" in
+  agy|codex) ;;
+  *)
+    printf '错误：REVIEW_ENGINE=%q 无效，支持 agy 和 codex。\n' "$REVIEW_ENGINE" >&2
+    exit 2
+    ;;
+esac
+
+if [[ "$REVIEW_ENGINE" == "agy" ]]; then
+  AGY_BIN="$(resolve_bin agy)"
+  CODEX_BIN=""
+else
+  CODEX_BIN="$(resolve_bin codex)"
+  AGY_BIN=""
+fi
 JQ_BIN="$(resolve_bin jq)"
 GIT_BIN="$(resolve_bin git)"
 GREP_BIN="$(resolve_bin grep)"
@@ -51,9 +66,15 @@ STATE_BASE="${STATE_BASE:-${GONGCAO_HOME}/state}"
 
 # shellcheck source=lib/codex-profile.sh
 source "${SCRIPT_DIR}/lib/codex-profile.sh"
+# shellcheck source=lib/agy-runner.sh
+source "${SCRIPT_DIR}/lib/agy-runner.sh"
 # shellcheck source=lib/git-worktree.sh
 source "${SCRIPT_DIR}/lib/git-worktree.sh"
-init_codex_review_profile "codex-review-loop.sh" "${1:-run}"
+if [[ "$REVIEW_ENGINE" == "agy" ]]; then
+  init_agy_review_profile "codex-review-loop.sh" "${1:-run}"
+else
+  init_codex_review_profile "codex-review-loop.sh" "${1:-run}"
+fi
 
 REPO="${REPO:-}"                         # 目标 GitHub 仓库 "owner/repo"
 REPO_NAME="${REPO_NAME:-}"               # 可选：~/.gongcao/repos/<REPO_NAME>
@@ -69,6 +90,9 @@ ALLOW_SKIP_E2E="${ALLOW_SKIP_E2E:-1}"     # 1=评审确认免 E2E 或已有祖�
 CODEX_MODEL="${CODEX_MODEL:-gpt-6.2-sol}" # 默认使用 GPT-6.2-Sol
 CODEX_REASONING_EFFORT="${CODEX_REASONING_EFFORT:-xhigh}" # 默认推理强度 xhigh
 CODEX_REREVIEW_REASONING_EFFORT="${CODEX_REREVIEW_REASONING_EFFORT:-high}" # 第 2 轮及以上复审推理强度（high 兼顾收敛速度与 E2E 前置缺陷拦截，减少 E2E 后被终审打回）
+AGY_MODEL="${AGY_REVIEW_MODEL:-${AGY_MODEL:-gemini-4-hydrogen-xhigh}}"
+AGY_EFFORT="${AGY_REVIEW_EFFORT:-${AGY_EFFORT:-}}"
+AGY_REREVIEW_EFFORT="${AGY_REREVIEW_EFFORT:-$AGY_EFFORT}"
 CODEX_SANDBOX="${CODEX_SANDBOX:-read-only}"
 CODEX_TIMEOUT="${CODEX_TIMEOUT:-15m}"    # 单次 codex 评审超时上限，防止进程卡死
 MAX_DIFF_BYTES="${MAX_DIFF_BYTES:-60000}" # 嵌入 prompt 的 diff 最大字节数（超长截断，Codex 可在 worktree 中查完整 diff）
@@ -141,10 +165,16 @@ gh_state() {
   "$GH_STATE_BIN" "$@"
 }
 
-printf '[%s] 启动 codex-review-loop\n' "$("$DATE_BIN" '+%F %T')"
-printf '  Codex 命令 : %s (model=%s, effort=%s, rereview_effort=%s, sandbox=%s)\n' \
-  "$CODEX_BIN" "${CODEX_MODEL:-(codex 默认)}" "${CODEX_REASONING_EFFORT:-(默认)}" "${CODEX_REREVIEW_REASONING_EFFORT:-(同默认)}" "$CODEX_SANDBOX"
-printf '  Codex 配置 : %s\n' "$CODEX_PROFILE_DIR"
+printf '[%s] 启动 codex-review-loop (engine=%s)\n' "$("$DATE_BIN" '+%F %T')" "$REVIEW_ENGINE"
+if [[ "$REVIEW_ENGINE" == "agy" ]]; then
+  printf '  agy 命令   : %s (model=%s, effort=%s, rereview_effort=%s, sandbox=1)\n' \
+    "$AGY_BIN" "${AGY_MODEL:-(agy 默认)}" "${AGY_EFFORT:-(默认)}" "${AGY_REREVIEW_EFFORT:-(同默认)}"
+  printf '  agy 配置   : %s\n' "$AGY_PROFILE_DIR"
+else
+  printf '  Codex 命令 : %s (model=%s, effort=%s, rereview_effort=%s, sandbox=%s)\n' \
+    "$CODEX_BIN" "${CODEX_MODEL:-(codex 默认)}" "${CODEX_REASONING_EFFORT:-(默认)}" "${CODEX_REREVIEW_REASONING_EFFORT:-(同默认)}" "$CODEX_SANDBOX"
+  printf '  Codex 配置 : %s\n' "$CODEX_PROFILE_DIR"
+fi
 printf '  工作主目录 : %s\n' "$GONGCAO_HOME"
 printf '  主仓库目录 : %s\n' "$REPO_ROOT"
 printf '  评审档案根 : %s\n' "$REVIEWS_ROOT"
@@ -1340,7 +1370,26 @@ EOF
   codex_ok=0
   codex_rc=0
   validation_error=""
-  if "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "$ENV_BIN" "TMPDIR=${review_tmpdir}" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
+  review_exec_ok=0
+  if [[ "$REVIEW_ENGINE" == "agy" ]]; then
+    agy_round_effort="$AGY_EFFORT"
+    if (( current_round >= 2 )) && [[ -n "$AGY_REREVIEW_EFFORT" ]]; then
+      agy_round_effort="$AGY_REREVIEW_EFFORT"
+    fi
+    if run_agy_structured_exec "$review_wt" "$prompt_file" "$schema_file" "$verdict_file" "$events_file" \
+      "${review_dir}/agy-cli-${run_ts}.log" "$CODEX_TIMEOUT" "$AGY_MODEL" "$agy_round_effort" "auto" "1" "1" "$review_tmpdir"; then
+      review_exec_ok=1
+    else
+      codex_rc=$?
+    fi
+  else
+    if "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "$ENV_BIN" "TMPDIR=${review_tmpdir}" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
+      review_exec_ok=1
+    else
+      codex_rc=$?
+    fi
+  fi
+  if (( review_exec_ok == 1 )); then
     if [[ -s "$verdict_file" ]] && validation_error="$("$JQ_BIN" -e -L "$SCRIPT_DIR" \
       --arg lite_review "$lite_review_state" \
       --argjson prior_defects "$prior_defects" \

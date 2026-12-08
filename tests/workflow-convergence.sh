@@ -1686,4 +1686,100 @@ REVIEWS_ROOT="$orphan_rev2" run_loop review
 jq -e '.round == 2 and .cycle_round == 1 and .consecutive_rejections == 1' "$orphan_rev2/pr-7/meta.json" >/dev/null \
   || { cat "$orphan_rev2/pr-7/meta.json" >&2; fail '16b 缺 consecutive_rejections.txt 时应按 round-history.jsonl 重建并忽略孤儿 verdict'; }
 
+# 17. 全链路 agy 引擎支持（REVIEW_ENGINE / E2E_ENGINE / FINAL_GATE_ENGINE = agy）与超长 prompt 文件路径兜底
+mkdir -p "$fixture/home/agy/.gemini"
+cat > "$fixture/bin/agy" <<'EOF'
+#!/usr/bin/bash
+set -euo pipefail
+prompt=""
+schema=""
+gemini_dir=""
+sandbox_flag="0"
+while (( $# > 0 )); do
+  case "$1" in
+    --gemini_dir=*) gemini_dir="${1#*=}"; shift ;;
+    -p) prompt="$2"; shift 2 ;;
+    --json-schema) schema="$2"; shift 2 ;;
+    --sandbox) sandbox_flag="1"; shift ;;
+    --app_data_dir=*|--mode|--output-format|--print-timeout|--log-file|--model|--effort|--add-dir)
+      if [[ "$1" == *=* ]]; then shift; else shift 2; fi ;;
+    --disable-slash-commands|--dangerously-skip-permissions) shift ;;
+    *) shift ;;
+  esac
+done
+expected_gemini="$(cd -- "$GONGCAO_HOME/agy/.gemini" && pwd -P)"
+actual_gemini="$(cd -- "$gemini_dir" && pwd -P)"
+[[ "$actual_gemini" == "$expected_gemini" ]] || { printf 'wrong agy gemini_dir: %s\n' "$gemini_dir" >&2; exit 9; }
+printf '%s' "$prompt" > "$MOCK_DIR/last-agy-prompt"
+printf 'sandbox=%s\n' "$sandbox_flag" > "$MOCK_DIR/last-agy-flags"
+
+case "$schema" in
+  *reviews*/*)
+    printf '%s\n' agy-review >> "$MOCK_DIR/calls"
+    payload="$(cat "$MOCK_DIR/verdict.json")"
+    ;;
+  *e2e*/*)
+    printf '%s\n' agy-e2e >> "$MOCK_DIR/calls"
+    payload="$(cat "$MOCK_DIR/e2e.json")"
+    ;;
+  *final*/*)
+    printf '%s\n' agy-final >> "$MOCK_DIR/calls"
+    payload="$(cat "$MOCK_DIR/final.json")"
+    ;;
+  *)
+    printf '%s\n' agy-other >> "$MOCK_DIR/calls"
+    payload='{"ok":true}'
+    ;;
+esac
+printf '{"event":"init","conversation_id":"mock-conv"}\n'
+jq -nc --argjson obj "$payload" '{"event":"result","result":{"status":"SUCCESS","structured_output":$obj}}'
+EOF
+chmod +x "$fixture/bin/agy"
+
+jq -n '{
+  verdict:"approve", summary:"agy review pass", e2e_decision:"run_e2e", e2e_decision_reason:"need e2e",
+  e2e_checks:["E1"], requires_human_decision:false, requirements_coverage:[], non_blocking_notes:[], blocking_issues:[]
+}' > "$fixture/verdict.json"
+jq -n '{
+  verdict:"pass", prerequisites_verified:true, summary:"agy e2e pass", environment:"fixture",
+  failure_stage:"", reproducible_in_dev_sandbox:true,
+  scenarios:[{id:"E1", name:"e1", status:"passed", details:"ok", evidence_paths:[]}],
+  failure_details:[], remaining_risks:[], evidence_paths:[]
+}' > "$fixture/e2e.json"
+jq -n '{
+  verdict:"merge", summary:"agy final pass", merge_method:"merge", merge_method_reason:"default",
+  pr_title:"feat: agy", pr_body:"Closes #42", issue_closing_note:"done",
+  blocking_issues:[], non_blocking_notes:[], follow_up_issues:[], queue_next_issues:[]
+}' > "$fixture/final.json"
+
+set_pr_body "Closes #42 agy full-pipeline check"
+AGENT_ENGINE=agy REVIEWS_ROOT="$fixture/reviews-agy" run_loop review
+assert_calls 1 agy-review
+grep -Fq 'sandbox=1' "$fixture/last-agy-flags" || fail '17a agy review 应启用 --sandbox'
+
+AGENT_ENGINE=agy CODEX_E2E_BYPASS_APPROVALS=1 E2E_ROOT="$fixture/e2e-agy" run_loop e2e 1
+assert_calls 1 agy-e2e
+grep -Fq 'sandbox=0' "$fixture/last-agy-flags" || fail '17b agy e2e bypass=1 不应启用 --sandbox'
+
+AGENT_ENGINE=agy AUTO_MERGE=0 FINAL_ROOT="$fixture/final-agy" run_loop final-gate
+assert_calls 1 agy-final
+grep -Fq 'sandbox=1' "$fixture/last-agy-flags" || fail '17c agy final-gate 应启用 --sandbox'
+
+# 17d. 超过 110 KiB 的超长 prompt 应自动转为 --add-dir + 读取路径，避免 Linux MAX_ARG_STRLEN (E2BIG)
+big_prompt="$fixture/big-prompt.md"
+python3 -c 'print("A" * 125000)' > "$big_prompt"
+(
+  source "$fixture/workflow/lib/agy-runner.sh"
+  AGY_BIN="$fixture/bin/agy"
+  JQ_BIN="$(command -v jq)"
+  TIMEOUT_BIN="$(command -v timeout)"
+  ENV_BIN="$(command -v env)"
+  SCRIPT_DIR="$fixture/workflow"
+  init_agy_review_profile "test" run
+  run_agy_structured_exec "$fixture/repo" "$big_prompt" "$fixture/dummy-schema.json" \
+    "$fixture/big-out.json" "$fixture/big-events.jsonl" "$fixture/big.log" "30s" "gemini-4-hydrogen-xhigh" "" "auto" "1" "1" ""
+)
+grep -Fq "$big_prompt" "$fixture/last-agy-prompt" || fail '17d 超长 prompt 未转为文件路径引导模式'
+jq -e '.ok == true' "$fixture/big-out.json" >/dev/null || fail '17d 超长 prompt 结构化输出提取失败'
+
 printf 'workflow convergence tests passed\n'

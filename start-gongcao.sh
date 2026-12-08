@@ -39,11 +39,19 @@ if [[ -z "$REPO_ARG" || "$REPO_ARG" == "-h" || "$REPO_ARG" == "--help" ]]; then
 
 可选透传环境变量:
   GONGCAO_HOME       默认 ~/.gongcao
-  CODEX_REVIEW_HOME  评审/E2E/终审专用 Codex 目录，默认 ~/.gongcao/codex-review
+  AGENT_ENGINE       全链路默认执行器 agy 或 codex，默认 agy（可由下方分阶段变量单独覆盖）
+  DEV_ENGINE         开发执行器 agy 或 codex，默认继承 AGENT_ENGINE
+  REVIEW_ENGINE      评审执行器 agy 或 codex，默认继承 AGENT_ENGINE
+  E2E_ENGINE         E2E 执行器 agy 或 codex，默认继承 AGENT_ENGINE
+  FINAL_GATE_ENGINE  终审执行器 agy 或 codex，默认继承 AGENT_ENGINE
+  RELEASE_ENGINE     发布验收执行器 agy 或 codex，默认继承 AGENT_ENGINE
+  AGY_HOME           agy 默认配置目录，默认 ~/.gongcao/agy
+  AGY_REVIEW_HOME    可选：评审/E2E/终审/发布专用 agy 目录（留空优先 ~/.gongcao/agy-review，否则复用 ~/.gongcao/agy）
+  AGY_MODEL          可选：agy 模型（默认 gemini-4-hydrogen-xhigh）
+  CODEX_REVIEW_HOME  评审/E2E/终审专用 Codex 目录，默认 ~/.gongcao/codex-review（仅任一阶段用 codex 时需要）
   DRY_RUN            默认 0（设为 1 可全链路演练）
   POLL_INTERVAL      默认 60
   BASE_BRANCH        可选基准分支
-  DEV_ENGINE         开发执行器 codex 或 agy，默认 codex
   DEV_CONCURRENCY    Dev 并发 worker 数量，默认 2（设为 1 可退回单 worker；设为 2+ 在 dev 窗口自动分屏启动多个并行 worker）
   MAX_INFLIGHT_PRS   可选：下游在途 PR 背压上限（默认 0 不限；仅限流新 todo，changes-requested 返工不受限）
   E2E_ENV_FILE       可选：项目私有 E2E 环境说明文件路径
@@ -115,14 +123,30 @@ case "$ACTION" in
     ;;
 
   start)
-    dev_engine="${DEV_ENGINE:-codex}"
-    case "$dev_engine" in
-      agy|codex) ;;
-      *)
-        printf '错误：DEV_ENGINE=%q 无效，支持 agy 和 codex。\n' "$dev_engine" >&2
-        exit 2
-        ;;
-    esac
+    agent_engine="${AGENT_ENGINE:-agy}"
+    dev_engine="${DEV_ENGINE:-$agent_engine}"
+    review_engine="${REVIEW_ENGINE:-$agent_engine}"
+    e2e_engine="${E2E_ENGINE:-$agent_engine}"
+    final_gate_engine="${FINAL_GATE_ENGINE:-$agent_engine}"
+    release_engine="${RELEASE_ENGINE:-$agent_engine}"
+
+    for _eng_spec in \
+      "AGENT_ENGINE:${agent_engine}" \
+      "DEV_ENGINE:${dev_engine}" \
+      "REVIEW_ENGINE:${review_engine}" \
+      "E2E_ENGINE:${e2e_engine}" \
+      "FINAL_GATE_ENGINE:${final_gate_engine}" \
+      "RELEASE_ENGINE:${release_engine}"; do
+      _eng_name="${_eng_spec%%:*}"
+      _eng_val="${_eng_spec#*:}"
+      case "$_eng_val" in
+        agy|codex) ;;
+        *)
+          printf '错误：%s=%q 无效，支持 agy 和 codex。\n' "$_eng_name" "$_eng_val" >&2
+          exit 2
+          ;;
+      esac
+    done
 
     if "$TMUX_BIN" has-session -t "$SESSION_NAME" 2>/dev/null; then
       printf 'tmux 会话 %s 已在运行！使用下面命令进入查看：\n' "$SESSION_NAME"
@@ -136,24 +160,43 @@ case "$ACTION" in
       exit 1
     fi
 
-    codex_review_home="${CODEX_REVIEW_HOME:-${GONGCAO_HOME}/codex-review}"
-    if [[ ! -d "$codex_review_home" ]]; then
-      printf '错误：请先运行 %q login 初始化评审/E2E/终审专用 Codex 目录 %s（避免使用个人默认 ~/.codex）。\n' \
-        "${SCRIPT_DIR}/codex-review-loop.sh" "$codex_review_home" >&2
-      exit 1
+    if [[ "$review_engine" == "codex" || "$e2e_engine" == "codex" || "$final_gate_engine" == "codex" || "$release_engine" == "codex" ]]; then
+      codex_review_home="${CODEX_REVIEW_HOME:-${GONGCAO_HOME}/codex-review}"
+      if [[ ! -d "$codex_review_home" ]]; then
+        printf '错误：请先运行 %q login 初始化评审/E2E/终审专用 Codex 目录 %s（避免使用个人默认 ~/.codex）。\n' \
+          "${SCRIPT_DIR}/codex-review-loop.sh" "$codex_review_home" >&2
+        exit 1
+      fi
+    fi
+
+    if [[ "$review_engine" == "agy" || "$e2e_engine" == "agy" || "$final_gate_engine" == "agy" || "$release_engine" == "agy" ]]; then
+      agy_review_home="${AGY_REVIEW_HOME:-}"
+      if [[ -z "$agy_review_home" ]]; then
+        if [[ -d "${GONGCAO_HOME}/agy-review" ]]; then
+          agy_review_home="${GONGCAO_HOME}/agy-review"
+        else
+          agy_review_home="${AGY_HOME:-${GONGCAO_HOME}/agy}"
+        fi
+      fi
+      if [[ ! -d "$agy_review_home" ]]; then
+        printf '错误：请先运行 %q login 初始化 agy 目录 %s。\n' \
+          "${SCRIPT_DIR}/agy-issue-loop.sh" "$agy_review_home" >&2
+        exit 1
+      fi
     fi
 
     "$MKDIR_BIN" -p "$STATE_ROOT"
     "$TOUCH_BIN" "$ACTIVITY_LOG"
 
     # 拼装共享环境前缀
-    env_prefix="REPO=$(printf '%q' "$REPO_ARG") GONGCAO_HOME=$(printf '%q' "$GONGCAO_HOME") DRY_RUN=$(printf '%q' "$DRY_RUN") POLL_INTERVAL=$(printf '%q' "$POLL_INTERVAL")"
+    env_prefix="REPO=$(printf '%q' "$REPO_ARG") GONGCAO_HOME=$(printf '%q' "$GONGCAO_HOME") DRY_RUN=$(printf '%q' "$DRY_RUN") POLL_INTERVAL=$(printf '%q' "$POLL_INTERVAL") AGENT_ENGINE=$(printf '%q' "$agent_engine")"
     [[ -n "$BASE_BRANCH" ]] && env_prefix+=" BASE_BRANCH=$(printf '%q' "$BASE_BRANCH")"
-    [[ -n "${CODEX_REVIEW_HOME:-}" ]] && env_prefix+=" CODEX_REVIEW_HOME=$(printf '%q' "$CODEX_REVIEW_HOME")"
-    [[ -n "${AUTO_EVALUATE_ON_MERGE:-}" ]] && env_prefix+=" AUTO_EVALUATE_ON_MERGE=$(printf '%q' "$AUTO_EVALUATE_ON_MERGE")"
-    [[ -n "${AUTO_EVALUATE_MODE:-}" ]] && env_prefix+=" AUTO_EVALUATE_MODE=$(printf '%q' "$AUTO_EVALUATE_MODE")"
-    [[ -n "${TODO_ALIAS_LABELS:-}" ]] && env_prefix+=" TODO_ALIAS_LABELS=$(printf '%q' "$TODO_ALIAS_LABELS")"
-    final_env_prefix="$env_prefix"
+    for name in CODEX_REVIEW_HOME AGY_HOME AGY_REVIEW_HOME AGY_MODEL AGY_EFFORT AGY_REVIEW_MODEL AGY_E2E_MODEL AGY_FINAL_GATE_MODEL AGY_RELEASE_MODEL AUTO_EVALUATE_ON_MERGE AUTO_EVALUATE_MODE TODO_ALIAS_LABELS; do
+      if [[ -n "${!name:-}" ]]; then
+        env_prefix+=" ${name}=$(printf '%q' "${!name}")"
+      fi
+    done
+    final_env_prefix="$env_prefix FINAL_GATE_ENGINE=$(printf '%q' "$final_gate_engine")"
     for name in AUTO_MERGE REQUIRE_OWNER_MERGE_APPROVAL MERGE_APPROVERS HOLD_MERGE_LABEL AUTO_QUEUE_NEXT_ISSUES MAX_QUEUED_NEXT_ISSUES; do
       if [[ -n "${!name:-}" ]]; then
         final_env_prefix+=" ${name}=$(printf '%q' "${!name}")"
@@ -170,6 +213,12 @@ case "$ACTION" in
     [[ -n "${MAX_INFLIGHT_PRS:-}" ]] && dev_env_prefix+=" MAX_INFLIGHT_PRS=$(printf '%q' "$MAX_INFLIGHT_PRS")"
     if [[ "$dev_engine" == "codex" ]]; then
       for name in CODEX_MODEL CODEX_REASONING_EFFORT CODEX_REWORK_REASONING_EFFORT CODEX_DEV_TIMEOUT DEV_SESSION_MAX_BYTES; do
+        if [[ -n "${!name:-}" ]]; then
+          dev_env_prefix+=" ${name}=$(printf '%q' "${!name}")"
+        fi
+      done
+    else
+      for name in AGY_MODE AGY_SKIP_PERMISSIONS DEV_TIMEOUT DEV_SESSION_MAX_BYTES; do
         if [[ -n "${!name:-}" ]]; then
           dev_env_prefix+=" ${name}=$(printf '%q' "${!name}")"
         fi
@@ -191,10 +240,10 @@ case "$ACTION" in
 
     # 窗口 1：review (codex-review-loop.sh)
     "$TMUX_BIN" new-window -t "$SESSION_NAME:" -n "review" \
-      "${env_prefix} $(printf '%q' "${SCRIPT_DIR}/codex-review-loop.sh")"
+      "${env_prefix} REVIEW_ENGINE=$(printf '%q' "$review_engine") $(printf '%q' "${SCRIPT_DIR}/codex-review-loop.sh")"
 
     # 窗口 2：e2e (codex-e2e-loop.sh)
-    e2e_env_prefix="$env_prefix"
+    e2e_env_prefix="$env_prefix E2E_ENGINE=$(printf '%q' "$e2e_engine")"
     for name in E2E_ENV_FILE E2E_PREFLIGHT_CMD E2E_CLEANUP_CMD E2E_ON_CRASH_CLEANUP_CMD; do
       if [[ -n "${!name:-}" ]]; then
         e2e_env_prefix+=" ${name}=$(printf '%q' "${!name}")"
@@ -207,7 +256,7 @@ case "$ACTION" in
     "$TMUX_BIN" new-window -t "$SESSION_NAME:" -n "final-gate" \
       "${final_env_prefix} $(printf '%q' "${SCRIPT_DIR}/codex-final-gate-loop.sh")"
 
-    release_env_prefix="$env_prefix"
+    release_env_prefix="$env_prefix RELEASE_ENGINE=$(printf '%q' "$release_engine")"
     if [[ -n "${RELEASE_ACCEPTANCE_RUNNER:-}" ]]; then
       release_env_prefix+=" RELEASE_ACCEPTANCE_RUNNER=$(printf '%q' "$RELEASE_ACCEPTANCE_RUNNER")"
     fi
@@ -223,6 +272,8 @@ case "$ACTION" in
     "$TMUX_BIN" select-window -t "${SESSION_NAME}:monitor"
 
     printf '已启动全链路 tmux 会话: %s\n' "$SESSION_NAME"
+    printf '  引擎配置 : dev=%s | review=%s | e2e=%s | final-gate=%s | release=%s\n' \
+      "$dev_engine" "$review_engine" "$e2e_engine" "$final_gate_engine" "$release_engine"
     printf '  窗口列表 : dev | review | e2e | final-gate | release | monitor\n'
     printf '  进入看板 : %s attach-session -t %s\n' "$TMUX_BIN" "$SESSION_NAME"
     printf '  切换窗口 : Ctrl+b 然后按 w 列表选择\n'

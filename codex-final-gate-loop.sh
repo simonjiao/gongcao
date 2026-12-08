@@ -25,7 +25,23 @@ resolve_bin() {
   printf '%s' "$resolved"
 }
 
-CODEX_BIN="$(resolve_bin codex)"
+FINAL_GATE_ENGINE="${FINAL_GATE_ENGINE:-${AGENT_ENGINE:-codex}}"
+case "$FINAL_GATE_ENGINE" in
+  agy|codex) ;;
+  *)
+    printf '错误：FINAL_GATE_ENGINE=%q 无效，支持 agy 和 codex。\n' "$FINAL_GATE_ENGINE" >&2
+    exit 2
+    ;;
+esac
+
+if [[ "$FINAL_GATE_ENGINE" == "agy" ]]; then
+  AGY_BIN="$(resolve_bin agy)"
+  CODEX_BIN=""
+else
+  CODEX_BIN="$(resolve_bin codex)"
+  AGY_BIN=""
+fi
+ENV_BIN="$(resolve_bin env)"
 JQ_BIN="$(resolve_bin jq)"
 GIT_BIN="$(resolve_bin git)"
 GREP_BIN="$(resolve_bin grep)"
@@ -49,9 +65,15 @@ STATE_BASE="${STATE_BASE:-${GONGCAO_HOME}/state}"
 
 # shellcheck source=lib/codex-profile.sh
 source "${SCRIPT_DIR}/lib/codex-profile.sh"
+# shellcheck source=lib/agy-runner.sh
+source "${SCRIPT_DIR}/lib/agy-runner.sh"
 # shellcheck source=lib/git-worktree.sh
 source "${SCRIPT_DIR}/lib/git-worktree.sh"
-init_codex_review_profile "codex-final-gate-loop.sh" "${1:-run}"
+if [[ "$FINAL_GATE_ENGINE" == "agy" ]]; then
+  init_agy_review_profile "codex-final-gate-loop.sh" "${1:-run}"
+else
+  init_codex_review_profile "codex-final-gate-loop.sh" "${1:-run}"
+fi
 
 REPO="${REPO:-}"                             # 目标 GitHub 仓库 "owner/repo"
 REPO_NAME="${REPO_NAME:-}"                   # 可选：~/.gongcao/repos/<REPO_NAME>
@@ -68,6 +90,8 @@ REVIEW_COMMENT_MARKER="${REVIEW_COMMENT_MARKER:-<!-- codex-review-comment -->}"
 E2E_EVIDENCE_BRANCH="${E2E_EVIDENCE_BRANCH:-qa/e2e-evidence}"
 CODEX_MODEL="${CODEX_MODEL:-gpt-6.2-sol}"
 CODEX_REASONING_EFFORT="${CODEX_REASONING_EFFORT:-xhigh}"
+AGY_MODEL="${AGY_FINAL_GATE_MODEL:-${AGY_MODEL:-gemini-4-hydrogen-xhigh}}"
+AGY_EFFORT="${AGY_FINAL_GATE_EFFORT:-${AGY_EFFORT:-}}"
 CODEX_SANDBOX="${CODEX_SANDBOX:-read-only}"
 CODEX_TIMEOUT="${CODEX_TIMEOUT:-15m}"
 AUTO_MERGE="${AUTO_MERGE:-1}"                # 1=终审通过后自动转 Ready 并合并；0=仅更新信息并标 agy:ready-to-merge
@@ -156,10 +180,16 @@ gh_state() {
   "$GH_STATE_BIN" "$@"
 }
 
-printf '[%s] 启动 codex-final-gate-loop\n' "$("$DATE_BIN" '+%F %T')"
-printf '  Codex 命令 : %s (model=%s, effort=%s, sandbox=%s, timeout=%s)\n' \
-  "$CODEX_BIN" "${CODEX_MODEL:-(codex 默认)}" "${CODEX_REASONING_EFFORT:-(默认)}" "$CODEX_SANDBOX" "$CODEX_TIMEOUT"
-printf '  Codex 配置 : %s\n' "$CODEX_PROFILE_DIR"
+printf '[%s] 启动 codex-final-gate-loop (engine=%s)\n' "$("$DATE_BIN" '+%F %T')" "$FINAL_GATE_ENGINE"
+if [[ "$FINAL_GATE_ENGINE" == "agy" ]]; then
+  printf '  agy 命令   : %s (model=%s, effort=%s, sandbox=1, timeout=%s)\n' \
+    "$AGY_BIN" "${AGY_MODEL:-(agy 默认)}" "${AGY_EFFORT:-(默认)}" "$CODEX_TIMEOUT"
+  printf '  agy 配置   : %s\n' "$AGY_PROFILE_DIR"
+else
+  printf '  Codex 命令 : %s (model=%s, effort=%s, sandbox=%s, timeout=%s)\n' \
+    "$CODEX_BIN" "${CODEX_MODEL:-(codex 默认)}" "${CODEX_REASONING_EFFORT:-(默认)}" "$CODEX_SANDBOX" "$CODEX_TIMEOUT"
+  printf '  Codex 配置 : %s\n' "$CODEX_PROFILE_DIR"
+fi
 printf '  工作主目录 : %s\n' "$GONGCAO_HOME"
 printf '  主仓库目录 : %s\n' "$REPO_ROOT"
 printf '  终审档案根 : %s\n' "$FINAL_ROOT"
@@ -670,7 +700,18 @@ EOF
   c_args+=(-)
 
   local c_ok=0
-  if "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CONFLICT_RESOLVE_TIMEOUT" "${CODEX_CMD[@]}" "${c_args[@]}" < "$triage_prompt" > "$triage_events"; then
+  local c_exec_ok=0
+  if [[ "$FINAL_GATE_ENGINE" == "agy" ]]; then
+    if run_agy_structured_exec "$resolve_wt" "$triage_prompt" "$triage_schema" "$triage_decision" "$triage_events" \
+      "${triage_events%.jsonl}.agy.log" "$CONFLICT_RESOLVE_TIMEOUT" "$AGY_MODEL" "$AGY_EFFORT" "accept-edits" "1" "1" ""; then
+      c_exec_ok=1
+    fi
+  else
+    if "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CONFLICT_RESOLVE_TIMEOUT" "${CODEX_CMD[@]}" "${c_args[@]}" < "$triage_prompt" > "$triage_events"; then
+      c_exec_ok=1
+    fi
+  fi
+  if (( c_exec_ok == 1 )); then
     if [[ -s "$triage_decision" ]] && "$JQ_BIN" -e '.action == "resolved" or .action == "requeue_dev" or .action == "blocked"' "$triage_decision" >/dev/null 2>&1; then
       c_ok=1
     fi
@@ -1924,12 +1965,25 @@ EOF
 
   codex_ok=0
   codex_rc=0
-  if "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
+  final_exec_ok=0
+  if [[ "$FINAL_GATE_ENGINE" == "agy" ]]; then
+    if run_agy_structured_exec "$final_wt" "$prompt_file" "$schema_file" "$decision_file" "$events_file" \
+      "${final_dir}/agy-cli-${run_ts}.log" "$CODEX_TIMEOUT" "$AGY_MODEL" "$AGY_EFFORT" "auto" "1" "1" ""; then
+      final_exec_ok=1
+    else
+      codex_rc=$?
+    fi
+  else
+    if "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
+      final_exec_ok=1
+    else
+      codex_rc=$?
+    fi
+  fi
+  if (( final_exec_ok == 1 )); then
     if [[ -s "$decision_file" ]] && "$JQ_BIN" -e '.verdict == "merge" or .verdict == "require_e2e" or .verdict == "request_changes" or .verdict == "blocked"' "$decision_file" >/dev/null 2>&1; then
       codex_ok=1
     fi
-  else
-    codex_rc=$?
   fi
 
   if (( codex_ok == 0 )); then
