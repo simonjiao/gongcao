@@ -7,10 +7,10 @@
 | 文件 | 注入阶段 | 建议放置的内容 |
 | --- | --- | --- |
 | `common.md` | 全部阶段（精简！） | 项目核心能力边界、安全与兼容不变量、命名准则 |
-| `dev.md` | `lib/issue-loop.sh` | 技术栈实现约束、定位器契约、本地验证与轻量 QA 入口约定 |
-| `review.md` | `codex-review-loop.sh` | 项目专属评审红线、测试层级与 Test Finalization 要求 |
-| `e2e.md` | `codex-e2e-loop.sh` | 真实引擎/浏览器交互纪律、入口脚本复用与资源清理约束 |
-| `final-gate.md` | `codex-final-gate-loop.sh` | 发布手册、CHANGELOG 风格、单包交付与发版保护门禁 |
+| `dev.md` | `issue-loop.sh` / `lib/issue-loop.sh` | 技术栈实现约束、定位器契约、本地验证与轻量 QA 入口约定 |
+| `review.md` | `review-loop.sh` | 项目专属评审红线、测试层级与 Test Finalization 要求 |
+| `e2e.md` | `e2e-loop.sh` | 真实引擎/浏览器交互纪律、入口脚本复用与资源清理约束 |
+| `final-gate.md` | `final-gate-loop.sh` | 发布手册、CHANGELOG 风格、单包交付与发版保护门禁 |
 
 ## 本机私有覆写（不入 Git）
 

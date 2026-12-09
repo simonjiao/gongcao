@@ -1,5 +1,5 @@
 # 授权维护者（Owner / Maintainer）评论提取与格式化公共库
-# 供 lib/issue-loop.sh、codex-review-loop.sh、codex-e2e-loop.sh 共用。
+# 供 lib/issue-loop.sh、review-loop.sh、e2e-loop.sh 共用。
 
 extract_owner_notes_md() {
   local jq_bin="$1"

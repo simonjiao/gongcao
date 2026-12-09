@@ -1,5 +1,5 @@
 # 宿主机确定性 Diff 分类统计、Issue 测试估算解析与规模复核信号助手。
-# 供 lib/issue-loop.sh（提交前拦截与 PR 呈现）与 codex-review-loop.sh（评审客观算账）共用。
+# 供 lib/issue-loop.sh（提交前拦截与 PR 呈现）与 review-loop.sh（评审客观算账）共用。
 
 classify_diff_path() {
   local p="$1"

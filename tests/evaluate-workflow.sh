@@ -124,7 +124,7 @@ cat > "$out_file" <<'JSON'
   "gongcao_optimizations": [
     {
       "priority": "P1",
-      "target_files": ["codex-e2e-loop.sh"],
+      "target_files": ["e2e-loop.sh"],
       "title": "记录 E2E 崩溃尾日志到评论",
       "problem": "空 result.json 缺少直接定位信息",
       "proposal": "异常退出时自动摘取 events 末尾 20 行",
@@ -137,14 +137,14 @@ JSON
 EOF
 chmod +x "$fixture/bin/codex"
 
-PATH="$fixture/bin:$PATH" GONGCAO_HOME="$fixture/home" REPO=example/app EVAL_ROOT="$fixture/eval-full" \
+PATH="$fixture/bin:$PATH" GONGCAO_HOME="$fixture/home" EVAL_ENGINE=codex REPO=example/app EVAL_ROOT="$fixture/eval-full" \
   bash "$repo_dir/evaluate-workflow.sh" --state-dir "$fixture/state" --output "$fixture/out-full.md" \
   > "$fixture/full.log" 2>&1 || { cat "$fixture/full.log" >&2; fail '完整评估模式失败'; }
 grep -Fq '健康度 78 / 100' "$fixture/out-full.md" || fail '完整报告缺少健康度'
 grep -Fq '### [P1] 记录 E2E 崩溃尾日志到评论' "$fixture/out-full.md" || fail '完整报告缺少优化建议'
 
 # 4. 未初始化 codex-review 目录时完整模式应报错而非回退 ~/.codex
-if PATH="$fixture/bin:$PATH" GONGCAO_HOME="$fixture/home" CODEX_REVIEW_HOME="$fixture/missing-dir" REPO=example/app \
+if PATH="$fixture/bin:$PATH" GONGCAO_HOME="$fixture/home" EVAL_ENGINE=codex CODEX_REVIEW_HOME="$fixture/missing-dir" REPO=example/app \
   bash "$repo_dir/evaluate-workflow.sh" --state-dir "$fixture/state" > "$fixture/missing.log" 2>&1; then
   fail '未初始化评审目录时不应启动完整模式'
 fi

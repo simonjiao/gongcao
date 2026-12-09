@@ -1,6 +1,6 @@
 # 项目私有 E2E 环境配置模板
 # 复制为 ~/.gongcao/e2e/<owner>__<repo>.md（例如 ~/.gongcao/e2e/simonjiao__airdb.md）
-# 该文件只保存在本机 ~/.gongcao/e2e/，不会提交到 GitHub；codex-e2e-loop.sh 会自动读取并注入 Prompt。
+# 该文件只保存在本机 ~/.gongcao/e2e/，不会提交到 GitHub；e2e-loop.sh 会自动读取并注入 Prompt。
 
 ## 目标验收环境
 - Docker / 远端验收主机：`<填写连接方式，例如本机直连 docker / docker context use zapto / ssh zapto>`

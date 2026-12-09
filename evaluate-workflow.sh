@@ -47,7 +47,7 @@ SINCE_DATE=""
 OUTPUT_FILE=""
 FILTER_PRS=()
 
-EVAL_ENGINE="${EVAL_ENGINE:-${AGENT_ENGINE:-codex}}"
+EVAL_ENGINE="${EVAL_ENGINE:-${AGENT_ENGINE:-agy}}"
 case "$EVAL_ENGINE" in
   agy|codex) ;;
   *)
@@ -507,7 +507,7 @@ fi
 当前只读工作目录是 \`gongcao\` 仓库最新代码（\`${SCRIPT_DIR}\`）。请基于下面真实运行的历史指标与逐 PR 异常档案，结合你对 \`gongcao\` 当前脚本与提示词的直接源码核查，找出系统性瓶颈与反复返工根因，并给出**针对 \`gongcao\` 流水线本身（脚本、状态机、提示词、门禁、运维配置）**的可落地优化建议。
 
 ## 评估要求（务必遵守）
-1. **必须核查当前 \`gongcao\` 源码**（如 \`lib/issue-loop.sh\`、\`codex-review-loop.sh\`、\`codex-e2e-loop.sh\`、\`codex-final-gate-loop.sh\`、\`cleanup-merged.sh\`、\`start-gongcao.sh\`），严格区分：
+1. **必须核查当前 \`gongcao\` 源码**（如 \`lib/issue-loop.sh\`、\`review-loop.sh\`、\`e2e-loop.sh\`、\`final-gate-loop.sh\`、\`cleanup-merged.sh\`、\`start-gongcao.sh\`），严格区分：
    - \`already_fixed\`：历史上出现过、但 \`gongcao\` 当前最新代码已经彻底修掉的问题（不要再重复提“已实现过”的建议）；
    - \`partially_mitigated\`：已做过缓解、但仍存在明显缺口的问题；
    - \`open\`：当前最新代码仍然存在的真实短板。

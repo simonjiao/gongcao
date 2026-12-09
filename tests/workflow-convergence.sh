@@ -22,7 +22,7 @@ git -C "$fixture/repo" config user.email test@example.invalid
 git -C "$fixture/repo" commit -qm initial --allow-empty
 git clone -q --bare "$fixture/repo" "$fixture/origin"
 git -C "$fixture/repo" remote add origin "$fixture/origin"
-export MOCK_DIR="$fixture" REPO_DIR="$fixture/repo" REPO=example/fixture
+export MOCK_DIR="$fixture" REPO_DIR="$fixture/repo" REPO=example/fixture AGENT_ENGINE=codex
 export PATH="$fixture/bin:$PATH" GONGCAO_HOME="$fixture/home" INIT_LABELS=0 POLL_INTERVAL=1 PUBLISH_EVIDENCE=0
 export MOCK_SHA="$(git -C "$fixture/repo" rev-parse HEAD)"
 export CODEX_E2E_BYPASS_APPROVALS=0
@@ -217,7 +217,7 @@ chmod +x "$fixture/workflow/gh-state.sh" "$fixture/bin/"*
 run_loop() {
   local loop="$1" polls="${2:-1}" rc=0
   printf '0\n' > "$fixture/sleep-count"
-  MOCK_POLLS="$polls" timeout 20s bash "$fixture/workflow/codex-${loop}-loop.sh" > "$fixture/loop.log" 2>&1 || rc=$?
+  MOCK_POLLS="$polls" timeout 20s bash "$fixture/workflow/${loop}-loop.sh" > "$fixture/loop.log" 2>&1 || rc=$?
   [[ "$rc" == "91" ]] || { cat "$fixture/loop.log" >&2; fail "$loop exit $rc"; }
 }
 
@@ -600,10 +600,10 @@ AUTO_MERGE=0 FINAL_ROOT="$fixture/final-conflict" run_loop final-gate
 assert_calls "$((before_final + 1))" codex-final
 
 # 4. 未初始化评审专用 Codex 目录时必须显式报错，绝不静默回退个人默认 ~/.codex
-if CODEX_REVIEW_HOME="$fixture/missing-codex-review" timeout 10s bash "$fixture/workflow/codex-review-loop.sh" > "$fixture/missing-home.log" 2>&1; then
+if REVIEW_ENGINE=codex CODEX_REVIEW_HOME="$fixture/missing-codex-review" timeout 10s bash "$fixture/workflow/review-loop.sh" > "$fixture/missing-home.log" 2>&1; then
   fail '未初始化 codex-review 目录时不应静默启动'
 fi
-grep -Fq 'codex-review-loop.sh login' "$fixture/missing-home.log" || fail '缺少 codex-review 初始化提示'
+grep -Fq 'review-loop.sh login' "$fixture/missing-home.log" || fail '缺少 codex-review 初始化提示'
 
 # 5. P0-1: 目标 head_sha 不存在时拒绝回退 FETCH_HEAD，不启动评审模型
 before_rev_p0="$(grep -Fxc -- codex-review "$fixture/calls" || true)"
@@ -1852,5 +1852,28 @@ set_pr_body "Closes #42 mismatch check"
 AGENT_ENGINE=agy REVIEWS_ROOT="$fixture/reviews-mismatch" run_loop review
 jq -e '.reason | contains("e2e_plan 数量（1）必须与 e2e_checks 数量（2）严格一致")' "$fixture/reviews-mismatch/pr-7/invalid-report.json" >/dev/null \
   || fail "17g e2e_checks/e2e_plan 长度不一致未给出精确校验原因: $(cat "$fixture/reviews-mismatch/pr-7/invalid-report.json" 2>/dev/null || true)"
+
+# 17h. 规范入口默认走 agy，且兼容旧入口 codex-*-loop.sh 透传已设置的 REVIEW_ENGINE=agy
+jq -n '{
+  verdict:"approve", summary:"default agy check", e2e_decision:"skip_not_needed", e2e_decision_reason:"docs only",
+  e2e_checks:[], requires_human_decision:false, requirements_coverage:[], non_blocking_notes:[], blocking_issues:[]
+}' > "$fixture/verdict.json"
+set_pr_body "Closes #42 default agy entry check"
+before_default_agy="$(grep -Fxc -- agy-review "$fixture/calls" || true)"
+printf '0\n' > "$fixture/sleep-count"
+rc_def=0
+env -u AGENT_ENGINE -u REVIEW_ENGINE MOCK_POLLS=1 REVIEWS_ROOT="$fixture/reviews-default-agy" \
+  timeout 20s bash "$fixture/workflow/review-loop.sh" > "$fixture/default-agy.log" 2>&1 || rc_def=$?
+[[ "$rc_def" == "91" ]] || { cat "$fixture/default-agy.log" >&2; fail "17h review-loop.sh 默认 agy 异常退出 $rc_def"; }
+assert_calls "$((before_default_agy + 1))" agy-review
+grep -Fq '启动 review-loop (engine=agy)' "$fixture/default-agy.log" || fail '17h review-loop.sh 启动日志应显示 review-loop (engine=agy)'
+
+set_pr_body "Closes #42 legacy shim check"
+printf '0\n' > "$fixture/sleep-count"
+rc_shim=0
+REVIEW_ENGINE=agy MOCK_POLLS=1 REVIEWS_ROOT="$fixture/reviews-legacy-shim" \
+  timeout 20s bash "$fixture/workflow/codex-review-loop.sh" > "$fixture/legacy-shim.log" 2>&1 || rc_shim=$?
+[[ "$rc_shim" == "91" ]] || { cat "$fixture/legacy-shim.log" >&2; fail "17h codex-review-loop.sh 兼容入口异常退出 $rc_shim"; }
+assert_calls "$((before_default_agy + 2))" agy-review
 
 printf 'workflow convergence tests passed\n'

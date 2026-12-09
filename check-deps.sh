@@ -128,7 +128,7 @@ for cmd in "${OPTIONAL_CMDS[@]}"; do
       printf '[OPT-WRN] %-8s -> %-32s | 无法获取版本\n' "$cmd" "$bin_path"
     fi
   else
-    printf '[OPT-MIS] %-8s -> 未找到（仅 codex-review-loop.sh 需要）\n' "$cmd"
+    printf '[OPT-MIS] %-8s -> 未找到（仅使用 codex 引擎时需要）\n' "$cmd"
   fi
 done
 

@@ -88,6 +88,12 @@ cat > "$fixture/pane.txt" <<'EOF'
 EOF
 run_expect_restart "done-boundary"
 
+# 2b. 新规范启动横幅（启动 review-loop）-> 安全重启
+cat > "$fixture/pane.txt" <<'EOF'
+[2026-11-26 18:00:00] 启动 review-loop (engine=agy)
+EOF
+run_expect_restart "startup-review-loop-boundary"
+
 # 3. 任务中途触发配额限流原地等待（即使当前子进程是 sleep）-> 绝不能误重启
 cat > "$fixture/pane.txt" <<'EOF'
 [2026-11-26 18:00:00] 空闲等待中：暂无待处理 issue...

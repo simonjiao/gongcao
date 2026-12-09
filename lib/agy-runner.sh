@@ -1,5 +1,5 @@
 # 共享 agy profile 初始化与结构化 JSON 执行助手。
-# 供 codex-review-loop.sh、codex-e2e-loop.sh、codex-final-gate-loop.sh、
+# 供 review-loop.sh、e2e-loop.sh、final-gate-loop.sh、
 # evaluate-workflow.sh 与发布验收脚本复用，提供与 codex exec --output-schema -o 等价的接口契约。
 
 resolve_agy_review_profile_dir() {
@@ -28,7 +28,7 @@ init_agy_review_profile() {
       ;;
     run)
       if [[ ! -d "$profile_dir" ]]; then
-        printf '错误：请先运行 %s/%s login（或 ./agy-issue-loop.sh login）初始化 agy 目录 %s。\n' \
+        printf '错误：请先运行 %s/%s login（或 ./issue-loop.sh login）初始化 agy 目录 %s。\n' \
           "$SCRIPT_DIR" "$script_name" "$profile_dir" >&2
         exit 1
       fi

@@ -62,13 +62,13 @@ if [[ -z "$REPO_ARG" || "$REPO_ARG" == "-h" || "$REPO_ARG" == "--help" ]]; then
 
 在发版 Issue 正文单独放一行 <!-- gongcao-release -->，合入后的候选构建会进入 release 窗口。
 
-首次启动前，请分别初始化开发与评审专用目录（不共用个人默认 ~/.codex）:
-  ./agy-issue-loop.sh login      # 使用 agy 开发时
-  ./codex-issue-loop.sh login    # 使用 Codex 开发时（~/.gongcao/codex）
-  ./codex-review-loop.sh login   # 评审/E2E/终审共用（~/.gongcao/codex-review）
+首次启动前，请分别初始化对应执行器的专用目录（不共用个人默认 ~/.codex）:
+  ./issue-loop.sh login                       # 默认 agy 目录（~/.gongcao/agy）
+  DEV_ENGINE=codex ./issue-loop.sh login      # 使用 Codex 开发时（~/.gongcao/codex）
+  REVIEW_ENGINE=codex ./review-loop.sh login  # 评审/E2E/终审使用 Codex 时（~/.gongcao/codex-review）
 
-使用 agy 处理 Issue:
-  DEV_ENGINE=agy ./start-gongcao.sh simonjiao/airdb
+切换全链路执行器:
+  AGENT_ENGINE=codex ./start-gongcao.sh simonjiao/airdb
 EOF
   exit 2
 fi
@@ -156,16 +156,16 @@ case "$ACTION" in
     fi
 
     if [[ ! -d "${GONGCAO_HOME}/${dev_engine}" ]]; then
-      printf '错误：请先运行 %q login 初始化 %s/%s。\n' \
-        "${SCRIPT_DIR}/${dev_engine}-issue-loop.sh" "$GONGCAO_HOME" "$dev_engine" >&2
+      printf '错误：请先运行 DEV_ENGINE=%s %q login 初始化 %s/%s。\n' \
+        "$dev_engine" "${SCRIPT_DIR}/issue-loop.sh" "$GONGCAO_HOME" "$dev_engine" >&2
       exit 1
     fi
 
     if [[ "$review_engine" == "codex" || "$e2e_engine" == "codex" || "$final_gate_engine" == "codex" || "$release_engine" == "codex" ]]; then
       codex_review_home="${CODEX_REVIEW_HOME:-${GONGCAO_HOME}/codex-review}"
       if [[ ! -d "$codex_review_home" ]]; then
-        printf '错误：请先运行 %q login 初始化评审/E2E/终审专用 Codex 目录 %s（避免使用个人默认 ~/.codex）。\n' \
-          "${SCRIPT_DIR}/codex-review-loop.sh" "$codex_review_home" >&2
+        printf '错误：请先运行 REVIEW_ENGINE=codex %q login 初始化评审/E2E/终审专用 Codex 目录 %s（避免使用个人默认 ~/.codex）。\n' \
+          "${SCRIPT_DIR}/review-loop.sh" "$codex_review_home" >&2
         exit 1
       fi
     fi
@@ -181,7 +181,7 @@ case "$ACTION" in
       fi
       if [[ ! -d "$agy_review_home" ]]; then
         printf '错误：请先运行 %q login 初始化 agy 目录 %s。\n' \
-          "${SCRIPT_DIR}/agy-issue-loop.sh" "$agy_review_home" >&2
+          "${SCRIPT_DIR}/issue-loop.sh" "$agy_review_home" >&2
         exit 1
       fi
     fi
@@ -226,12 +226,12 @@ case "$ACTION" in
       done
     fi
     "$TMUX_BIN" new-session -d -s "$SESSION_NAME" -n "dev" \
-      "${dev_env_prefix} DEV_WORKER_ID=1 $(printf '%q' "${SCRIPT_DIR}/${dev_engine}-issue-loop.sh")"
+      "${dev_env_prefix} DEV_ENGINE=$(printf '%q' "$dev_engine") DEV_WORKER_ID=1 $(printf '%q' "${SCRIPT_DIR}/issue-loop.sh")"
     if (( dev_concurrency > 1 )); then
       _dw=2
       while (( _dw <= dev_concurrency )); do
         "$TMUX_BIN" split-window -v -t "${SESSION_NAME}:dev" \
-          "${dev_env_prefix} DEV_WORKER_ID=${_dw} $(printf '%q' "${SCRIPT_DIR}/${dev_engine}-issue-loop.sh")"
+          "${dev_env_prefix} DEV_ENGINE=$(printf '%q' "$dev_engine") DEV_WORKER_ID=${_dw} $(printf '%q' "${SCRIPT_DIR}/issue-loop.sh")"
         _dw=$((_dw + 1))
       done
       "$TMUX_BIN" select-layout -t "${SESSION_NAME}:dev" even-vertical
@@ -239,11 +239,11 @@ case "$ACTION" in
     # 防止任何窗口进程意外退出时窗口直接消失，保留最后报错现场
     "$TMUX_BIN" set-option -t "$SESSION_NAME" remain-on-exit on
 
-    # 窗口 1：review (codex-review-loop.sh)
+    # 窗口 1：review (review-loop.sh)
     "$TMUX_BIN" new-window -t "$SESSION_NAME:" -n "review" \
-      "${env_prefix} REVIEW_ENGINE=$(printf '%q' "$review_engine") $(printf '%q' "${SCRIPT_DIR}/codex-review-loop.sh")"
+      "${env_prefix} REVIEW_ENGINE=$(printf '%q' "$review_engine") $(printf '%q' "${SCRIPT_DIR}/review-loop.sh")"
 
-    # 窗口 2：e2e (codex-e2e-loop.sh)
+    # 窗口 2：e2e (e2e-loop.sh)
     e2e_env_prefix="$env_prefix E2E_ENGINE=$(printf '%q' "$e2e_engine")"
     for name in E2E_ENV_FILE E2E_PREFLIGHT_CMD E2E_CLEANUP_CMD E2E_ON_CRASH_CLEANUP_CMD; do
       if [[ -n "${!name:-}" ]]; then
@@ -251,11 +251,11 @@ case "$ACTION" in
       fi
     done
     "$TMUX_BIN" new-window -t "$SESSION_NAME:" -n "e2e" \
-      "${e2e_env_prefix} $(printf '%q' "${SCRIPT_DIR}/codex-e2e-loop.sh")"
+      "${e2e_env_prefix} $(printf '%q' "${SCRIPT_DIR}/e2e-loop.sh")"
 
-    # 窗口 3：final-gate (codex-final-gate-loop.sh: 终审对账 + 更新信息 + 自动合并)
+    # 窗口 3：final-gate (final-gate-loop.sh: 终审对账 + 更新信息 + 自动合并)
     "$TMUX_BIN" new-window -t "$SESSION_NAME:" -n "final-gate" \
-      "${final_env_prefix} $(printf '%q' "${SCRIPT_DIR}/codex-final-gate-loop.sh")"
+      "${final_env_prefix} $(printf '%q' "${SCRIPT_DIR}/final-gate-loop.sh")"
 
     release_env_prefix="$env_prefix RELEASE_ENGINE=$(printf '%q' "$release_engine")"
     if [[ -n "${RELEASE_ACCEPTANCE_RUNNER:-}" ]]; then
