@@ -1775,6 +1775,7 @@ AGENT_ENGINE=agy CODEX_E2E_BYPASS_APPROVALS=1 E2E_ROOT="$fixture/e2e-agy" run_lo
 assert_calls 1 agy-e2e
 grep -Fq 'sandbox=0' "$fixture/last-agy-flags" || fail '17b agy e2e bypass=1 不应启用 --sandbox'
 grep -Fq 'model=gemini-4-neon-high' "$fixture/last-agy-flags" || fail '17b agy e2e 默认模型应为 gemini-4-neon-high'
+! jq -e '[.. | objects | select(.enum? | type == "array") | .enum[] | select(. == "")] | length > 0' "$fixture/e2e-agy/pr-7/schema.json" >/dev/null || fail '17b e2e schema 不得含空字符串 enum 项（Gemini API 400）'
 
 AGENT_ENGINE=agy AUTO_MERGE=0 FINAL_ROOT="$fixture/final-agy" run_loop final-gate
 assert_calls 1 agy-final

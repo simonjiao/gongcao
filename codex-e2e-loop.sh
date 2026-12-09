@@ -339,8 +339,10 @@ EOF
     "$MV_BIN" "$schema_file.tmp" "$schema_file"
   fi
   if [[ "$allowed_ids_json" != "[]" ]]; then
-    "$JQ_BIN" --argjson ids "$allowed_ids_json" '
-      .properties.scenarios.items.properties.id = { "type": "string", "enum": ($ids + [""]) }
+    local extra_id=""
+    [[ "$E2E_ENGINE" == "agy" ]] && extra_id="extra"
+    "$JQ_BIN" --argjson ids "$allowed_ids_json" --arg extra "$extra_id" '
+      .properties.scenarios.items.properties.id = { "type": "string", "enum": ($ids + (if ($ids | index($extra)) == null then [$extra] else [] end)) }
     ' "$schema_file" > "${schema_file}.tmp" && "$MV_BIN" "${schema_file}.tmp" "$schema_file"
   fi
 }

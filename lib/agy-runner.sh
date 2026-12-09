@@ -204,14 +204,27 @@ run_agy_structured_exec() {
     prompt_arg="$(<"$prompt_file")"
   fi
 
+  local jq_bin="${JQ_BIN:-jq}"
+  local effective_schema="$schema_file"
+  local sanitized_schema=""
+  if [[ -f "$schema_file" ]] && "$jq_bin" -e '[.. | objects | select(.enum? | type == "array") | .enum[] | select(. == "")] | length > 0' "$schema_file" >/dev/null 2>&1; then
+    sanitized_schema="${events_file}.schema.$$.json"
+    if "$jq_bin" 'walk(if type == "object" and (.enum | type == "array") then .enum |= map(select(. != "")) else . end)' "$schema_file" > "$sanitized_schema" 2>/dev/null; then
+      effective_schema="$sanitized_schema"
+    else
+      rm -f -- "$sanitized_schema"
+      sanitized_schema=""
+    fi
+  fi
+
   local stderr_tmp="${events_file}.stderr.$$"
   local rc=0
-  _run_agy_structured_once "$work_dir" "$prompt_arg" "$schema_file" "$output_file" \
+  _run_agy_structured_once "$work_dir" "$prompt_arg" "$effective_schema" "$output_file" \
     "$events_file" "$log_file" "$stderr_tmp" "$timeout_dur" "$model" "$effort" \
     "$mode" "$sandbox" "$skip_permissions" "$tmpdir" "${add_dirs[@]}" || rc=$?
 
   if (( rc == 0 )); then
-    rm -f -- "$stderr_tmp"
+    rm -f -- "$stderr_tmp" ${sanitized_schema:+"$sanitized_schema"}
     return 0
   fi
 
@@ -223,11 +236,11 @@ run_agy_structured_exec() {
     printf '[agy-runner] 模型 %s 触及配额/限流，自动降级至 %s 重试本轮...\n' "$model" "$fallback_model" >&2
     rm -f -- "$stderr_tmp"
     rc=0
-    _run_agy_structured_once "$work_dir" "$prompt_arg" "$schema_file" "$output_file" \
+    _run_agy_structured_once "$work_dir" "$prompt_arg" "$effective_schema" "$output_file" \
       "$events_file" "$log_file" "$stderr_tmp" "$timeout_dur" "$fallback_model" "" \
       "$mode" "$sandbox" "$skip_permissions" "$tmpdir" "${add_dirs[@]}" || rc=$?
   fi
 
-  rm -f -- "$stderr_tmp"
+  rm -f -- "$stderr_tmp" ${sanitized_schema:+"$sanitized_schema"}
   return "$rc"
 }
