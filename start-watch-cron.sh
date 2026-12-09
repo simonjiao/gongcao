@@ -407,7 +407,7 @@ E2E hook 目录   : ${E2E_HOOK_DIR}
 
 === 其他 Agent 启动方式 ===
 1. 调度器按 ${CRON_EXPR} 执行本地事件检查：
-   python3 "${SCRIPT_DIR}/lib/watch-events.py" --repo "${REPO_ARG}" --exclude-issues "${EXCLUDED_ISSUES}" "${ACTIVITY_LOG}" "${STATE_ROOT}/watch-cron.cursor" <巡检命令及参数>
+   python3 -B "${SCRIPT_DIR}/lib/watch-events.py" --repo "${REPO_ARG}" --exclude-issues "${EXCLUDED_ISSUES}" "${ACTIVITY_LOG}" "${STATE_ROOT}/watch-cron.cursor" <巡检命令及参数>
 2. 每轮查询开放的 agy:in-progress Issue，并检查本机对应的 Dev worker 锁。发现无人处理的 Issue 时触发巡检 Agent。无新增事件时只记录一行日志。有事件时，巡检命令将下方完整 Prompt 和标准输入中的新增记录交给当前 Agent。
 3. 巡检命令成功后更新游标。调度器按上方配置处理运行次数和取消条件。
 
@@ -502,7 +502,7 @@ case "$ACTION" in
     mkdir -p -- "$watch_dir"
     args=(--repo "$REPO_ARG" --codex-thread "$CODEX_THREAD_ID" --exclude-issues "$(IFS=,; echo "${EXCLUDED_LIST[*]}")")
     if (( AUTO_CANCEL )); then args+=(--notify-empty); fi
-    exec python3 "$SCRIPT_DIR/lib/watch-events.py" "${args[@]}" "$ACTIVITY_LOG" "$watch_dir/thread-alerts.json"
+    exec python3 -B "$SCRIPT_DIR/lib/watch-events.py" "${args[@]}" "$ACTIVITY_LOG" "$watch_dir/thread-alerts.json"
     ;;
   check)
     run_check
