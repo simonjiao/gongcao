@@ -1841,4 +1841,16 @@ nofb_rc=0
 (( nofb_rc != 0 )) || fail '17f 非配额错误应返回失败'
 [[ "$(paste -sd, "$fixture/agy-models-called")" == "claude-opus-5-5-high" ]] || fail "17f 非配额错误不应触发降级: $(cat "$fixture/agy-models-called")"
 
+# 17g. Review 报告中 e2e_checks 与 e2e_plan 长度不一致时，应向重试反馈精确字段校验原因
+jq -n '{
+  verdict:"approve", summary:"mismatch test", e2e_decision:"run_e2e", e2e_decision_reason:"need e2e",
+  e2e_checks:["E1 主流程", "E1 补充"],
+  e2e_plan:[{id:"E1", scenario:"E1 主流程", capability_basis:"ok", entrypoint:"qa/e2e.sh", preflight_hint:"ok", preserve_first_run:false}],
+  requires_human_decision:false, requirements_coverage:[], non_blocking_notes:[], blocking_issues:[]
+}' > "$fixture/verdict.json"
+set_pr_body "Closes #42 mismatch check"
+AGENT_ENGINE=agy REVIEWS_ROOT="$fixture/reviews-mismatch" run_loop review
+jq -e '.reason | contains("e2e_plan 数量（1）必须与 e2e_checks 数量（2）严格一致")' "$fixture/reviews-mismatch/pr-7/invalid-report.json" >/dev/null \
+  || fail "17g e2e_checks/e2e_plan 长度不一致未给出精确校验原因: $(cat "$fixture/reviews-mismatch/pr-7/invalid-report.json" 2>/dev/null || true)"
+
 printf 'workflow convergence tests passed\n'

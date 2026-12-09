@@ -778,6 +778,8 @@ block_invalid_review() {
   fi
   gh_state set-state pr "$pr_num" blocked || return 1
   "$MV_BIN" -- "$invalid_state" "${invalid_state%.json}-${run_ts}.json"
+  printf '[%s] [codex-review] PR #%s (Issue #%s) -> invalid-blocked (%sblocked) %s\n' \
+    "$("$DATE_BIN" '+%F %T')" "$pr_num" "${issue_num:-?}" "$LABEL_PREFIX" "$invalid_reason" >> "$ACTIVITY_LOG"
 }
 
 consecutive_poll_errors=0
@@ -1330,7 +1332,7 @@ ${pr_diff_section}
    - 每个可独立验证的关闭条件使用稳定的 kebab-case id。verification 写清「前置状态/边界输入 → 操作/触发条件 → 可观测预期结果」。stage 填 behavior（行为仍错）、regression（行为已修，回归用例失效）、acceptance（其他验收失败）或 unverified（证据不足）。failure_key 用稳定短 ID 标识具体前提与原因，未验证时留空。
    - 可本地复现的行为缺陷填写 regression_base（缺陷提交完整 SHA，返工时沿用）。关闭前核对同一用例在等价环境命中前提，旧版败于目标断言、候选通过。evidence 引用版本、用例和命令，old_output 和 candidate_output 摘录两次结果。编译失败或其他断言失败视为未验证。仅实机可验的条件排入具名 E2E 场景。其他验收按原要求检查，对照字段留空。
    - **上一轮阻塞项显式处置（\`previous_blocker_dispositions\`）**：首轮（本周期第 1 轮）填 \`[]\`；第 2 轮及以上复审时，**必须为上一轮每一个阻塞 \`id\` 逐项填写 \`status\`（\`closed\`、\`progressed\` 或 \`open\`）和基于当前只读工作树实测/代码核验的 \`evidence\`**。标 \`closed\` 时不得再将该 \`id\` 列入本轮 \`blocking_issues\`（严禁通过给旧阻塞改新 ID 来制造伪关闭）；部分满足原关闭条件时标 progressed，old_output 与 candidate_output 分别记录上轮和本轮可核对的断言或代码位置，evidence 写明已解决部分与剩余条件。仅换表述、改行数或重复引用既往已认可的改动，仍标 open。标 open 或 progressed 时须在本轮 \`blocking_issues\` 中沿用原 \`id\`；给出 \`approve\` 时上一轮所有阻塞 \`id\` 均须显式标为 \`closed\`。
-   - 通过评审时，用 \`e2e_checks\` 列出本次按 Issue 和现有契约必须实测的场景。每项用一行写清前置条件（含账号、权限、数据与服务如何准备，且确认候选版本支持）、操作和预期结果；同时在 \`e2e_plan\` 中为每条必验场景逐项填写结构化前置计划（\`id\` 如 \`E1\`、\`scenario\` 与对应场景一致、\`capability_basis\` 候选版本实际能力依据、\`entrypoint\` 维护 QA 入口或命令、\`preflight_hint\` 轻量预检方法、\`preserve_first_run\` 是否要求保留首跑原始产物不被复跑覆盖）。例如，涉及延续已有数据或运行进度的改动，应说明如何基于真实的已有状态验收。**同一提交多轮对照时避免不必要的环境反复重建**：可恢复的正向变体默认允许复用同一已就绪的隔离环境（每轮仍保持独立 \`attempt\`、测试对象与报告，轮间确认前置运行已达终态且临时进程/资源已回收，并按本轮对象标识与前后增量核对而非硬编码全局总数）；**零写入的预检拒绝或启动前失败反例（如错 SHA 拒绝、\`fail-before-guest\`）应明确允许在同配置空实例执行正向写入场景之前复用同一套已就绪空实例顺序执行（每项后核对零残留与原值恢复），禁止为此类零写入反例要求单独 \`fresh\` 重建整套引擎集群**；仅对破坏性故障场景或相互污染的写入变体要求独立全新环境。**控制 \`e2e_plan\` 总耗时在 40 分钟 E2E 门禁内可行**：当计划已包含重型正式容器 CI（\`qa/ci/run.sh\`）或 DinD 升级验证（约占 11–13 分钟，且受宿主机内存互斥约束必须与 \`./qa/env.sh\` 集群串行执行）时，禁止在次要反例上堆叠冗余的 \`fresh\` 集群重建——例如主场景已验证双向初始值（如 \`NO\`/\`YES\`）恢复时，次要缺样反例只需覆盖代表性单侧，共享同一暂停点与初始状态的探针检查（如 \`wait-before-fixture-write\` 下的超时锁探针与 TERM 中断恢复）应合并在同一套 \`fresh\` 空实例上顺序取证，在不削弱任何验收条款的前提下把全量 \`e2e_plan\` 控制在 40 分钟以内。**严禁将上轮 E2E 报告中偶发或外部桌面/OS 环境故障现场（原始 Issue 未要求的条件）倒灌改写为新的 \`e2e_checks\` 前置条件**；复审沿用既有基线，仅在收到 E2E \`return_to_review\` 交接或关联 Issue 正文已更新时才允许变更 \`e2e_checks\`。存在必验场景时使用 \`run_e2e\`。无额外必验场景或要求修改时 \`e2e_checks\` 与 \`e2e_plan\` 均填 \`[]\`。
+   - 通过评审时，用 \`e2e_checks\` 列出本次按 Issue 和现有契约必须实测的场景。每项用一行写清前置条件（含账号、权限、数据与服务如何准备，且确认候选版本支持）、操作和预期结果；同时在 \`e2e_plan\` 中为每条必验场景逐项填写结构化前置计划（**\`e2e_checks\` 与 \`e2e_plan\` 必须严格一一对应且数组长度完全一致，禁止把同一场景拆成多条 \`e2e_checks\`**；\`id\` 如 \`E1\`、\`scenario\` 与对应场景一致、\`capability_basis\` 候选版本实际能力依据、\`entrypoint\` 维护 QA 入口或命令、\`preflight_hint\` 轻量预检方法、\`preserve_first_run\` 是否要求保留首跑原始产物不被复跑覆盖）。例如，涉及延续已有数据或运行进度的改动，应说明如何基于真实的已有状态验收。**同一提交多轮对照时避免不必要的环境反复重建**：可恢复的正向变体默认允许复用同一已就绪的隔离环境（每轮仍保持独立 \`attempt\`、测试对象与报告，轮间确认前置运行已达终态且临时进程/资源已回收，并按本轮对象标识与前后增量核对而非硬编码全局总数）；**零写入的预检拒绝或启动前失败反例（如错 SHA 拒绝、\`fail-before-guest\`）应明确允许在同配置空实例执行正向写入场景之前复用同一套已就绪空实例顺序执行（每项后核对零残留与原值恢复），禁止为此类零写入反例要求单独 \`fresh\` 重建整套引擎集群**；仅对破坏性故障场景或相互污染的写入变体要求独立全新环境。**控制 \`e2e_plan\` 总耗时在 40 分钟 E2E 门禁内可行**：当计划已包含重型正式容器 CI（\`qa/ci/run.sh\`）或 DinD 升级验证（约占 11–13 分钟，且受宿主机内存互斥约束必须与 \`./qa/env.sh\` 集群串行执行）时，禁止在次要反例上堆叠冗余的 \`fresh\` 集群重建——例如主场景已验证双向初始值（如 \`NO\`/\`YES\`）恢复时，次要缺样反例只需覆盖代表性单侧，共享同一暂停点与初始状态的探针检查（如 \`wait-before-fixture-write\` 下的超时锁探针与 TERM 中断恢复）应合并在同一套 \`fresh\` 空实例上顺序取证，在不削弱任何验收条款的前提下把全量 \`e2e_plan\` 控制在 40 分钟以内。**严禁将上轮 E2E 报告中偶发或外部桌面/OS 环境故障现场（原始 Issue 未要求的条件）倒灌改写为新的 \`e2e_checks\` 前置条件**；复审沿用既有基线，仅在收到 E2E \`return_to_review\` 交接或关联 Issue 正文已更新时才允许变更 \`e2e_checks\`。存在必验场景时使用 \`run_e2e\`。无额外必验场景或要求修改时 \`e2e_checks\` 与 \`e2e_plan\` 均填 \`[]\`。
 EOF
 
   if (( invalid_count == 1 )); then
@@ -1482,7 +1484,8 @@ EOF
       | (.blocking_issues | type == "array")
       and (.e2e_checks | valid_e2e_checks)
       and (.e2e_plan | valid_plan)
-      and (.e2e_plan == null or ((.e2e_plan | length) == (.e2e_checks | length)))
+      and ((.e2e_plan == null or ((.e2e_plan | length) == (.e2e_checks | length)))
+        or error("字段校验：e2e_plan 数量（\((.e2e_plan // []) | length)）必须与 e2e_checks 数量（\(.e2e_checks | length)）严格一致，禁止将同一场景拆为多条 e2e_checks"))
       and (.previous_blocker_dispositions | valid_dispositions($curr_ids; $verdict))
       and (.requirements_coverage | valid_requirements($verdict; $e2e_dec; $plan_ids))
       and (if $lite_review != "unused" and $verdict == "approve" then
