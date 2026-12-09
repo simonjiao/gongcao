@@ -28,7 +28,7 @@ case "$DEV_ENGINE" in
   agy)
     DEV_NAME=agy
     DEV_BIN="$(resolve_bin agy)"
-    DEV_MODEL="${AGY_MODEL:-gemini-4-hydrogen-xhigh}"
+    DEV_MODEL="${AGY_DEV_MODEL:-${AGY_MODEL:-gemini-4-neon-high}}"
     DEV_EFFORT="${AGY_EFFORT:-}"
     DEV_TIMEOUT="${PRINT_TIMEOUT:-40m}"
     AGY_MODE="${AGY_MODE:-accept-edits}"

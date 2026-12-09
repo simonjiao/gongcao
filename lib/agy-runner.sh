@@ -76,7 +76,83 @@ extract_agy_structured_output() {
   return 1
 }
 
+agy_output_indicates_quota_limit() {
+  local grep_bin="${GREP_BIN:-grep}"
+  local f=""
+  for f in "$@"; do
+    [[ -n "$f" && -s "$f" ]] || continue
+    if "$grep_bin" -Eiq '(quota|usage[[:space:]]+limit|rate[[:space:]_-]*limit|too[[:space:]]+many[[:space:]]+requests|http[[:space:]]*429|\b429\b|resource_exhausted|overloaded|capacity[[:space:]]+(limit|exhausted)|try[[:space:]]+again[[:space:]]+at|hit[[:space:]]+your[[:space:]].*limit|exceeded[[:space:]].*limit|limit[[:space:]]+reached)' "$f" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+_run_agy_structured_once() {
+  local work_dir="$1"
+  local prompt_arg="$2"
+  local schema_file="$3"
+  local output_file="$4"
+  local events_file="$5"
+  local log_file="$6"
+  local stderr_file="$7"
+  local timeout_dur="$8"
+  local model="$9"
+  local effort="${10}"
+  local mode="${11}"
+  local sandbox="${12}"
+  local skip_permissions="${13}"
+  local tmpdir="${14:-}"
+  shift 14 || true
+
+  local timeout_bin="${TIMEOUT_BIN:-timeout}"
+  local env_bin="${ENV_BIN:-env}"
+  local -a agy_args=(
+    -p "$prompt_arg"
+    --mode "$mode"
+    --output-format stream-json
+    --json-schema "$schema_file"
+    --print-timeout "$timeout_dur"
+    --disable-slash-commands
+  )
+  [[ -n "$log_file" ]] && agy_args+=(--log-file "$log_file")
+  [[ -n "$model" ]] && agy_args+=(--model "$model")
+  [[ -n "$effort" ]] && agy_args+=(--effort "$effort")
+  [[ "$sandbox" == "1" ]] && agy_args+=(--sandbox)
+  [[ "$skip_permissions" == "1" ]] && agy_args+=(--dangerously-skip-permissions)
+  local d=""
+  for d in "$@"; do
+    [[ -n "$d" ]] && agy_args+=(--add-dir "$d")
+  done
+
+  rm -f -- "$output_file" "$stderr_file"
+  local rc=0
+  if [[ -n "$tmpdir" ]]; then
+    (
+      cd -- "$work_dir" &&
+        "$timeout_bin" --signal=TERM --kill-after=30s "$timeout_dur" \
+          "$env_bin" "TMPDIR=${tmpdir}" "${AGY_CMD[@]}" "${agy_args[@]}"
+    ) > "$events_file" 2> "$stderr_file" || rc=$?
+  else
+    (
+      cd -- "$work_dir" &&
+        "$timeout_bin" --signal=TERM --kill-after=30s "$timeout_dur" \
+          "${AGY_CMD[@]}" "${agy_args[@]}"
+    ) > "$events_file" 2> "$stderr_file" || rc=$?
+  fi
+  if [[ -s "$stderr_file" ]]; then
+    cat -- "$stderr_file" >&2
+  fi
+
+  if (( rc != 0 )); then
+    return "$rc"
+  fi
+  extract_agy_structured_output "$events_file" "$output_file"
+}
+
 # 以结构化 JSON Schema 模式执行一次 agy 非交互运行，并将最终结构化 JSON 写入 output_file。
+# 当主模型触发配额/限流错误且 AGY_FALLBACK_MODEL（默认 gemini-4-neon-high，设为 none 禁用）与主模型不同时，
+# 自动保留主模型诊断并降级至备用模型重试一次。
 # 参数（通过位置传入）:
 #   $1 work_dir
 #   $2 prompt_file
@@ -108,8 +184,6 @@ run_agy_structured_exec() {
   local tmpdir="${13:-}"
   shift 13 || true
 
-  local timeout_bin="${TIMEOUT_BIN:-timeout}"
-  local env_bin="${ENV_BIN:-env}"
   local prompt_bytes=0
   local prompt_arg=""
   local -a add_dirs=()
@@ -130,41 +204,30 @@ run_agy_structured_exec() {
     prompt_arg="$(<"$prompt_file")"
   fi
 
-  local -a agy_args=(
-    -p "$prompt_arg"
-    --mode "$mode"
-    --output-format stream-json
-    --json-schema "$schema_file"
-    --print-timeout "$timeout_dur"
-    --disable-slash-commands
-  )
-  [[ -n "$log_file" ]] && agy_args+=(--log-file "$log_file")
-  [[ -n "$model" ]] && agy_args+=(--model "$model")
-  [[ -n "$effort" ]] && agy_args+=(--effort "$effort")
-  [[ "$sandbox" == "1" ]] && agy_args+=(--sandbox)
-  [[ "$skip_permissions" == "1" ]] && agy_args+=(--dangerously-skip-permissions)
-  for d in "${add_dirs[@]}"; do
-    agy_args+=(--add-dir "$d")
-  done
-
-  rm -f -- "$output_file"
+  local stderr_tmp="${events_file}.stderr.$$"
   local rc=0
-  if [[ -n "$tmpdir" ]]; then
-    (
-      cd -- "$work_dir" &&
-        "$timeout_bin" --signal=TERM --kill-after=30s "$timeout_dur" \
-          "$env_bin" "TMPDIR=${tmpdir}" "${AGY_CMD[@]}" "${agy_args[@]}"
-    ) > "$events_file" || rc=$?
-  else
-    (
-      cd -- "$work_dir" &&
-        "$timeout_bin" --signal=TERM --kill-after=30s "$timeout_dur" \
-          "${AGY_CMD[@]}" "${agy_args[@]}"
-    ) > "$events_file" || rc=$?
+  _run_agy_structured_once "$work_dir" "$prompt_arg" "$schema_file" "$output_file" \
+    "$events_file" "$log_file" "$stderr_tmp" "$timeout_dur" "$model" "$effort" \
+    "$mode" "$sandbox" "$skip_permissions" "$tmpdir" "${add_dirs[@]}" || rc=$?
+
+  if (( rc == 0 )); then
+    rm -f -- "$stderr_tmp"
+    return 0
   fi
 
-  if (( rc != 0 )); then
-    return "$rc"
+  local fallback_model="${AGY_FALLBACK_MODEL-gemini-4-neon-high}"
+  if [[ -n "$fallback_model" && "$fallback_model" != "none" && "$fallback_model" != "$model" ]] \
+    && agy_output_indicates_quota_limit "$events_file" "$log_file" "$stderr_tmp"; then
+    [[ -s "$events_file" ]] && cp -f -- "$events_file" "${events_file%.jsonl}.primary-quota.jsonl" 2>/dev/null || true
+    [[ -n "$log_file" && -s "$log_file" ]] && cp -f -- "$log_file" "${log_file}.primary-quota" 2>/dev/null || true
+    printf '[agy-runner] 模型 %s 触及配额/限流，自动降级至 %s 重试本轮...\n' "$model" "$fallback_model" >&2
+    rm -f -- "$stderr_tmp"
+    rc=0
+    _run_agy_structured_once "$work_dir" "$prompt_arg" "$schema_file" "$output_file" \
+      "$events_file" "$log_file" "$stderr_tmp" "$timeout_dur" "$fallback_model" "" \
+      "$mode" "$sandbox" "$skip_permissions" "$tmpdir" "${add_dirs[@]}" || rc=$?
   fi
-  extract_agy_structured_output "$events_file" "$output_file"
+
+  rm -f -- "$stderr_tmp"
+  return "$rc"
 }

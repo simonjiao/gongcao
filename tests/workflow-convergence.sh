@@ -1695,13 +1695,15 @@ prompt=""
 schema=""
 gemini_dir=""
 sandbox_flag="0"
+model_arg=""
 while (( $# > 0 )); do
   case "$1" in
     --gemini_dir=*) gemini_dir="${1#*=}"; shift ;;
     -p) prompt="$2"; shift 2 ;;
     --json-schema) schema="$2"; shift 2 ;;
+    --model) model_arg="$2"; shift 2 ;;
     --sandbox) sandbox_flag="1"; shift ;;
-    --app_data_dir=*|--mode|--output-format|--print-timeout|--log-file|--model|--effort|--add-dir)
+    --app_data_dir=*|--mode|--output-format|--print-timeout|--log-file|--effort|--add-dir)
       if [[ "$1" == *=* ]]; then shift; else shift 2; fi ;;
     --disable-slash-commands|--dangerously-skip-permissions) shift ;;
     *) shift ;;
@@ -1711,7 +1713,18 @@ expected_gemini="$(cd -- "$GONGCAO_HOME/agy/.gemini" && pwd -P)"
 actual_gemini="$(cd -- "$gemini_dir" && pwd -P)"
 [[ "$actual_gemini" == "$expected_gemini" ]] || { printf 'wrong agy gemini_dir: %s\n' "$gemini_dir" >&2; exit 9; }
 printf '%s' "$prompt" > "$MOCK_DIR/last-agy-prompt"
-printf 'sandbox=%s\n' "$sandbox_flag" > "$MOCK_DIR/last-agy-flags"
+printf 'sandbox=%s\nmodel=%s\n' "$sandbox_flag" "$model_arg" > "$MOCK_DIR/last-agy-flags"
+printf '%s\n' "$model_arg" >> "$MOCK_DIR/agy-models-called"
+
+if [[ -n "${MOCK_AGY_QUOTA_MODEL:-}" && "$model_arg" == "$MOCK_AGY_QUOTA_MODEL" ]]; then
+  printf 'Error: HTTP 429 You have hit your usage limit; try again at 2026-12-15 08:00 CST\n' >&2
+  printf '{"event":"result","result":{"status":"ERROR","response":"quota exceeded"}}\n'
+  exit 1
+fi
+if [[ -n "${MOCK_AGY_FAIL_MODEL:-}" && "$model_arg" == "$MOCK_AGY_FAIL_MODEL" ]]; then
+  printf 'Error: unexpected syntax error\n' >&2
+  exit 7
+fi
 
 case "$schema" in
   *reviews*/*)
@@ -1756,14 +1769,17 @@ set_pr_body "Closes #42 agy full-pipeline check"
 AGENT_ENGINE=agy REVIEWS_ROOT="$fixture/reviews-agy" run_loop review
 assert_calls 1 agy-review
 grep -Fq 'sandbox=1' "$fixture/last-agy-flags" || fail '17a agy review 应启用 --sandbox'
+grep -Fq 'model=claude-sonnet-5-5-high' "$fixture/last-agy-flags" || fail '17a agy review 默认模型应为 claude-sonnet-5-5-high'
 
 AGENT_ENGINE=agy CODEX_E2E_BYPASS_APPROVALS=1 E2E_ROOT="$fixture/e2e-agy" run_loop e2e 1
 assert_calls 1 agy-e2e
 grep -Fq 'sandbox=0' "$fixture/last-agy-flags" || fail '17b agy e2e bypass=1 不应启用 --sandbox'
+grep -Fq 'model=gemini-4-neon-high' "$fixture/last-agy-flags" || fail '17b agy e2e 默认模型应为 gemini-4-neon-high'
 
 AGENT_ENGINE=agy AUTO_MERGE=0 FINAL_ROOT="$fixture/final-agy" run_loop final-gate
 assert_calls 1 agy-final
 grep -Fq 'sandbox=1' "$fixture/last-agy-flags" || fail '17c agy final-gate 应启用 --sandbox'
+grep -Fq 'model=claude-opus-5-5-high' "$fixture/last-agy-flags" || fail '17c agy final-gate 默认模型应为 claude-opus-5-5-high'
 
 # 17d. 超过 110 KiB 的超长 prompt 应自动转为 --add-dir + 读取路径，避免 Linux MAX_ARG_STRLEN (E2BIG)
 big_prompt="$fixture/big-prompt.md"
@@ -1777,9 +1793,45 @@ python3 -c 'print("A" * 125000)' > "$big_prompt"
   SCRIPT_DIR="$fixture/workflow"
   init_agy_review_profile "test" run
   run_agy_structured_exec "$fixture/repo" "$big_prompt" "$fixture/dummy-schema.json" \
-    "$fixture/big-out.json" "$fixture/big-events.jsonl" "$fixture/big.log" "30s" "gemini-4-hydrogen-xhigh" "" "auto" "1" "1" ""
+    "$fixture/big-out.json" "$fixture/big-events.jsonl" "$fixture/big.log" "30s" "gemini-4-neon-xhigh" "" "auto" "1" "1" ""
 )
 grep -Fq "$big_prompt" "$fixture/last-agy-prompt" || fail '17d 超长 prompt 未转为文件路径引导模式'
 jq -e '.ok == true' "$fixture/big-out.json" >/dev/null || fail '17d 超长 prompt 结构化输出提取失败'
+
+# 17e. Claude 主模型触及配额/429 时，应自动降级至 gemini-4-neon-high 并保留主模型诊断
+rm -f "$fixture/agy-models-called" "$fixture/fb-out.json" "$fixture/fb-events.jsonl" "$fixture/fb-events.primary-quota.jsonl"
+small_prompt="$fixture/small-prompt.md"
+printf 'hello' > "$small_prompt"
+(
+  source "$fixture/workflow/lib/agy-runner.sh"
+  AGY_BIN="$fixture/bin/agy"
+  JQ_BIN="$(command -v jq)"
+  TIMEOUT_BIN="$(command -v timeout)"
+  ENV_BIN="$(command -v env)"
+  SCRIPT_DIR="$fixture/workflow"
+  init_agy_review_profile "test" run
+  MOCK_AGY_QUOTA_MODEL="claude-opus-5-5-high" run_agy_structured_exec "$fixture/repo" "$small_prompt" "$fixture/dummy-schema.json" \
+    "$fixture/fb-out.json" "$fixture/fb-events.jsonl" "$fixture/fb.log" "30s" "claude-opus-5-5-high" "" "auto" "1" "1" ""
+)
+jq -e '.ok == true' "$fixture/fb-out.json" >/dev/null || fail '17e 配额降级后未提取到有效结构化输出'
+[[ -s "$fixture/fb-events.primary-quota.jsonl" ]] || fail '17e 未保留主模型配额失败诊断文件'
+[[ "$(paste -sd, "$fixture/agy-models-called")" == "claude-opus-5-5-high,gemini-4-neon-high" ]] || fail "17e 降级调用顺序不符: $(cat "$fixture/agy-models-called")"
+
+# 17f. 非配额错误不得触发自动降级
+rm -f "$fixture/agy-models-called" "$fixture/nofb-out.json" "$fixture/nofb-events.jsonl"
+nofb_rc=0
+(
+  source "$fixture/workflow/lib/agy-runner.sh"
+  AGY_BIN="$fixture/bin/agy"
+  JQ_BIN="$(command -v jq)"
+  TIMEOUT_BIN="$(command -v timeout)"
+  ENV_BIN="$(command -v env)"
+  SCRIPT_DIR="$fixture/workflow"
+  init_agy_review_profile "test" run
+  MOCK_AGY_FAIL_MODEL="claude-opus-5-5-high" run_agy_structured_exec "$fixture/repo" "$small_prompt" "$fixture/dummy-schema.json" \
+    "$fixture/nofb-out.json" "$fixture/nofb-events.jsonl" "$fixture/nofb.log" "30s" "claude-opus-5-5-high" "" "auto" "1" "1" ""
+) || nofb_rc=$?
+(( nofb_rc != 0 )) || fail '17f 非配额错误应返回失败'
+[[ "$(paste -sd, "$fixture/agy-models-called")" == "claude-opus-5-5-high" ]] || fail "17f 非配额错误不应触发降级: $(cat "$fixture/agy-models-called")"
 
 printf 'workflow convergence tests passed\n'

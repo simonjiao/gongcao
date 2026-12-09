@@ -94,7 +94,7 @@ E2E_EVIDENCE_BRANCH="${E2E_EVIDENCE_BRANCH:-qa/e2e-evidence}" # 独立孤立证�
 MAX_EVIDENCE_FILE_MB="${MAX_EVIDENCE_FILE_MB:-20}" # 单个证据文件最大体积（MB），超出跳过推送避免触发远端限制
 CODEX_MODEL="${CODEX_MODEL:-gpt-6.2-sol}"    # 默认使用 GPT-6.2-Sol
 CODEX_REASONING_EFFORT="${CODEX_REASONING_EFFORT:-xhigh}" # 默认推理强度 xhigh
-AGY_MODEL="${AGY_E2E_MODEL:-${AGY_MODEL:-gemini-4-hydrogen-xhigh}}"
+AGY_MODEL="${AGY_E2E_MODEL:-${AGY_MODEL:-gemini-4-neon-high}}"
 AGY_EFFORT="${AGY_E2E_EFFORT:-${AGY_EFFORT:-}}"
 # E2E 需要启服务、访问本地数据库/端口/浏览器等；默认使用 danger-full-access 且免交互确认
 CODEX_E2E_SANDBOX="${CODEX_E2E_SANDBOX:-danger-full-access}"

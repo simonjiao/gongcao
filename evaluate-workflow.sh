@@ -55,7 +55,7 @@ case "$EVAL_ENGINE" in
     exit 2
     ;;
 esac
-AGY_MODEL="${AGY_EVAL_MODEL:-${AGY_MODEL:-gemini-4-hydrogen-xhigh}}"
+AGY_MODEL="${AGY_EVAL_MODEL:-${AGY_MODEL:-gemini-4-neon-medium}}"
 AGY_EFFORT="${AGY_EVAL_EFFORT:-${AGY_EFFORT:-}}"
 
 if [[ "${1:-}" == "login" ]]; then

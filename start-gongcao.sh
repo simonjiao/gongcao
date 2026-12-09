@@ -47,7 +47,8 @@ if [[ -z "$REPO_ARG" || "$REPO_ARG" == "-h" || "$REPO_ARG" == "--help" ]]; then
   RELEASE_ENGINE     发布验收执行器 agy 或 codex，默认继承 AGENT_ENGINE
   AGY_HOME           agy 默认配置目录，默认 ~/.gongcao/agy
   AGY_REVIEW_HOME    可选：评审/E2E/终审/发布专用 agy 目录（留空优先 ~/.gongcao/agy-review，否则复用 ~/.gongcao/agy）
-  AGY_MODEL          可选：agy 模型（默认 gemini-4-hydrogen-xhigh）
+  AGY_MODEL          可选：全局覆盖所有阶段的 agy 模型（留空按异构默认：Dev/E2E=gemini-4-neon-high, Review=claude-sonnet-5-5-high, FinalGate=claude-opus-5-5-high, Release=gemini-4-neon-xhigh, Eval=gemini-4-neon-medium）
+  AGY_FALLBACK_MODEL 可选：agy 配额触限自动降级模型，默认 gemini-4-neon-high（设为 none 禁用）
   CODEX_REVIEW_HOME  评审/E2E/终审专用 Codex 目录，默认 ~/.gongcao/codex-review（仅任一阶段用 codex 时需要）
   DRY_RUN            默认 0（设为 1 可全链路演练）
   POLL_INTERVAL      默认 60
@@ -191,7 +192,7 @@ case "$ACTION" in
     # 拼装共享环境前缀
     env_prefix="REPO=$(printf '%q' "$REPO_ARG") GONGCAO_HOME=$(printf '%q' "$GONGCAO_HOME") DRY_RUN=$(printf '%q' "$DRY_RUN") POLL_INTERVAL=$(printf '%q' "$POLL_INTERVAL") AGENT_ENGINE=$(printf '%q' "$agent_engine")"
     [[ -n "$BASE_BRANCH" ]] && env_prefix+=" BASE_BRANCH=$(printf '%q' "$BASE_BRANCH")"
-    for name in CODEX_REVIEW_HOME AGY_HOME AGY_REVIEW_HOME AGY_MODEL AGY_EFFORT AGY_REVIEW_MODEL AGY_E2E_MODEL AGY_FINAL_GATE_MODEL AGY_RELEASE_MODEL AUTO_EVALUATE_ON_MERGE AUTO_EVALUATE_MODE TODO_ALIAS_LABELS; do
+    for name in CODEX_REVIEW_HOME AGY_HOME AGY_REVIEW_HOME AGY_MODEL AGY_EFFORT AGY_DEV_MODEL AGY_REVIEW_MODEL AGY_E2E_MODEL AGY_FINAL_GATE_MODEL AGY_RELEASE_MODEL AGY_EVAL_MODEL AGY_FALLBACK_MODEL AUTO_EVALUATE_ON_MERGE AUTO_EVALUATE_MODE TODO_ALIAS_LABELS; do
       if [[ -n "${!name:-}" ]]; then
         env_prefix+=" ${name}=$(printf '%q' "${!name}")"
       fi
