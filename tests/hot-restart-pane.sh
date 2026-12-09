@@ -104,6 +104,13 @@ cat > "$fixture/pane.txt" <<'EOF'
 EOF
 run_expect_wait "mid-task-handoff-retry"
 
+# 4b. agy 引擎评审/E2E/终审执行中（即使当前子进程为 sleep）-> 绝不能误重启
+cat > "$fixture/pane.txt" <<'EOF'
+[2026-11-26 18:00:00] [DONE] PR #465 agy 评审完成
+[2026-11-26 18:10:00] 开始 agy 独立评审 PR #468 (Issue #400, sha=abcdef1234, 本周期第 1 轮)...
+EOF
+run_expect_wait "mid-task-agy-review"
+
 # 5. 有非 sleep 子进程（如 codex / timeout）-> 绝不能误重启
 printf 'timeout\n' > "$fixture/children.txt"
 printf '[2026-11-26 18:00:00] 空闲等待中：暂无待处理 issue...\n' > "$fixture/pane.txt"

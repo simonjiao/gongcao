@@ -35,9 +35,11 @@ case "$FINAL_GATE_ENGINE" in
 esac
 
 if [[ "$FINAL_GATE_ENGINE" == "agy" ]]; then
+  ENGINE_NAME="agy"
   AGY_BIN="$(resolve_bin agy)"
   CODEX_BIN=""
 else
+  ENGINE_NAME="Codex"
   CODEX_BIN="$(resolve_bin codex)"
   AGY_BIN=""
 fi
@@ -92,6 +94,13 @@ CODEX_MODEL="${CODEX_MODEL:-gpt-6.2-sol}"
 CODEX_REASONING_EFFORT="${CODEX_REASONING_EFFORT:-xhigh}"
 AGY_MODEL="${AGY_FINAL_GATE_MODEL:-${AGY_MODEL:-claude-opus-5-5-high}}"
 AGY_EFFORT="${AGY_FINAL_GATE_EFFORT:-${AGY_EFFORT:-}}"
+if [[ "$FINAL_GATE_ENGINE" == "agy" ]]; then
+  ACTIVE_MODEL="$AGY_MODEL"
+  ACTIVE_EFFORT="$AGY_EFFORT"
+else
+  ACTIVE_MODEL="$CODEX_MODEL"
+  ACTIVE_EFFORT="$CODEX_REASONING_EFFORT"
+fi
 CODEX_SANDBOX="${CODEX_SANDBOX:-read-only}"
 CODEX_TIMEOUT="${CODEX_TIMEOUT:-15m}"
 AUTO_MERGE="${AUTO_MERGE:-1}"                # 1=终审通过后自动转 Ready 并合并；0=仅更新信息并标 agy:ready-to-merge
@@ -682,8 +691,8 @@ ${conflict_diff_snippet:-"(空)"}
 4. 最终输出必须严格符合 JSON Schema。
 EOF
 
-  printf '[%s] PR #%s (%s) 检测到合并冲突，启动 Codex 终审冲突分诊（判断可直接解决还是退回开发）...\n' \
-    "$("$DATE_BIN" '+%F %T')" "$pr_num" "$stage_tag" >&2
+  printf '[%s] PR #%s (%s) 检测到合并冲突，启动 %s 终审冲突分诊（判断可直接解决还是退回开发）...\n' \
+    "$("$DATE_BIN" '+%F %T')" "$pr_num" "$stage_tag" "$ENGINE_NAME" >&2
 
   local -a c_args=(
     exec
@@ -719,7 +728,7 @@ EOF
 
   if (( c_ok == 0 )); then
     abort_resolve_wt
-    emit_triage_json "requeue_dev" "" "Codex 冲突分诊/消解超时或输出异常，为安全起见转交开发处理" "$orig_conflict_files" ""
+    emit_triage_json "requeue_dev" "" "${ENGINE_NAME} 冲突分诊/消解超时或输出异常，为安全起见转交开发处理" "$orig_conflict_files" ""
     return 0
   fi
 
@@ -879,11 +888,12 @@ render_final_gate_markdown() {
     --arg action "$final_action" \
     --arg ev_url "${evidence_url:-(无远端证据直链)}" \
     --arg eff_method "$eff_method" \
-    --arg model "${CODEX_MODEL:-(codex 默认)}${CODEX_REASONING_EFFORT:+ (${CODEX_REASONING_EFFORT})}" \
+    --arg engine_name "$ENGINE_NAME" \
+    --arg model "${ACTIVE_MODEL:-(${FINAL_GATE_ENGINE} 默认)}${ACTIVE_EFFORT:+ (${ACTIVE_EFFORT})}" \
     --arg now "$now_ts" \
     '
     def esc: tostring | gsub("\n"; " ") | gsub("\\|"; "\\|");
-    "### Codex 终审合入门禁报告（Final Gate）\n\n"
+    "### " + $engine_name + " 终审合入门禁报告（Final Gate）\n\n"
     + "| 字段 | 值 |\n| --- | --- |\n"
     + "| 终审结论 | `" + .verdict + "` -> `" + $action + "` |\n"
     + "| 合并方式 | `" + $eff_method + "`（" + ((.merge_method_reason // "默认策略") | esc) + "） |\n"
@@ -1510,8 +1520,8 @@ while true; do
   write_final_gate_schema "$schema_file"
 
   # 3. 准备 PR 代码只读 worktree + 远端 QA 证据分支只读检出
-  printf '[%s] 开始 Codex 终审合入核对 PR #%s (Issue #%s, sha=%s, 本周期第 %d/%d 轮, 累计第 %d/%d 轮)...\n' \
-    "$("$DATE_BIN" '+%F %T')" "$pr_num" "${issue_num:-?}" "${head_sha:0:10}" "$cycle_round" "$MAX_FINAL_ROUNDS" "$current_round" "$MAX_TOTAL_FINAL_ROUNDS"
+  printf '[%s] 开始 %s 终审合入核对 PR #%s (Issue #%s, sha=%s, 本周期第 %d/%d 轮, 累计第 %d/%d 轮)...\n' \
+    "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "${issue_num:-?}" "${head_sha:0:10}" "$cycle_round" "$MAX_FINAL_ROUNDS" "$current_round" "$MAX_TOTAL_FINAL_ROUNDS"
 
   if ! final_wt="$(prepare_final_worktree "$pr_num" "$head_branch" "$head_sha")"; then
     printf '[%s] 警告：为 PR #%s 准备终审 worktree 失败，%ss 后重试...\n' \
@@ -1569,7 +1579,7 @@ while true; do
         "$("$DATE_BIN" '+%F %T')" "$pr_num"
     elif [[ "$t_outcome" == "blocked" ]]; then
       block_md="$("$CAT_BIN" <<EOF
-### Codex 终审门禁冲突分诊拦截：需人工处理
+### ${ENGINE_NAME} 终审门禁冲突分诊拦截：需人工处理
 
 - PR #${pr_num}（\`${head_branch}\` -> \`${base_branch}\`）存在合并冲突，终审分诊判定需人工介入：${t_reason}
 \`\`\`text
@@ -1590,7 +1600,7 @@ EOF
     else
       conflict_detail_md="- 终审冲突分诊结论：**不可直接机械合并，需开发介入处理并复验**。"$'\n'"- 分诊原因：${t_reason:-存在实质性代码冲突}"$'\n'"- 冲突文件："$'\n''```text'$'\n'"${t_cfiles:-${mt_conflict_files}${mt_conflict_detail}}"$'\n''```'
       requeue_for_conflict "$pr_num" "$issue_num" "$head_branch" "$base_branch" \
-        "Codex 终审门禁冲突分诊：实质性冲突退回开发" \
+        "${ENGINE_NAME} 终审门禁冲突分诊：实质性冲突退回开发" \
         "$conflict_detail_md" \
         "substantive-conflict-requeued"
       "$SLEEP_BIN" 5
@@ -1988,11 +1998,11 @@ EOF
 
   if (( codex_ok == 0 )); then
     if (( codex_rc == 124 )); then
-      printf '[%s] 警告：Codex 终审 PR #%s 超时（上限 %s，日志：%s），%ss 后重试...\n' \
-        "$("$DATE_BIN" '+%F %T')" "$pr_num" "$CODEX_TIMEOUT" "$events_file" "$POLL_INTERVAL" >&2
+      printf '[%s] 警告：%s 终审 PR #%s 超时（上限 %s，日志：%s），%ss 后重试...\n' \
+        "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "$CODEX_TIMEOUT" "$events_file" "$POLL_INTERVAL" >&2
     else
-      printf '[%s] 警告：Codex 终审 PR #%s 执行异常或输出不符合 Schema（exit=%d，日志：%s），%ss 后重试...\n' \
-        "$("$DATE_BIN" '+%F %T')" "$pr_num" "$codex_rc" "$events_file" "$POLL_INTERVAL" >&2
+      printf '[%s] 警告：%s 终审 PR #%s 执行异常或输出不符合 Schema（exit=%d，日志：%s），%ss 后重试...\n' \
+        "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "$codex_rc" "$events_file" "$POLL_INTERVAL" >&2
     fi
     "$SLEEP_BIN" "$POLL_INTERVAL"
     continue
@@ -2423,8 +2433,8 @@ EOF
     --arg head_sha "$head_sha" \
     --arg evidence_url "$ev_web_url" \
     --arg evidence_tested_sha "$ev_tested_sha" \
-    --arg model "$CODEX_MODEL" \
-    --arg reasoning_effort "$CODEX_REASONING_EFFORT" \
+    --arg model "$ACTIVE_MODEL" \
+    --arg reasoning_effort "$ACTIVE_EFFORT" \
     --argjson round "$current_round" \
     --argjson cycle_round "$cycle_round" \
     --argjson consecutive_rejections "$new_consecutive_rejections" \
@@ -2463,8 +2473,8 @@ EOF
   total_elapsed=$((SECONDS - task_start_sec))
   end_ts="$("$DATE_BIN" '+%F %T')"
   printf '\n============================================================\n'
-  printf '[%s] [DONE] PR #%s Codex 终审合入完成 (本周期第 %d/%d 轮, 累计第 %d/%d 轮, 耗时 %ds)\n' \
-    "$end_ts" "$pr_num" "$cycle_round" "$MAX_FINAL_ROUNDS" "$current_round" "$MAX_TOTAL_FINAL_ROUNDS" "$total_elapsed"
+  printf '[%s] [DONE] PR #%s %s 终审合入完成 (本周期第 %d/%d 轮, 累计第 %d/%d 轮, 耗时 %ds)\n' \
+    "$end_ts" "$pr_num" "$ENGINE_NAME" "$cycle_round" "$MAX_FINAL_ROUNDS" "$current_round" "$MAX_TOTAL_FINAL_ROUNDS" "$total_elapsed"
   printf '  终审结果 : %s -> %s (merge_method=%s)\n' "$verdict" "$final_action" "$effective_merge_method"
   printf '  关联Issue: #%s | Commit: %s\n' "${issue_num:-?}" "${head_sha:0:10}"
   [[ -n "$ev_web_url" ]] && printf '  QA 证据  : %s\n' "$ev_web_url"

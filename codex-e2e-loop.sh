@@ -38,9 +38,11 @@ case "$E2E_ENGINE" in
 esac
 
 if [[ "$E2E_ENGINE" == "agy" ]]; then
+  ENGINE_NAME="agy"
   AGY_BIN="$(resolve_bin agy)"
   CODEX_BIN=""
 else
+  ENGINE_NAME="Codex"
   CODEX_BIN="$(resolve_bin codex)"
   AGY_BIN=""
 fi
@@ -96,6 +98,13 @@ CODEX_MODEL="${CODEX_MODEL:-gpt-6.2-sol}"    # 默认使用 GPT-6.2-Sol
 CODEX_REASONING_EFFORT="${CODEX_REASONING_EFFORT:-xhigh}" # 默认推理强度 xhigh
 AGY_MODEL="${AGY_E2E_MODEL:-${AGY_MODEL:-gemini-4-neon-high}}"
 AGY_EFFORT="${AGY_E2E_EFFORT:-${AGY_EFFORT:-}}"
+if [[ "$E2E_ENGINE" == "agy" ]]; then
+  ACTIVE_MODEL="$AGY_MODEL"
+  ACTIVE_EFFORT="$AGY_EFFORT"
+else
+  ACTIVE_MODEL="$CODEX_MODEL"
+  ACTIVE_EFFORT="$CODEX_REASONING_EFFORT"
+fi
 # E2E 需要启服务、访问本地数据库/端口/浏览器等；默认使用 danger-full-access 且免交互确认
 CODEX_E2E_SANDBOX="${CODEX_E2E_SANDBOX:-danger-full-access}"
 CODEX_E2E_BYPASS_APPROVALS="${CODEX_E2E_BYPASS_APPROVALS:-1}" # 1=传 --dangerously-bypass-approvals-and-sandbox；0=仅传 -s "$CODEX_E2E_SANDBOX"
@@ -615,8 +624,8 @@ publish_e2e_evidence() {
     --arg verdict "$verdict" \
     --arg final_state "$final_state" \
     --arg review_checks_hash "$review_checks_hash" \
-    --arg model "${CODEX_MODEL}" \
-    --arg reasoning_effort "${CODEX_REASONING_EFFORT}" \
+    --arg model "${ACTIVE_MODEL}" \
+    --arg reasoning_effort "${ACTIVE_EFFORT}" \
     --arg archived_at "$iso_now" \
     --argjson files "$files_json" \
     --argjson file_hashes "$file_hashes_json" \
@@ -707,7 +716,8 @@ render_e2e_markdown() {
     --arg max_rounds "$MAX_E2E_ROUNDS" \
     --arg max_total_rounds "$MAX_TOTAL_E2E_ROUNDS" \
     --arg state "${LABEL_PREFIX}${final_state}" \
-    --arg model "${CODEX_MODEL:-(codex 默认)}${CODEX_REASONING_EFFORT:+ (${CODEX_REASONING_EFFORT})}" \
+    --arg engine_name "$ENGINE_NAME" \
+    --arg model "${ACTIVE_MODEL:-(${E2E_ENGINE} 默认)}${ACTIVE_EFFORT:+ (${ACTIVE_EFFORT})}" \
     --arg evidence_cell "$evidence_cell" \
     --arg evidence_files_md "$evidence_files_md" \
     --arg handoff_marker "$handoff_marker" \
@@ -715,7 +725,7 @@ render_e2e_markdown() {
     --arg now "$now_ts" \
     '
     def esc: tostring | gsub("\n"; " ") | gsub("\\|"; "\\|");
-    "### Codex 独立 E2E 验收报告\n\n"
+    "### " + $engine_name + " 独立 E2E 验收报告\n\n"
     + "| 字段 | 值 |\n| --- | --- |\n"
     + "| E2E 结论 | `" + .verdict + "` -> `" + $state + "` |\n"
     + "| 关联 Issue | #" + $issue + " |\n"
@@ -1093,8 +1103,8 @@ publish_e2e_handoff() {
       "$RM_BIN" -- "$pending_file" || exit 1
       end_ts="$("$DATE_BIN" '+%F %T')"
       printf '\n============================================================\n'
-      printf '[%s] [DONE] ISSUE #%s Codex E2E 验收完成 (本周期第 %d/%d 轮, 累计第 %d/%d 轮, 耗时 %ds)\n' \
-        "$end_ts" "$pr_num" "$cycle_round" "$MAX_E2E_ROUNDS" "$round" "$MAX_TOTAL_E2E_ROUNDS" "$elapsed"
+      printf '[%s] [DONE] ISSUE #%s %s E2E 验收完成 (本周期第 %d/%d 轮, 累计第 %d/%d 轮, 耗时 %ds)\n' \
+        "$end_ts" "$pr_num" "$ENGINE_NAME" "$cycle_round" "$MAX_E2E_ROUNDS" "$round" "$MAX_TOTAL_E2E_ROUNDS" "$elapsed"
       printf '  E2E 结论 : %s -> %s%s\n' "$verdict" "$LABEL_PREFIX" "$final_state"
       printf '  证据目录 : %s\n' "$artifacts_dir"
       [[ -n "$evidence_url" ]] && printf '  远端归档 : %s\n' "$evidence_url"
@@ -1231,8 +1241,8 @@ publish_e2e_handoff() {
   "$RM_BIN" -- "$pending_file" || return 1
   end_ts="$("$DATE_BIN" '+%F %T')"
   printf '\n============================================================\n'
-  printf '[%s] [DONE] '"${subject_kind^^}"' #%s Codex E2E 验收完成 (本周期第 %d/%d 轮, 累计第 %d/%d 轮, 耗时 %ds)\n' \
-    "$end_ts" "$pr_num" "$cycle_round" "$MAX_E2E_ROUNDS" "$round" "$MAX_TOTAL_E2E_ROUNDS" "$elapsed"
+  printf '[%s] [DONE] '"${subject_kind^^}"' #%s %s E2E 验收完成 (本周期第 %d/%d 轮, 累计第 %d/%d 轮, 耗时 %ds)\n' \
+    "$end_ts" "$pr_num" "$ENGINE_NAME" "$cycle_round" "$MAX_E2E_ROUNDS" "$round" "$MAX_TOTAL_E2E_ROUNDS" "$elapsed"
   printf '  E2E 结论 : %s -> %s%s\n' "$verdict" "$LABEL_PREFIX" "$final_state"
   printf '  证据目录 : %s\n' "$artifacts_dir"
   [[ -n "$evidence_url" ]] && printf '  远端归档 : %s\n' "$evidence_url"
@@ -1409,7 +1419,7 @@ while true; do
   fi
   if [[ -z "$next_pr_json" ]]; then
     if (( idle_announced == 0 )); then
-      printf '[%s] 空闲等待中：暂无待 Codex E2E 验收的 PR（每 %ss 后台轮询一次）...\n' "$("$DATE_BIN" '+%F %T')" "$POLL_INTERVAL"
+      printf '[%s] 空闲等待中：暂无待 %s E2E 验收的 PR（每 %ss 后台轮询一次）...\n' "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$POLL_INTERVAL"
       idle_announced=1
     fi
     "$SLEEP_BIN" "$POLL_INTERVAL"
@@ -1432,7 +1442,7 @@ while true; do
   if [[ "$mergeable" == "CONFLICTING" || "$merge_state" == "DIRTY" ]]; then
     issue_num="$(extract_linked_issue "$pr_body" "$head_branch")"
     conflict_md="$("$CAT_BIN" <<EOF
-### Codex E2E 验收前置拦截：存在合并冲突
+### ${ENGINE_NAME} E2E 验收前置拦截：存在合并冲突
 
 - PR #${pr_num}（\`${head_branch}\` -> \`${base_branch}\`）当前合并状态为 \`${mergeable:-CONFLICTING}\` / \`${merge_state:-DIRTY}\`。
 - 已将状态切为 \`${LABEL_PREFIX}changes-requested\`，请先同步最新 \`${base_branch}\` 并解决合并冲突后再进入 E2E 验收（本次不消耗 E2E 轮次）。
@@ -1585,8 +1595,8 @@ EOF
     fi
   fi
 
-  printf '[%s] 开始 Codex E2E 验收 '"${subject_kind^^}"' #%s (Issue #%s, sha=%s, 本周期第 %d/%d 轮, 累计第 %d/%d 轮)...\n' \
-    "$("$DATE_BIN" '+%F %T')" "$pr_num" "${issue_num:-?}" "${head_sha:0:10}" "$cycle_round" "$MAX_E2E_ROUNDS" "$current_round" "$MAX_TOTAL_E2E_ROUNDS"
+  printf '[%s] 开始 %s E2E 验收 '"${subject_kind^^}"' #%s (Issue #%s, sha=%s, 本周期第 %d/%d 轮, 累计第 %d/%d 轮)...\n' \
+    "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "${issue_num:-?}" "${head_sha:0:10}" "$cycle_round" "$MAX_E2E_ROUNDS" "$current_round" "$MAX_TOTAL_E2E_ROUNDS"
 
   preflight_short_circuited="${preflight_short_circuited:-0}"
   cleanup_ok="${cleanup_ok:-true}"
@@ -1680,14 +1690,14 @@ EOF
       prepare_elapsed=$((SECONDS - prepare_start_sec))
       prepare_snippet="$("$TAIL_BIN" -c 4000 "$prepare_out" 2>/dev/null || true)"
       if (( prepare_rc == 0 )); then
-        printf '[%s] 宿主机 E2E 预构建完成 '"${subject_kind^^}"' #%s (%ds)，进入 Codex 验收...\n' \
-          "$("$DATE_BIN" '+%F %T')" "$pr_num" "$prepare_elapsed"
+        printf '[%s] 宿主机 E2E 预构建完成 '"${subject_kind^^}"' #%s (%ds)，进入 %s 验收...\n' \
+          "$("$DATE_BIN" '+%F %T')" "$pr_num" "$prepare_elapsed" "$ENGINE_NAME"
         if [[ -n "$prepare_snippet" ]]; then
           prepare_section=$'\n\n'"## 宿主机预构建与同 SHA 制品准备结果（已就绪，可直接复用，勿重复全量构建）"$'\n''```text'$'\n'"${prepare_snippet}"$'\n''```'
         fi
       elif (( prepare_rc == 20 )); then
-        printf '[%s] 宿主机 E2E 预构建钩子跳过 '"${subject_kind^^}"' #%s (%ds)，交由 Codex 按常规流程准备...\n' \
-          "$("$DATE_BIN" '+%F %T')" "$pr_num" "$prepare_elapsed"
+        printf '[%s] 宿主机 E2E 预构建钩子跳过 '"${subject_kind^^}"' #%s (%ds)，交由 %s 按常规流程准备...\n' \
+          "$("$DATE_BIN" '+%F %T')" "$pr_num" "$prepare_elapsed" "$ENGINE_NAME"
         if [[ -n "$prepare_snippet" ]]; then
           prepare_section=$'\n\n'"## 宿主机预构建钩子说明（已跳过）"$'\n''```text'$'\n'"${prepare_snippet}"$'\n''```'
         fi
@@ -1697,7 +1707,7 @@ EOF
         prepare_verdict="blocked"
         prepare_title="宿主机 E2E 预构建失败（环境或超时异常）"
         prepare_repro="宿主机执行预构建钩子 E2E_PREPARE_CMD（exit=${prepare_rc}, timeout=${E2E_PREPARE_TIMEOUT}, elapsed=${prepare_elapsed}s）"
-        prepare_expected="宿主机预构建与同 SHA 制品准备成功（exit=0）后进入 Codex E2E 验收"
+        prepare_expected="宿主机预构建与同 SHA 制品准备成功（exit=0）后进入 ${ENGINE_NAME} E2E 验收"
         prepare_reproducible="false"
         if (( prepare_rc == 10 )); then
           prepare_verdict="return_to_dev"
@@ -1712,9 +1722,10 @@ EOF
           --arg obs "${prepare_snippet:-(无预构建输出)}" \
           --arg exp "$prepare_expected" \
           --arg rep "$prepare_reproducible" \
+          --arg engine_name "$ENGINE_NAME" \
           '{
             verdict: $verdict,
-            summary: ($title + "（宿主机预构建零 Token 短路，未消耗 Codex E2E 验收窗口）。"),
+            summary: ($title + "（宿主机预构建零 Token 短路，未消耗 " + $engine_name + " E2E 验收窗口）。"),
             environment: "宿主机 E2E 预构建钩子",
             failure_stage: "prepare-build",
             reproducible_in_dev_sandbox: ($rep == "true"),
@@ -1948,9 +1959,9 @@ EOF
 
     crash_fatal_reason=""
     if [[ -s "$events_file" ]] && "$GREP_BIN" -iqE 'flagged for possible cybersecurity risk|policy violation' "$events_file" 2>/dev/null; then
-      crash_fatal_reason="Codex 会话被安全风控中断（cybersecurity risk）"
+      crash_fatal_reason="${ENGINE_NAME} 会话被安全风控中断（cybersecurity risk）"
     elif (( codex_rc == 124 || codex_rc == 137 )) && [[ "$E2E_RETRY_ON_TIMEOUT" != "1" ]]; then
-      crash_fatal_reason="Codex E2E 验收超时（上限 ${CODEX_TIMEOUT}，exit=${codex_rc}），已按策略立即中止不重试"
+      crash_fatal_reason="${ENGINE_NAME} E2E 验收超时（上限 ${CODEX_TIMEOUT}，exit=${codex_rc}），已按策略立即中止不重试"
     fi
 
     prev_crash_sha=""
@@ -1977,29 +1988,29 @@ EOF
 
     if [[ -z "$crash_fatal_reason" ]] && (( crash_count < MAX_E2E_CRASH_RETRIES )); then
       if (( codex_rc == 124 )); then
-        printf '[%s] 警告：Codex E2E 验收 '"${subject_kind^^}"' #%s 超时（上限 %s，异常重试 %d/%d，日志：%s），%ss 后重试...\n' \
-          "$("$DATE_BIN" '+%F %T')" "$pr_num" "$CODEX_TIMEOUT" "$crash_count" "$MAX_E2E_CRASH_RETRIES" "$events_file" "$POLL_INTERVAL" >&2
+        printf '[%s] 警告：%s E2E 验收 '"${subject_kind^^}"' #%s 超时（上限 %s，异常重试 %d/%d，日志：%s），%ss 后重试...\n' \
+          "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "$CODEX_TIMEOUT" "$crash_count" "$MAX_E2E_CRASH_RETRIES" "$events_file" "$POLL_INTERVAL" >&2
       else
-        printf '[%s] 警告：Codex E2E 验收 '"${subject_kind^^}"' #%s 执行异常或输出不符合 Schema（exit=%d，异常重试 %d/%d，日志：%s），%ss 后重试...\n' \
-          "$("$DATE_BIN" '+%F %T')" "$pr_num" "$codex_rc" "$crash_count" "$MAX_E2E_CRASH_RETRIES" "$events_file" "$POLL_INTERVAL" >&2
+        printf '[%s] 警告：%s E2E 验收 '"${subject_kind^^}"' #%s 执行异常或输出不符合 Schema（exit=%d，异常重试 %d/%d，日志：%s），%ss 后重试...\n' \
+          "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "$codex_rc" "$crash_count" "$MAX_E2E_CRASH_RETRIES" "$events_file" "$POLL_INTERVAL" >&2
       fi
       "$SLEEP_BIN" "$POLL_INTERVAL"
       continue
     fi
 
-    crash_reason_desc="${crash_fatal_reason:-Codex 连续异常退出或超时（exit=${codex_rc}，第 ${crash_count}/${MAX_E2E_CRASH_RETRIES} 次）}"
+    crash_reason_desc="${crash_fatal_reason:-${ENGINE_NAME} 连续异常退出或超时（exit=${codex_rc}，第 ${crash_count}/${MAX_E2E_CRASH_RETRIES} 次）}"
     if [[ "$subject_kind" == issue ]]; then
       # 由公共交接流程归档诊断，并在 Issue 锁下确认本次计划仍然有效。
-      "$JQ_BIN" -n --arg reason "$crash_reason_desc" --arg log "$events_file" --arg cleanup "$cleanup_ok" '{
+      "$JQ_BIN" -n --arg reason "$crash_reason_desc" --arg log "$events_file" --arg cleanup "$cleanup_ok" --arg engine_name "$ENGINE_NAME" '{
         verdict:"blocked", failure_stage:"crash", prerequisites_verified:false,
-        reproducible_in_dev_sandbox:false, environment:"Codex E2E worker",
+        reproducible_in_dev_sandbox:false, environment:($engine_name + " E2E worker"),
         summary:($reason + "。宿主机清理结果 cleanup_ok=" + $cleanup + "，本地日志：" + $log),
         scenarios:[], failure_details:[], evidence_paths:[], remaining_risks:[]
       }' > "$result_file"
     else
       retry_target_label="$E2E_TARGET_LABEL"
       crash_notice_md="$("$CAT_BIN" <<EOF
-### Codex E2E 验收中止（\`${LABEL_PREFIX}blocked\`）
+### ${ENGINE_NAME} E2E 验收中止（\`${LABEL_PREFIX}blocked\`）
 
 - **关联 Issue**: #${issue_num:-"(未关联)"}
 - **验收 Commit**: \`${head_sha:0:10}\`
@@ -2024,8 +2035,8 @@ EOF
       end_ts="$("$DATE_BIN" '+%F %T')"
       record_e2e_attempt "$e2e_dir" "${run_ts}-${head_sha:0:10}" "$pr_num" "$issue_num" "$head_sha" "$current_round" \
         "crash-blocked" "blocked" "crash_blocked" "crash" "false" "crash" "$cleanup_ok" "$total_elapsed" "$("$DATE_BIN" --iso-8601=seconds)"
-      printf '[%s] 错误：Codex E2E 验收 '"${subject_kind^^}"' #%s %s，已切为 %sblocked（日志：%s）\n' \
-        "$end_ts" "$pr_num" "$crash_reason_desc" "$LABEL_PREFIX" "$events_file" >&2
+      printf '[%s] 错误：%s E2E 验收 '"${subject_kind^^}"' #%s %s，已切为 %sblocked（日志：%s）\n' \
+        "$end_ts" "$ENGINE_NAME" "$pr_num" "$crash_reason_desc" "$LABEL_PREFIX" "$events_file" >&2
       printf '[%s] [codex-e2e] '"${subject_kind^^}"' #%s (Issue #%s, r%d) -> crash-blocked (%sblocked, %ds) %s\n' \
         "$end_ts" "$pr_num" "${issue_num:-?}" "$current_round" "$LABEL_PREFIX" "$total_elapsed" "$events_file" >> "$ACTIVITY_LOG"
       "$SLEEP_BIN" 5
@@ -2194,8 +2205,8 @@ EOF
     --arg head_branch "$head_branch" \
     --arg base_branch "$base_branch" \
     --arg head_sha "$head_sha" \
-    --arg model "$CODEX_MODEL" \
-    --arg reasoning_effort "$CODEX_REASONING_EFFORT" \
+    --arg model "$ACTIVE_MODEL" \
+    --arg reasoning_effort "$ACTIVE_EFFORT" \
     --arg evidence_branch "$E2E_EVIDENCE_BRANCH" \
     --argjson round "$current_round" \
     --argjson cycle_round "$cycle_round" \

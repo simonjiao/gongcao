@@ -35,9 +35,11 @@ case "$REVIEW_ENGINE" in
 esac
 
 if [[ "$REVIEW_ENGINE" == "agy" ]]; then
+  ENGINE_NAME="agy"
   AGY_BIN="$(resolve_bin agy)"
   CODEX_BIN=""
 else
+  ENGINE_NAME="Codex"
   CODEX_BIN="$(resolve_bin codex)"
   AGY_BIN=""
 fi
@@ -93,6 +95,13 @@ CODEX_REREVIEW_REASONING_EFFORT="${CODEX_REREVIEW_REASONING_EFFORT:-high}" # 第
 AGY_MODEL="${AGY_REVIEW_MODEL:-${AGY_MODEL:-claude-sonnet-5-5-high}}"
 AGY_EFFORT="${AGY_REVIEW_EFFORT:-${AGY_EFFORT:-}}"
 AGY_REREVIEW_EFFORT="${AGY_REREVIEW_EFFORT:-$AGY_EFFORT}"
+if [[ "$REVIEW_ENGINE" == "agy" ]]; then
+  ACTIVE_MODEL="$AGY_MODEL"
+  ACTIVE_EFFORT="$AGY_EFFORT"
+else
+  ACTIVE_MODEL="$CODEX_MODEL"
+  ACTIVE_EFFORT="$CODEX_REASONING_EFFORT"
+fi
 CODEX_SANDBOX="${CODEX_SANDBOX:-read-only}"
 CODEX_TIMEOUT="${CODEX_TIMEOUT:-15m}"    # 单次 codex 评审超时上限，防止进程卡死
 MAX_DIFF_BYTES="${MAX_DIFF_BYTES:-60000}" # 嵌入 prompt 的 diff 最大字节数（超长截断，Codex 可在 worktree 中查完整 diff）
@@ -514,7 +523,7 @@ render_review_markdown() {
   local eff_e2e_decision="$7"
   local e2e_reused_sha="$8"
   local e2e_downgrade_note="$9"
-  local eff_effort="${10:-$CODEX_REASONING_EFFORT}"
+  local eff_effort="${10-$ACTIVE_EFFORT}"
   local cycle_round="${11:-$round}"
   local round_history_file="${12:-}"
   local stalled_rounds="${13:-0}"
@@ -555,12 +564,13 @@ render_review_markdown() {
     --arg e2e_note "$e2e_downgrade_note" \
     --arg meta_json "$meta_json" \
     --argjson prior_rounds "$prior_rounds_json" \
-    --arg model "${CODEX_MODEL:-(codex 默认)}${eff_effort:+ (${eff_effort})}" \
+    --arg engine_name "$ENGINE_NAME" \
+    --arg model "${ACTIVE_MODEL:-(${REVIEW_ENGINE} 默认)}${eff_effort:+ (${eff_effort})}" \
     --arg now "$now_ts" \
     '
     include "workflow-e2e";
     def esc: tostring | gsub("\n"; " ") | gsub("\\|"; "\\|");
-    "### Codex 独立评审报告\n\n"
+    "### " + $engine_name + " 独立评审报告\n\n"
     + "| 字段 | 值 |\n| --- | --- |\n"
     + "| 评审结论 | `" + .verdict + "` -> `" + $state + "` |\n"
     + (if .verdict == "approve" then
@@ -734,8 +744,8 @@ publish_review() {
   "$RM_BIN" -- "$pending_file" || return 1
   end_ts="$("$DATE_BIN" '+%F %T')"
   printf '\n============================================================\n'
-  printf '[%s] [DONE] PR #%s Codex 评审完成 (本周期第 %d 轮, 同条件连续失败 %d/%d, 累计第 %d/%d 轮, 耗时 %ds)\n' \
-    "$end_ts" "$pr_num" "$cycle_round" "$stalled_rounds" "$MAX_STALLED_REVIEW_ROUNDS" "$round" "$MAX_TOTAL_REVIEW_ROUNDS" "$elapsed"
+  printf '[%s] [DONE] PR #%s %s 评审完成 (本周期第 %d 轮, 同条件连续失败 %d/%d, 累计第 %d/%d 轮, 耗时 %ds)\n' \
+    "$end_ts" "$pr_num" "$ENGINE_NAME" "$cycle_round" "$stalled_rounds" "$MAX_STALLED_REVIEW_ROUNDS" "$round" "$MAX_TOTAL_REVIEW_ROUNDS" "$elapsed"
   printf '  评审结论 : %s -> %s%s\n' "$verdict" "$LABEL_PREFIX" "$final_state"
   printf '  评审报告 : %s\n' "${review_dir}/review-comment.md"
   printf '============================================================\n\n'
@@ -849,7 +859,7 @@ while true; do
 
   if [[ -z "$next_pr_json" ]]; then
     if (( idle_announced == 0 )); then
-      printf '[%s] 空闲等待中：暂无待 Codex 评审的 PR（每 %ss 后台轮询一次）...\n' "$("$DATE_BIN" '+%F %T')" "$POLL_INTERVAL"
+      printf '[%s] 空闲等待中：暂无待 %s 评审的 PR（每 %ss 后台轮询一次）...\n' "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$POLL_INTERVAL"
       idle_announced=1
     fi
     "$SLEEP_BIN" "$POLL_INTERVAL"
@@ -872,7 +882,7 @@ while true; do
   if [[ "$mergeable" == "CONFLICTING" || "$merge_state" == "DIRTY" ]]; then
     issue_num="$(extract_linked_issue "$pr_body" "$head_branch")"
     conflict_md="$("$CAT_BIN" <<EOF
-### Codex 独立评审前置拦截：存在合并冲突
+### ${ENGINE_NAME} 独立评审前置拦截：存在合并冲突
 
 - PR #${pr_num}（\`${head_branch}\` -> \`${base_branch}\`）当前合并状态为 \`${mergeable:-CONFLICTING}\` / \`${merge_state:-DIRTY}\`。
 - 已将状态切为 \`${LABEL_PREFIX}changes-requested\`，请先同步最新 \`${base_branch}\` 并解决合并冲突后再进入评审（本次不消耗评审轮次）。
@@ -1015,8 +1025,8 @@ EOF
     fi
   fi
 
-  printf '[%s] 开始 Codex 独立评审 PR #%s (Issue #%s, sha=%s, 本周期第 %d 轮, 同条件连续失败 %d/%d, 累计第 %d/%d 轮)...\n' \
-    "$("$DATE_BIN" '+%F %T')" "$pr_num" "${issue_num:-?}" "${head_sha:0:10}" "$cycle_round" "$prev_stalled_rounds" "$MAX_STALLED_REVIEW_ROUNDS" "$current_round" "$MAX_TOTAL_REVIEW_ROUNDS"
+  printf '[%s] 开始 %s 独立评审 PR #%s (Issue #%s, sha=%s, 本周期第 %d 轮, 同条件连续失败 %d/%d, 累计第 %d/%d 轮)...\n' \
+    "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "${issue_num:-?}" "${head_sha:0:10}" "$cycle_round" "$prev_stalled_rounds" "$MAX_STALLED_REVIEW_ROUNDS" "$current_round" "$MAX_TOTAL_REVIEW_ROUNDS"
 
   if ! review_wt="$(prepare_review_worktree "$pr_num" "$head_branch" "$head_sha")"; then
     printf '[%s] 警告：为 PR #%s 准备只读 worktree 失败，%ss 后重试...\n' \
@@ -1102,7 +1112,7 @@ EOF
   fi
   if [[ -n "$review_budget_error" ]]; then
     budget_block_md="$("$CAT_BIN" <<EOF
-### Codex 独立评审前置拦截：Issue 预算格式无效
+### ${ENGINE_NAME} 独立评审前置拦截：Issue 预算格式无效
 
 - PR #${pr_num}（关联 Issue #${issue_num:-"(未关联)"}）当前有效预算无法解析：${review_budget_error}
 - 已将状态切为 \`${LABEL_PREFIX}blocked\`，请修正预算声明后再重新进入评审（本次不消耗评审轮次）。
@@ -1331,9 +1341,16 @@ EOF
     } >> "$prompt_file"
   fi
 
-  round_effort="$CODEX_REASONING_EFFORT"
-  if (( current_round >= 2 )) && [[ -n "$CODEX_REREVIEW_REASONING_EFFORT" ]]; then
-    round_effort="$CODEX_REREVIEW_REASONING_EFFORT"
+  if [[ "$REVIEW_ENGINE" == "agy" ]]; then
+    round_effort="$AGY_EFFORT"
+    if (( current_round >= 2 )) && [[ -n "$AGY_REREVIEW_EFFORT" ]]; then
+      round_effort="$AGY_REREVIEW_EFFORT"
+    fi
+  else
+    round_effort="$CODEX_REASONING_EFFORT"
+    if (( current_round >= 2 )) && [[ -n "$CODEX_REREVIEW_REASONING_EFFORT" ]]; then
+      round_effort="$CODEX_REREVIEW_REASONING_EFFORT"
+    fi
   fi
 
   review_tmpdir="${TMP_ROOT}/review-pr-${pr_num}-${run_ts}"
@@ -1372,12 +1389,8 @@ EOF
   validation_error=""
   review_exec_ok=0
   if [[ "$REVIEW_ENGINE" == "agy" ]]; then
-    agy_round_effort="$AGY_EFFORT"
-    if (( current_round >= 2 )) && [[ -n "$AGY_REREVIEW_EFFORT" ]]; then
-      agy_round_effort="$AGY_REREVIEW_EFFORT"
-    fi
     if run_agy_structured_exec "$review_wt" "$prompt_file" "$schema_file" "$verdict_file" "$events_file" \
-      "${review_dir}/agy-cli-${run_ts}.log" "$CODEX_TIMEOUT" "$AGY_MODEL" "$agy_round_effort" "auto" "1" "1" "$review_tmpdir"; then
+      "${review_dir}/agy-cli-${run_ts}.log" "$CODEX_TIMEOUT" "$AGY_MODEL" "$round_effort" "auto" "1" "1" "$review_tmpdir"; then
       review_exec_ok=1
     else
       codex_rc=$?
@@ -1521,11 +1534,11 @@ EOF
         printf '[%s] PR #%s 报告被拒收，下一次仅修正报告：%s。\n' "$("$DATE_BIN" '+%F %T')" "$pr_num" "$invalid_reason" >&2
       fi
     elif (( codex_rc == 124 )); then
-      printf '[%s] 警告：Codex 评审 PR #%s 超时（上限 %s，日志：%s），%ss 后重试...\n' \
-        "$("$DATE_BIN" '+%F %T')" "$pr_num" "$CODEX_TIMEOUT" "$events_file" "$POLL_INTERVAL" >&2
+      printf '[%s] 警告：%s 评审 PR #%s 超时（上限 %s，日志：%s），%ss 后重试...\n' \
+        "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "$CODEX_TIMEOUT" "$events_file" "$POLL_INTERVAL" >&2
     else
-      printf '[%s] 警告：Codex 评审 PR #%s 失败或输出不符合 Schema（exit=%d，未记录该 SHA，日志：%s），%ss 后重试...\n' \
-        "$("$DATE_BIN" '+%F %T')" "$pr_num" "$codex_rc" "$events_file" "$POLL_INTERVAL" >&2
+      printf '[%s] 警告：%s 评审 PR #%s 失败或输出不符合 Schema（exit=%d，未记录该 SHA，日志：%s），%ss 后重试...\n' \
+        "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "$codex_rc" "$events_file" "$POLL_INTERVAL" >&2
     fi
     "$SLEEP_BIN" "$POLL_INTERVAL"
     continue
@@ -1705,7 +1718,7 @@ EOF
     --arg head_branch "$head_branch" \
     --arg base_branch "$base_branch" \
     --arg head_sha "$head_sha" \
-    --arg model "$CODEX_MODEL" \
+    --arg model "$ACTIVE_MODEL" \
     --arg reasoning_effort "$round_effort" \
     --argjson round "$current_round" \
     --argjson cycle_round "$cycle_round" \
