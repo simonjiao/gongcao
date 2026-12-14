@@ -3,10 +3,13 @@ set -euo pipefail
 
 # 处理已合入的发布任务，复用仓库的容器 CI、报告模板及验收入口。
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/workflow-config.sh"
 REPO="${REPO:?需要 REPO=owner/repo}"
 GONGCAO_HOME="${GONGCAO_HOME:-$HOME/.gongcao}"
 repo_slug="${REPO//\//__}"
 repo_slug="${repo_slug//[^a-zA-Z0-9._-]/_}"
+REPO_SLUG="$repo_slug"
+load_project_workflow_config "$repo_slug" || exit 2
 REPO_DIR="${REPO_DIR:-${REPOS_ROOT:-$GONGCAO_HOME/repos}/$repo_slug}"
 STATE_ROOT="${STATE_ROOT:-${STATE_BASE:-$GONGCAO_HOME/state}/$repo_slug}"
 ACTIVITY_LOG="${ACTIVITY_LOG:-$STATE_ROOT/activity.log}"
@@ -14,8 +17,8 @@ POLL_INTERVAL="${POLL_INTERVAL:-60}"
 DRY_RUN="${DRY_RUN:-0}"
 LABEL_PREFIX="${LABEL_PREFIX:-agy:}"
 RELEASE_ACCEPTANCE_RUNNER="${RELEASE_ACCEPTANCE_RUNNER:-}"
-if [[ -z "$RELEASE_ACCEPTANCE_RUNNER" && -x "${GONGCAO_HOME}/e2e/${repo_slug}.release-acceptance.sh" ]]; then
-  RELEASE_ACCEPTANCE_RUNNER="${GONGCAO_HOME}/e2e/${repo_slug}.release-acceptance.sh"
+if [[ -z "$RELEASE_ACCEPTANCE_RUNNER" ]]; then
+  RELEASE_ACCEPTANCE_RUNNER="$(resolve_project_hook "$repo_slug" "release-acceptance.sh" "release-acceptance.sh" || true)"
 fi
 
 log_activity() {
@@ -65,6 +68,33 @@ prepare_release() (
 
   if [[ -s "$dir/blocked.txt" ]]; then
     :
+  elif [[ -n "${RELEASE_BUILD_CMD:-}" ]]; then
+    if [[ ! -s "$ci/candidate.json" && ! -s "$report" ]]; then
+      if [[ -e "$ci" ]]; then
+        mv -- "$ci" "$(mktemp -d "$dir/ci-interrupted.XXXXXX")/container-ci" || return 1
+      fi
+      mkdir -p -- "$ci"
+      printf 'Issue #%s：执行项目发布构建钩子 %s (%s)\n' "$issue" "$RELEASE_BUILD_CMD" "$short_sha"
+      log_activity "PR #$pr (Issue #$issue) -> building ($short_sha)"
+      if ! (
+        cd "$source" && \
+        WT_DIR="$source" \
+        HEAD_SHA="$sha" \
+        BASE_BRANCH="$base" \
+        ISSUE_NUM="$issue" \
+        PR_NUM="$pr" \
+        OUTPUT_DIR="$ci" \
+        REPORT_FILE="$report" \
+        STATE_DIR="$dir" \
+        REPO="$REPO" \
+        REPO_SLUG="$repo_slug" \
+        GONGCAO_HOME="$GONGCAO_HOME" \
+        STATE_ROOT="$STATE_ROOT" \
+        bash -lc "$RELEASE_BUILD_CMD"
+      ) >>"$dir/build.log" 2>&1; then
+        printf '%s\n' '项目发布构建钩子失败，保留原始记录待复核。' > "$dir/blocked.txt"
+      fi
+    fi
   elif [[ ! -f "$source/qa/ci/run.sh" || ! -f "$source/docs/acceptance/release/report-template.json" \
     || ! -f "$source/scripts/release-readiness.py" ]]; then
     printf '%s\n' '合入版本缺少容器 CI、发布报告模板或候选校验入口。' > "$dir/blocked.txt"
@@ -89,7 +119,7 @@ prepare_release() (
     return
   fi
 
-  if [[ ! -s "$report" ]]; then
+  if [[ -z "${RELEASE_BUILD_CMD:-}" && ! -s "$report" ]]; then
     digest="$(sha256sum "$ci/candidate.json")" || return 1
     report_tmp="$dir/acceptance.json.tmp"
     jq --arg sha "$sha" --arg digest "${digest%% *}" --slurpfile candidate "$ci/candidate.json" '

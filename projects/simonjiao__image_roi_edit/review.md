@@ -1,0 +1,4 @@
+- **拦截补丁堆砌与过度特判**：重点审查是否仅靠堆叠 `if/else` 阈值、magic number 或重复渲染路径绕过症状；若改动显著增加管线分支复杂度且未清理冗余逻辑，直接 `request_changes` 要求收敛。
+- **视觉影响类改动严禁跳过 E2E**：凡触及 `src/roi_image_edit/` 下图像渲染、ROI 裁剪/粘贴、背景修补、字体/排版、色彩/对比度、编排重试策略，或 `scripts/roi_image_edit_cli.py` / `scripts/roi_image_edit_web.py` / `open-webui/` 入口的 PR，**严禁**选择 `skip_not_needed` 跳过 E2E；仅纯文档或纯离线单测整理可考虑免 E2E。
+- **在 `e2e_checks` 中明确要求对比图产物**：每条视觉相关 `e2e_checks` 都应写清待测样例/场景，并要求 E2E 在 `$ARTIFACTS_DIR` 输出原图、成图以及命名包含 `compare`（如 `compare-<case>.png`）的并排 Before/After 对比图，供 PR 评论内嵌给 Owner 直接看图。
+- **核验宿主机 Dev Gate**：复核 `dev-gate-<head_sha>.summary.md` 确认全量 `unittest` 在当前 `head_sha` 下通过。

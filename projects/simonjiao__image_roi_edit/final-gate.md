@@ -1,0 +1,3 @@
+- **人工看图门禁（`human-eval`）**：本仓库默认启用 `REQUIRE_OWNER_MERGE_APPROVAL=1`。即使终审代码与 E2E 证据全部通过，也不得绕过 Owner 放行直接合并，必须停留在 `agy:ready-to-merge` 等待人工看图裁决。
+- **核对视觉对比证据完整性**：对于涉及成图效果的 PR，终审必须核对远端 QA 证据分支中存在针对当前 `head_sha` 的图片产物（特别是 `compare-*.png` 等并排对比图与 `visual-review.html`）且 PR 评论中已渲染预览；若缺少可读对比图或仅有一行文本日志，应退回 `require_e2e` 补齐视觉证据。
+- **Owner 裁决引导**：终审摘要中保持清晰简明，方便 Owner 看完 PR 内嵌图片后直接回复 `/approve-merge <sha>` 自动合入，或 `/request-changes <sha> <具体视觉问题>` 自动退回 Dev 返工。

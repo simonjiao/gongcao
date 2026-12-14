@@ -1,10 +1,44 @@
 # 宿主机确定性 Diff 分类统计、Issue 测试估算解析与规模复核信号助手。
 # 供 lib/issue-loop.sh（提交前拦截与 PR 呈现）与 review-loop.sh（评审客观算账）共用。
 
+_diff_path_matches_globs() {
+  local path="$1"
+  local globs="${2:-}"
+  [[ -n "$globs" ]] || return 1
+  local pat=""
+  local -a items=()
+  IFS=',' read -r -a items <<<"$globs"
+  for pat in "${items[@]}"; do
+    pat="${pat#"${pat%%[![:space:]]*}"}"
+    pat="${pat%"${pat##*[![:space:]]}"}"
+    [[ -z "$pat" ]] && continue
+    # 支持把 ** 简化为 bash extglob 友好的 * 匹配
+    pat="${pat//\*\*/*}"
+    # shellcheck disable=SC2053
+    if [[ "$path" == $pat ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 classify_diff_path() {
   local p="$1"
   local low="${p,,}"
   local base="${low##*/}"
+
+  if _diff_path_matches_globs "$p" "${DIFF_DOCS_GLOBS:-}"; then
+    printf 'docs'
+    return
+  fi
+  if _diff_path_matches_globs "$p" "${DIFF_QA_GLOBS:-}"; then
+    printf 'qa'
+    return
+  fi
+  if _diff_path_matches_globs "$p" "${DIFF_TEST_GLOBS:-}"; then
+    printf 'test'
+    return
+  fi
 
   if [[ "${REPO_SLUG:-}" == simonjiao__airdb && "$p" == scripts/release-readiness.py ]]; then
     printf 'qa'

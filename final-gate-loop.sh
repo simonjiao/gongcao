@@ -13,6 +13,7 @@ SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_S
 GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
 source "$SCRIPT_DIR/lib/release-handoff.sh"
 source "$SCRIPT_DIR/lib/project-rules.sh"
+source "$SCRIPT_DIR/lib/workflow-config.sh"
 
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
 resolve_bin() {
@@ -169,6 +170,8 @@ else
   REPO_SLUG="${REPO_ROOT##*/}"
 fi
 REPO_SLUG="${REPO_SLUG//[^a-zA-Z0-9._-]/_}"
+
+load_project_workflow_config "$REPO_SLUG" || exit 2
 
 STATE_ROOT="${STATE_ROOT:-${STATE_BASE}/${REPO_SLUG}}"
 WORKTREE_ROOT="${WORKTREE_ROOT:-${STATE_ROOT}/worktrees}"
@@ -1047,15 +1050,44 @@ evaluate_merge_authorization() {
     return 0
   fi
 
-  # 3. 核验经身份校验的逐 SHA 放行评论（/approve-merge <sha> 或 OWNER_GO:<sha>）
+  # 3. 核验经身份校验的逐 SHA Owner 决策评论（最新一条优先）：
+  #    - 放行：/approve-merge <sha> 或 OWNER_GO:<sha>
+  #    - 退回：/request-changes <sha> [原因] 或 /reject-merge <sha> [原因] 或 OWNER_NOGO:<sha> [原因]
   local comments_json="[]"
   if ! comments_json="$(gh_state get-pr-comments "$pr_num" 2>/dev/null)" \
     || ! "$JQ_BIN" -e 'type == "array"' >/dev/null 2>&1 <<<"$comments_json"; then
     comments_json="[]"
   fi
 
-  local approver=""
-  approver="$("$JQ_BIN" -r \
+  local decision_json="" decision_action="" decision_author="" decision_body=""
+  decision_json="$(extract_latest_owner_merge_decision "$comments_json" "$expected_sha" "$resolved_parent_sha")"
+  decision_action="$("$JQ_BIN" -r '.action // ""' <<<"$decision_json" 2>/dev/null || true)"
+  decision_author="$("$JQ_BIN" -r '.author // ""' <<<"$decision_json" 2>/dev/null || true)"
+  decision_body="$("$JQ_BIN" -r '.body // ""' <<<"$decision_json" 2>/dev/null || true)"
+
+  if [[ "$decision_action" == "approve" && -n "$decision_author" ]]; then
+    "$JQ_BIN" -cn --arg approver "$decision_author" --arg reason "$need_reason" \
+      '{allowed: true, mode: "owner_approved", reason: ($reason + "，已核验 @" + $approver + " 对当前提交的显式放行。"), approver: $approver}'
+    return 0
+  fi
+
+  if [[ "$decision_action" == "reject" && -n "$decision_author" ]]; then
+    "$JQ_BIN" -cn --arg author "$decision_author" --arg body "${decision_body:0:1200}" \
+      '{allowed: false, mode: "owner_rejected", reason: ("已收到 @" + $author + " 对当前提交的显式退回指令（/request-changes），将自动退回 Dev 携带反馈返工：\n" + $body), approver: ""}'
+    return 0
+  fi
+
+  "$JQ_BIN" -cn --arg reason "$need_reason" --arg pr "$pr_num" --arg sha "$expected_sha" \
+    '{allowed: false, mode: "awaiting_owner_approval", reason: ($reason + "，等待 Owner/维护者人工复核（含看图验收）。请在 PR #" + $pr + " 直接评论（无需手动改标签，系统自动轮询检测）：\n  - 满意放行：`/approve-merge " + $sha + "`\n  - 退回修改：`/request-changes " + $sha + " <具体问题描述>`"), approver: ""}'
+}
+
+# 从 PR 评论列表中提取最新一条经身份校验、绑定当前 SHA（或冲突消解父 SHA）的 Owner 放行/退回指令。
+extract_latest_owner_merge_decision() {
+  local comments_json="$1"
+  local expected_sha="$2"
+  local resolved_parent_sha="${3:-}"
+
+  "$JQ_BIN" -c \
     --arg sha "$expected_sha" \
     --arg parent "$resolved_parent_sha" \
     --arg allowlist "$MERGE_APPROVERS" '
@@ -1075,20 +1107,124 @@ evaluate_merge_authorization() {
         .[]
         | select(is_authorized($allowed_users))
         | . as $c
-        | [($c.body // "") | scan("(?i)(?:^|\\s)(?:/approve-merge|OWNER_GO)[\\s:]+([0-9a-f]{7,40})(?:\\b|$)") | .[0]]
-        | select(any(matches_sha(.; $s; $p)))
-        | $c.author
-      ] | last // empty
-  ' <<<"$comments_json" 2>/dev/null || true)"
+        | ($c.body // "") as $b
+        | [
+            ($b | scan("(?i)(?:^|\\s)(?:/approve-merge|OWNER_GO)[\\s:]+([0-9a-f]{7,40})(?:\\b|$)") | {action: "approve", tok: .[0]}),
+            ($b | scan("(?i)(?:^|\\s)(?:/request-changes|/reject-merge|OWNER_NOGO)[\\s:]+([0-9a-f]{7,40})(?:\\b|$)") | {action: "reject", tok: .[0]})
+          ]
+        | map(select(matches_sha(.tok; $s; $p)))
+        | select(length > 0)
+        | (last) as $hit
+        | {
+            action: $hit.action,
+            token_sha: $hit.tok,
+            author: ($c.author // ""),
+            created_at: ($c.created_at // $c.createdAt // ""),
+            body: $b
+          }
+      ] | last // {}
+  ' <<<"$comments_json" 2>/dev/null || printf '{}'
+}
 
-  if [[ -n "$approver" ]]; then
-    "$JQ_BIN" -cn --arg approver "$approver" --arg reason "$need_reason" \
-      '{allowed: true, mode: "owner_approved", reason: ($reason + "，已核验 @" + $approver + " 对当前提交的显式放行。"), approver: $approver}'
+# 零 Token 轮询处于 agy:ready-to-merge 的 Open PR，响应 Owner 评论指令：
+#   - /approve-merge <sha>（或 OWNER_GO:<sha>） -> 自动切回 e2e-passed/e2e-skipped 由 Final Gate 立即执行合入
+#   - /request-changes <sha> [原因]（或 /reject-merge / OWNER_NOGO） -> 自动切回 changes-requested 交 Dev 返工
+poll_ready_to_merge_owner_decisions() {
+  [[ "$DRY_RUN" != "1" ]] || return 0
+  local rtm_label="${LABEL_PREFIX}ready-to-merge"
+  local rtm_prs_json=""
+  if ! rtm_prs_json="$(gh_state list-prs open "$rtm_label" "$PR_LIMIT" 2>/dev/null)" \
+    || ! "$JQ_BIN" -e 'type == "array"' >/dev/null 2>&1 <<<"$rtm_prs_json"; then
     return 0
   fi
 
-  "$JQ_BIN" -cn --arg reason "$need_reason" --arg pr "$pr_num" --arg sha "$expected_sha" --arg lbl "${LABEL_PREFIX}e2e-passed" \
-    '{allowed: false, mode: "awaiting_owner_approval", reason: ($reason + "，尚未检测到经身份校验且绑定提交 `" + $sha + "` 的放行指令。请由 Owner/维护者在 PR #" + $pr + " 评论 `/approve-merge " + $sha + "` 后切回 `" + $lbl + "` 放行。"), approver: ""}'
+  local row="" pnum="" psha="" pbody="" pbranch="" issue_num="" fdir="" parent_sha=""
+  local comments_json="" decision_json="" action="" author="" body="" created_at=""
+  while IFS= read -r row; do
+    [[ -n "$row" ]] || continue
+    pnum="$("$JQ_BIN" -r '.number' <<<"$row")"
+    psha="$("$JQ_BIN" -r '.headRefOid // empty' <<<"$row")"
+    pbody="$("$JQ_BIN" -r '.body // ""' <<<"$row")"
+    pbranch="$("$JQ_BIN" -r '.headRefName // ""' <<<"$row")"
+    [[ -n "$pnum" && -n "$psha" ]] || continue
+
+    fdir="${FINAL_ROOT}/pr-${pnum}"
+    "$MKDIR_BIN" -p "$fdir"
+    parent_sha="$(lookup_resolved_from_sha "$fdir" "$psha")"
+    comments_json="$(gh_state get-pr-comments "$pnum" 2>/dev/null || printf '[]')"
+    "$JQ_BIN" -e 'type == "array"' >/dev/null 2>&1 <<<"$comments_json" || continue
+
+    decision_json="$(extract_latest_owner_merge_decision "$comments_json" "$psha" "$parent_sha")"
+    action="$("$JQ_BIN" -r '.action // ""' <<<"$decision_json")"
+    author="$("$JQ_BIN" -r '.author // ""' <<<"$decision_json")"
+    body="$("$JQ_BIN" -r '.body // ""' <<<"$decision_json")"
+    created_at="$("$JQ_BIN" -r '.created_at // ""' <<<"$decision_json")"
+    [[ -n "$action" && -n "$author" ]] || continue
+
+    issue_num="$(extract_linked_issue "$pbody" "$pbranch")"
+
+    if [[ "$action" == "approve" ]]; then
+      # 若带有 HOLD 标签则仍硬拦截，不自动重新入队合入
+      if "$JQ_BIN" -e --arg hold "$HOLD_MERGE_LABEL" 'any(.labels[]?.name; . == $hold)' <<<"$row" >/dev/null 2>&1; then
+        continue
+      fi
+      local requeue_state="e2e-passed"
+      if [[ -s "${fdir}/awaiting_owner.json" ]]; then
+        local saved_sha="" saved_state=""
+        saved_sha="$("$JQ_BIN" -r '.head_sha // ""' "${fdir}/awaiting_owner.json" 2>/dev/null || true)"
+        saved_state="$("$JQ_BIN" -r '.requeue_state // ""' "${fdir}/awaiting_owner.json" 2>/dev/null || true)"
+        if [[ "$saved_sha" == "$psha" && ( "$saved_state" == "e2e-passed" || "$saved_state" == "e2e-skipped" ) ]]; then
+          requeue_state="$saved_state"
+        fi
+      fi
+      # 清除该 SHA 的已检记录，确保 Final Gate 立刻承接合入
+      if [[ -f "${fdir}/checked_shas.txt" ]]; then
+        local _tmp_sha="${fdir}/checked_shas.txt.tmp"
+        "$GREP_BIN" -v -F -- "$psha" "${fdir}/checked_shas.txt" > "$_tmp_sha" 2>/dev/null || : > "$_tmp_sha"
+        "$MV_BIN" "$_tmp_sha" "${fdir}/checked_shas.txt"
+      fi
+      if gh_state set-state pr "$pnum" "$requeue_state"; then
+        rm -f -- "${fdir}/awaiting_owner.json" || true
+        printf '[%s] 检测到 @%s 对 PR #%s (%s) 放行，已自动切回 %s%s 进入终审合入。\n' \
+          "$("$DATE_BIN" '+%F %T')" "$author" "$pnum" "${psha:0:10}" "$LABEL_PREFIX" "$requeue_state"
+        printf '[%s] [codex-final-gate] PR #%s (Issue #%s) -> owner-approved-requeued (%s%s, by @%s)\n' \
+          "$("$DATE_BIN" '+%F %T')" "$pnum" "${issue_num:-?}" "$LABEL_PREFIX" "$requeue_state" "$author" >> "$ACTIVITY_LOG"
+      fi
+    elif [[ "$action" == "reject" ]]; then
+      local rej_key="" rej_file="${fdir}/owner_rejections.txt"
+      rej_key="$(printf '%s\n%s\n%s\n%s' "$psha" "$author" "$created_at" "$body" | "$SHA256SUM_BIN")"
+      rej_key="${rej_key%% *}"
+      "$TOUCH_BIN" "$rej_file"
+      if "$GREP_BIN" -Fxq -- "$rej_key" "$rej_file" 2>/dev/null; then
+        continue
+      fi
+      local rej_md=""
+      rej_md="$("$CAT_BIN" <<EOF
+### Owner 人工复核退回修改（自动流转）
+
+- 操作人：\`@${author}\`
+- 关联提交：\`${psha:0:10}\`
+- 反馈内容：
+> ${body//$'\n'/$'\n'> }
+
+系统已自动将 PR #${pnum}${issue_num:+ 与关联 Issue #${issue_num}} 切回 \`${LABEL_PREFIX}changes-requested\`，Dev 将携带上述反馈继续返工。
+EOF
+)"
+      printf '%s\n' "$rej_md" | gh_state comment pr "$pnum" - "$FINAL_GATE_COMMENT_MARKER" || true
+      if gh_state set-state pr "$pnum" changes-requested; then
+        if [[ -n "$issue_num" && "$AUTO_REQUEUE_ISSUE" == "1" ]]; then
+          printf '%s\n' "$rej_md" | gh_state comment issue "$issue_num" - "$FINAL_GATE_COMMENT_MARKER" || true
+          gh_state set-state issue "$issue_num" changes-requested || true
+        fi
+        printf '%s\n' "$rej_key" >> "$rej_file"
+        rm -f -- "${fdir}/awaiting_owner.json" || true
+        printf '[%s] 检测到 @%s 对 PR #%s (%s) 发出 /request-changes，已自动退回 %schanges-requested。\n' \
+          "$("$DATE_BIN" '+%F %T')" "$author" "$pnum" "${psha:0:10}" "$LABEL_PREFIX"
+        printf '[%s] [codex-final-gate] PR #%s (Issue #%s) -> owner-rejected (%schanges-requested, by @%s)\n' \
+          "$("$DATE_BIN" '+%F %T')" "$pnum" "${issue_num:-?}" "$LABEL_PREFIX" "$author" >> "$ACTIVITY_LOG"
+      fi
+    fi
+  done < <("$JQ_BIN" -c --arg rtm_lbl "$rtm_label" 'sort_by(.number) | .[] | select(any(.labels[]?.name; . == $rtm_lbl))' <<<"$rtm_prs_json")
 }
 
 # 将 Open Issues 快照按与当前 PR/Issue 的相关性排序并渲染为带标签与正文摘要的 Markdown（供后续去重与自动入队研判）
@@ -1345,6 +1481,7 @@ while true; do
       [[ -s "$defect" ]] || continue
       publish_acceptance_defect "$defect" || printf 'Final Gate 将重试缺陷建单：%s\n' "$defect" >&2
     done
+    poll_ready_to_merge_owner_decisions
   fi
   prs_json="[]"
   poll_failed=0
@@ -2162,10 +2299,20 @@ EOF
             final_state="changes-requested"
             final_action="${LABEL_PREFIX}changes-requested (pre-merge-head-changed)"
             extra_notice+=$'\n\n'"#### ⚠️ 合入前实时复读拦截（未转 Ready / 未合并）"$'\n'"- ${merge_auth_reason}"
+          elif [[ "$merge_auth_mode" == "owner_rejected" ]]; then
+            final_state="changes-requested"
+            final_action="${LABEL_PREFIX}changes-requested (owner-rejected)"
+            extra_notice+=$'\n\n'"#### 🔁 Owner 人工复核退回修改（未转 Ready / 未合并）"$'\n'"- ${merge_auth_reason}"
           else
             final_state="ready-to-merge"
             final_action="${LABEL_PREFIX}ready-to-merge (${merge_auth_mode})"
             extra_notice+=$'\n\n'"#### ⏸️ 宿主机合入授权门禁暂停（未转 Ready / 未合并）"$'\n'"- ${merge_auth_reason}"
+            if [[ "$DRY_RUN" != "1" && "$merge_auth_mode" == "awaiting_owner_approval" ]]; then
+              _requeue_st="e2e-passed"
+              [[ "$pr_is_e2e_skipped" == "1" ]] && _requeue_st="e2e-skipped"
+              "$JQ_BIN" -cn --arg sha "$head_sha" --arg st "$_requeue_st" \
+                '{head_sha: $sha, requeue_state: $st}' > "${final_dir}/awaiting_owner.json" || true
+            fi
           fi
         else
           [[ -n "$merge_auth_reason" ]] && extra_notice+=$'\n\n'"> ✅ 合入授权核验通过：${merge_auth_reason}"

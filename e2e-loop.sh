@@ -15,6 +15,7 @@ GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
 source "$SCRIPT_DIR/lib/release-handoff.sh"
 source "$SCRIPT_DIR/lib/project-rules.sh"
 source "$SCRIPT_DIR/lib/owner-notes.sh"
+source "$SCRIPT_DIR/lib/workflow-config.sh"
 
 # 解析所需命令的绝对路径（包含 linuxbrew 路径以定位 codex）
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
@@ -94,6 +95,8 @@ E2E_ENV_FILE="${E2E_ENV_FILE:-}"             # 可选：项目私有 E2E 环境�
 PUBLISH_EVIDENCE="${PUBLISH_EVIDENCE:-1}"    # 是否将 QA 证据归档推送到独立远端分支并在 PR/Issue 关联直链（1=是，0=否）
 E2E_EVIDENCE_BRANCH="${E2E_EVIDENCE_BRANCH:-qa/e2e-evidence}" # 独立孤立证据分支（不混入生产代码历史）
 MAX_EVIDENCE_FILE_MB="${MAX_EVIDENCE_FILE_MB:-20}" # 单个证据文件最大体积（MB），超出跳过推送避免触发远端限制
+E2E_INLINE_IMAGE_PREVIEWS="${E2E_INLINE_IMAGE_PREVIEWS:-0}" # 1=在 PR E2E 评论中内嵌图片预览并生成 visual-review.html（适合人工看图/视觉验收项目）
+E2E_MAX_INLINE_IMAGES="${E2E_MAX_INLINE_IMAGES:-8}" # PR 评论内嵌图片数量上限（优先展示 compare/before-after/sheet/visual/final 图）
 CODEX_MODEL="${CODEX_MODEL:-gpt-6.2-sol}"    # 默认使用 GPT-6.2-Sol
 CODEX_REASONING_EFFORT="${CODEX_REASONING_EFFORT:-xhigh}" # 默认推理强度 xhigh
 AGY_MODEL="${AGY_E2E_MODEL:-${AGY_MODEL:-gemini-4-neon-high}}"
@@ -166,22 +169,27 @@ else
 fi
 REPO_SLUG="${REPO_SLUG//[^a-zA-Z0-9._-]/_}"
 
+load_project_workflow_config "$REPO_SLUG" || exit 2
+if [[ -n "${E2E_TIMEOUT:-}" && -z "${_GONGCAO_LOCKED_KEYS[CODEX_TIMEOUT]:-}" ]]; then
+  CODEX_TIMEOUT="$E2E_TIMEOUT"
+fi
+
 STATE_ROOT="${STATE_ROOT:-${STATE_BASE}/${REPO_SLUG}}"
 WORKTREE_ROOT="${WORKTREE_ROOT:-${STATE_ROOT}/worktrees}"
 E2E_ROOT="${E2E_ROOT:-${STATE_ROOT}/e2e}"
 LEASES_ROOT="${E2E_ROOT}/active-leases"
 REPO_GIT_LOCK="${STATE_ROOT}/repo-git.lock"
-if [[ -z "$E2E_ENV_FILE" && -f "${GONGCAO_HOME}/e2e/${REPO_SLUG}.md" ]]; then
-  E2E_ENV_FILE="${GONGCAO_HOME}/e2e/${REPO_SLUG}.md"
+if [[ -z "$E2E_ENV_FILE" ]]; then
+  E2E_ENV_FILE="$(resolve_project_file "$REPO_SLUG" "e2e-env.md" "md" || true)"
 fi
-if [[ -z "$E2E_PREFLIGHT_CMD" && -x "${GONGCAO_HOME}/e2e/${REPO_SLUG}.preflight.sh" ]]; then
-  E2E_PREFLIGHT_CMD="${GONGCAO_HOME}/e2e/${REPO_SLUG}.preflight.sh"
+if [[ -z "$E2E_PREFLIGHT_CMD" ]]; then
+  E2E_PREFLIGHT_CMD="$(resolve_project_hook "$REPO_SLUG" "e2e-preflight.sh" "preflight.sh" || true)"
 fi
-if [[ -z "$E2E_PREPARE_CMD" && -x "${GONGCAO_HOME}/e2e/${REPO_SLUG}.prepare.sh" ]]; then
-  E2E_PREPARE_CMD="${GONGCAO_HOME}/e2e/${REPO_SLUG}.prepare.sh"
+if [[ -z "$E2E_PREPARE_CMD" ]]; then
+  E2E_PREPARE_CMD="$(resolve_project_hook "$REPO_SLUG" "e2e-prepare.sh" "prepare.sh" || true)"
 fi
-if [[ -z "$E2E_CLEANUP_CMD" && -x "${GONGCAO_HOME}/e2e/${REPO_SLUG}.cleanup.sh" ]]; then
-  E2E_CLEANUP_CMD="${GONGCAO_HOME}/e2e/${REPO_SLUG}.cleanup.sh"
+if [[ -z "$E2E_CLEANUP_CMD" ]]; then
+  E2E_CLEANUP_CMD="$(resolve_project_hook "$REPO_SLUG" "e2e-cleanup.sh" "cleanup.sh" || true)"
 fi
 
 "$MKDIR_BIN" -p "$STATE_ROOT" "$WORKTREE_ROOT" "$E2E_ROOT" "$LEASES_ROOT"
@@ -214,7 +222,8 @@ printf '  E2E 档案根 : %s\n' "$E2E_ROOT"
 printf '  E2E 环境档 : %s\n' "${E2E_ENV_FILE:-(按仓库自身文档)}"
 printf '  宿主机钩子 : preflight=%s | prepare=%s (%s) | cleanup=%s\n' \
   "${E2E_PREFLIGHT_CMD:-(无)}" "${E2E_PREPARE_CMD:-(无)}" "$E2E_PREPARE_TIMEOUT" "${E2E_CLEANUP_CMD:-(无)}"
-printf '  证据归档   : %s (branch=%s, max=%sMB)\n' "$PUBLISH_EVIDENCE" "$E2E_EVIDENCE_BRANCH" "$MAX_EVIDENCE_FILE_MB"
+printf '  证据归档   : %s (branch=%s, max=%sMB, inline_images=%s, max_images=%s)\n' \
+  "$PUBLISH_EVIDENCE" "$E2E_EVIDENCE_BRANCH" "$MAX_EVIDENCE_FILE_MB" "$E2E_INLINE_IMAGE_PREVIEWS" "$E2E_MAX_INLINE_IMAGES"
 printf '  监听标签   : %s (MAX_E2E_ROUNDS=%s, MAX_REPEAT_E2E_STAGE=%s, MAX_TOTAL_E2E_ROUNDS=%s, MAX_E2E_CRASH_RETRIES=%s, E2E_RETRY_ON_TIMEOUT=%s, AUTO_REQUEUE_ISSUE=%s, DRY_RUN=%s)\n' \
   "$E2E_TARGET_LABEL" "$MAX_E2E_ROUNDS" "$MAX_REPEAT_E2E_STAGE" "$MAX_TOTAL_E2E_ROUNDS" "$MAX_E2E_CRASH_RETRIES" "$E2E_RETRY_ON_TIMEOUT" "$AUTO_REQUEUE_ISSUE" "$DRY_RUN"
 
@@ -857,6 +866,140 @@ record_e2e_attempt() {
     }' >> "$attempts_file"
 }
 
+generate_visual_review_html() {
+  local artifacts_dir="$1"
+  local pr_num="$2"
+  local head_sha="$3"
+  [[ -d "$artifacts_dir" ]] || return 0
+  local out_html="${artifacts_dir}/visual-review.html"
+  [[ -f "$out_html" ]] && return 0
+
+  local -a pri_imgs=() other_imgs=()
+  local f="" rel="" lower=""
+  while IFS= read -r -d '' f; do
+    rel="${f#${artifacts_dir}/}"
+    lower="${rel,,}"
+    case "$lower" in
+      *.png|*.jpg|*.jpeg|*.webp)
+        case "$lower" in
+          *compare*|*before*after*|*sheet*|*visual*|*final*|*grid*|*diff*|*side*by*side*)
+            pri_imgs+=("$rel")
+            ;;
+          *)
+            other_imgs+=("$rel")
+            ;;
+        esac
+        ;;
+    esac
+  done < <("$FIND_BIN" "$artifacts_dir" -type f -print0 2>/dev/null)
+
+  local total=$(( ${#pri_imgs[@]} + ${#other_imgs[@]} ))
+  (( total > 0 )) || return 0
+
+  {
+    "$CAT_BIN" <<EOF
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Visual Review - #${pr_num} (${head_sha:0:10})</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 20px; background: #111418; color: #e8ecf1; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  .meta { color: #9aa4b2; font-size: 13px; margin-bottom: 18px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+  .card { background: #1b2028; border: 1px solid #2d3542; border-radius: 8px; padding: 12px; }
+  .card h2 { font-size: 13px; margin: 0 0 8px; word-break: break-all; color: #cbd5e1; }
+  .card img { width: 100%; height: auto; border-radius: 4px; background: #0b0d10; cursor: zoom-in; }
+  dialog { background: #0b0d10; border: 1px solid #334155; border-radius: 8px; max-width: 95vw; max-height: 95vh; padding: 8px; }
+  dialog img { max-width: 92vw; max-height: 88vh; display: block; }
+  dialog::backdrop { background: rgba(0,0,0,0.8); }
+</style>
+</head>
+<body>
+<h1>Visual Review — #${pr_num} (<code>${head_sha:0:10}</code>)</h1>
+<div class="meta">共 ${total} 张产物图片（优先展示对比图/最终图）。点击任意图片可放大查看。</div>
+<div class="grid">
+EOF
+    local img="" esc_img=""
+    for img in "${pri_imgs[@]}" "${other_imgs[@]}"; do
+      esc_img="${img//&/&amp;}"
+      esc_img="${esc_img//</&lt;}"
+      esc_img="${esc_img//>/&gt;}"
+      esc_img="${esc_img//\"/&quot;}"
+      printf '<div class="card"><h2>%s</h2><img src="%s" alt="%s" onclick="openZoom(this.src)" /></div>\n' \
+        "$esc_img" "$esc_img" "$esc_img"
+    done
+    "$CAT_BIN" <<'EOF'
+</div>
+<dialog id="zoom" onclick="this.close()"><img id="zoom-img" src="" alt="zoom" /></dialog>
+<script>
+function openZoom(src) {
+  const d = document.getElementById('zoom');
+  document.getElementById('zoom-img').src = src;
+  d.showModal();
+}
+</script>
+</body>
+</html>
+EOF
+  } > "$out_html"
+}
+
+build_inline_image_previews_md() {
+  local archived_list_file="$1"
+  local repo_web_base="$2"
+  local evidence_sha="$3"
+  local evidence_rel_dir="$4"
+  local artifacts_dir="$5"
+  local max_imgs="${E2E_MAX_INLINE_IMAGES:-8}"
+  [[ "$max_imgs" =~ ^[0-9]+$ ]] || max_imgs=8
+  (( max_imgs > 0 )) || return 0
+  [[ -f "$archived_list_file" ]] || return 0
+
+  local -a pri_imgs=() other_imgs=()
+  local af="" lower=""
+  while IFS= read -r af; do
+    [[ -z "$af" ]] && continue
+    lower="${af,,}"
+    case "$lower" in
+      *.png|*.jpg|*.jpeg|*.webp)
+        case "$lower" in
+          *compare*|*before*after*|*sheet*|*visual*|*final*|*grid*|*diff*|*side*by*side*)
+            pri_imgs+=("$af")
+            ;;
+          *)
+            other_imgs+=("$af")
+            ;;
+        esac
+        ;;
+    esac
+  done < "$archived_list_file"
+
+  local total=$(( ${#pri_imgs[@]} + ${#other_imgs[@]} ))
+  (( total > 0 )) || return 0
+
+  local out="" count=0 img="" base="" img_url=""
+  out+=$'\n\n'"#### 视觉对比预览（人工看图）"$'\n'
+  if [[ -f "${artifacts_dir}/visual-review.html" ]]; then
+    out+="> 共归档 ${total} 张图片（优先展示对比图/最终图，最多内嵌 ${max_imgs} 张；点击图片可看原图）。本地并排图库：\`${artifacts_dir}/visual-review.html\`"$'\n\n'
+  else
+    out+="> 共归档 ${total} 张图片（优先展示对比图/最终图，最多内嵌 ${max_imgs} 张；点击图片可看原图）。"$'\n\n'
+  fi
+  for img in "${pri_imgs[@]}" "${other_imgs[@]}"; do
+    (( count >= max_imgs )) && break
+    base="${img#artifacts/}"
+    img_url="${repo_web_base}/blob/${evidence_sha}/${evidence_rel_dir}/${img}"
+    out+="**\`${base}\`**"$'\n'
+    out+="[![${base}](${img_url}?raw=true)](${img_url})"$'\n\n'
+    count=$((count + 1))
+  done
+  if (( total > count )); then
+    out+="_其余 $((total - count)) 张图片请打开上方 QA 证据归档目录查看。_"$'\n'
+  fi
+  printf '%s' "${out%$'\n'}"
+}
+
 publish_e2e_handoff() {
   local pending_file="$1"
   local e2e_dir="${pending_file%/*}"
@@ -917,8 +1060,11 @@ publish_e2e_handoff() {
     printf 'Issue #%s 等待启用证据归档 PUBLISH_EVIDENCE=1，结果已保存。\n' "$issue_num" >&2
     return 1
   fi
+  if [[ "$E2E_INLINE_IMAGE_PREVIEWS" == "1" && -d "$artifacts_dir" ]]; then
+    generate_visual_review_html "$artifacts_dir" "$pr_num" "$head_sha" || true
+  fi
   if [[ "$PUBLISH_EVIDENCE" == "1" ]] && ! "$JQ_BIN" -e '.evidence_published // false' "$pending_file" >/dev/null; then
-    local base_e2e_md="" pub_out="" repo_web_base="" local_lines="" af="" e2e_md=""
+    local base_e2e_md="" pub_out="" repo_web_base="" local_lines="" af="" e2e_md="" preview_md=""
     base_e2e_md="$(render_e2e_markdown "$result_file" "$pr_num" "$issue_num" "$head_sha" "$round" "$final_state" "$artifacts_dir" "" "" "" "" "$cycle_round" "$handoff_token")${extra_notice}"
     printf '%s\n' "$base_e2e_md" > "$comment_file"
     if ! pub_out="$(publish_e2e_evidence "$pr_num" "$issue_num" "$head_sha" "$run_ts" "$verdict" "$final_state" "$result_file" "$comment_file" "$artifacts_dir" "$archived_list_file" "$checks_hash")"; then
@@ -940,6 +1086,10 @@ publish_e2e_handoff() {
         local_lines+="- [\`${af}\`](${repo_web_base}/blob/${evidence_sha}/${evidence_rel_dir}/${af})"$'\n'
       done < "$archived_list_file"
       evidence_files_md="${local_lines%$'\n'}"
+      if [[ "$E2E_INLINE_IMAGE_PREVIEWS" == "1" ]]; then
+        preview_md="$(build_inline_image_previews_md "$archived_list_file" "$repo_web_base" "$evidence_sha" "$evidence_rel_dir" "$artifacts_dir")"
+        [[ -n "$preview_md" ]] && evidence_files_md+="${preview_md}"
+      fi
     fi
     e2e_md="$(render_e2e_markdown "$result_file" "$pr_num" "$issue_num" "$head_sha" "$round" "$final_state" "$artifacts_dir" "$evidence_url" "$E2E_EVIDENCE_BRANCH" "$evidence_sha" "$evidence_files_md" "$cycle_round" "$handoff_token")${extra_notice}"
     printf '%s\n' "$e2e_md" > "$comment_file"
@@ -1606,6 +1756,12 @@ EOF
   if (( preflight_short_circuited == 0 )); then
     if ! e2e_wt="$(prepare_e2e_worktree "$pr_num" "$head_branch" "$head_sha")"; then
       printf '[%s] 警告：为 '"${subject_kind^^}"' #%s 准备 E2E worktree 失败，%ss 后重试...\n' \
+        "$("$DATE_BIN" '+%F %T')" "$pr_num" "$POLL_INTERVAL" >&2
+      "$SLEEP_BIN" "$POLL_INTERVAL"
+      continue
+    fi
+    if ! run_worktree_setup_hook "e2e" "$e2e_wt" "${subject_kind}-${pr_num}" "$head_sha"; then
+      printf '[%s] 警告：为 '"${subject_kind^^}"' #%s 执行 worktree-setup 钩子失败，%ss 后重试...\n' \
         "$("$DATE_BIN" '+%F %T')" "$pr_num" "$POLL_INTERVAL" >&2
       "$SLEEP_BIN" "$POLL_INTERVAL"
       continue

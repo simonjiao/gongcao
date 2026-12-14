@@ -12,6 +12,7 @@ source "$SCRIPT_DIR/lib/diff-metrics.sh"
 source "$SCRIPT_DIR/lib/dev-lite-gate.sh"
 source "$SCRIPT_DIR/lib/project-rules.sh"
 source "$SCRIPT_DIR/lib/owner-notes.sh"
+source "$SCRIPT_DIR/lib/workflow-config.sh"
 
 # 解析所需命令的绝对路径（包含 linuxbrew 路径以定位 codex）
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
@@ -155,6 +156,8 @@ else
 fi
 REPO_SLUG="${REPO_SLUG//[^a-zA-Z0-9._-]/_}"
 
+load_project_workflow_config "$REPO_SLUG" || exit 2
+
 STATE_ROOT="${STATE_ROOT:-${STATE_BASE}/${REPO_SLUG}}"
 WORKTREE_ROOT="${WORKTREE_ROOT:-${STATE_ROOT}/worktrees}"
 REVIEWS_ROOT="${REVIEWS_ROOT:-${STATE_ROOT}/reviews}"
@@ -217,8 +220,9 @@ compute_review_key() {
   body_hash="$(printf '%s' "$body" | "$SHA256SUM_BIN")"
   body_hash="${body_hash%% *}"
   printf '%s:%s' "$sha" "${body_hash:0:16}"
-  local rules_file="${GONGCAO_HOME}/e2e/${REPO_SLUG}.review-plan.md"
-  if [[ -s "$rules_file" ]]; then
+  local rules_file=""
+  rules_file="$(resolve_project_file "$REPO_SLUG" "review-plan.md" "review-plan.md" || true)"
+  if [[ -n "$rules_file" && -s "$rules_file" ]]; then
     local rules_hash
     rules_hash="$("$SHA256SUM_BIN" < "$rules_file")" || return 1
     printf ':plan-%s' "${rules_hash:0:16}"
@@ -1036,6 +1040,9 @@ EOF
     "$SLEEP_BIN" "$POLL_INTERVAL"
     continue
   fi
+  if [[ -n "${WORKTREE_SETUP_CMD:-}" ]]; then
+    run_worktree_setup_hook "review" "$review_wt" "pr-${pr_num}" "$head_sha" || true
+  fi
 
   # 检查本 PR 或关联 Issue 是否已有通过 E2E 的远端归档证据及增量改动
   prior_e2e_json="$(inspect_prior_e2e_evidence "$pr_num" "$issue_num" "$head_sha")"
@@ -1214,8 +1221,10 @@ EOF
 
   lite_review_section=""
   lite_review_state=unused
-  if [[ "$REPO_SLUG" == simonjiao__airdb ]] || {
-    [[ -z "$REPO" ]] && [[ "$("$GIT_BIN" -C "$REPO_ROOT" remote get-url origin)" =~ github\.com[:/]simonjiao/airdb(\.git)?/?$ ]]
+  if [[ "${DEV_GATE_MODE:-none}" == "airdb-lite" ]] || {
+    [[ -z "${DEV_GATE_MODE:-}" || "${DEV_GATE_MODE:-}" == "none" ]] \
+      && [[ -z "$REPO" ]] \
+      && [[ "$("$GIT_BIN" -C "$REPO_ROOT" remote get-url origin 2>/dev/null || true)" =~ github\.com[:/]simonjiao/airdb(\.git)?/?$ ]]
   }; then
     lite_review_state=missing
     lite_review_section="当前候选缺少可核对的 Dev Lite 用例或成功 TAP。给出 request_changes，请 Dev 对当前 SHA 重跑并交接证据。"
@@ -1236,11 +1245,23 @@ EOF
       )
     ' "$schema_file" > "$schema_file.tmp"
     mv -- "$schema_file.tmp" "$schema_file"
+  elif [[ "${DEV_GATE_MODE:-none}" == "hook" && -n "$issue_num" ]]; then
+    _dg_dir="${SESSIONS_ROOT:-$STATE_ROOT/sessions}/issue-${issue_num}"
+    _dg_report="${_dg_dir}/dev-gate-${head_sha}.json"
+    _dg_summary="${_dg_dir}/dev-gate-${head_sha}.summary.md"
+    if [[ -s "$_dg_report" ]] && "$JQ_BIN" -e --arg sha "$head_sha" '.status == "passed" and .head_sha == $sha' "$_dg_report" >/dev/null 2>&1; then
+      lite_review_section="宿主机 Dev Gate 已在固定提交 \`${head_sha:0:10}\` 通过（报告：\`${_dg_report}\`）。"
+      if [[ -s "$_dg_summary" ]]; then
+        lite_review_section+=$'\n'"$("$HEAD_BIN" -c 2400 "$_dg_summary" 2>/dev/null || true)"
+      fi
+    else
+      lite_review_section="提示：当前提交 \`${head_sha:0:10}\` 未查到宿主机 Dev Gate 通过记录（预期 \`${_dg_report}\`）；请结合源码与测试证据审慎核查，如缺少必需验证请给出 \`request_changes\`。"
+    fi
   fi
 
   review_plan_rules=""
-  plan_rules_file="${GONGCAO_HOME}/e2e/${REPO_SLUG}.review-plan.md"
-  if [[ -s "$plan_rules_file" ]]; then
+  plan_rules_file="$(resolve_project_file "$REPO_SLUG" "review-plan.md" "review-plan.md" || true)"
+  if [[ -n "$plan_rules_file" && -s "$plan_rules_file" ]]; then
     review_plan_rules="$(<"$plan_rules_file")"
   fi
   project_rules_section="$(render_project_rules_section review "$REPO_SLUG")"
@@ -1371,6 +1392,18 @@ EOF
   if [[ "$CODEX_SANDBOX" != "read-only" ]]; then
     codex_args+=(--add-dir "$review_tmpdir")
   fi
+  local_review_add_dirs=()
+  if [[ -n "${REVIEW_EXTRA_ADD_DIRS:-}" ]]; then
+    _red=""
+    _red_list=()
+    IFS=':' read -r -a _red_list <<<"$REVIEW_EXTRA_ADD_DIRS"
+    for _red in "${_red_list[@]}"; do
+      if [[ -n "$_red" && -d "$_red" ]]; then
+        local_review_add_dirs+=("$_red")
+        codex_args+=(--add-dir "$_red")
+      fi
+    done
+  fi
   if [[ -n "$CODEX_MODEL" ]]; then
     codex_args+=(-m "$CODEX_MODEL")
   fi
@@ -1392,7 +1425,7 @@ EOF
   review_exec_ok=0
   if [[ "$REVIEW_ENGINE" == "agy" ]]; then
     if run_agy_structured_exec "$review_wt" "$prompt_file" "$schema_file" "$verdict_file" "$events_file" \
-      "${review_dir}/agy-cli-${run_ts}.log" "$CODEX_TIMEOUT" "$AGY_MODEL" "$round_effort" "auto" "1" "1" "$review_tmpdir"; then
+      "${review_dir}/agy-cli-${run_ts}.log" "$CODEX_TIMEOUT" "$AGY_MODEL" "$round_effort" "auto" "1" "1" "$review_tmpdir" "${local_review_add_dirs[@]}"; then
       review_exec_ok=1
     else
       codex_rc=$?
@@ -1623,6 +1656,12 @@ EOF
     if (( final_gate_requires_e2e == 1 )); then
       effective_e2e_decision="run_e2e"
       e2e_downgrade_note="（终审要求当前提交实测）"
+    elif ! workflow_stage_enabled "e2e"; then
+      effective_e2e_decision="skip_not_needed"
+      e2e_downgrade_note="（当前项目工作流未启用独立 E2E 阶段，直通终审）"
+      "$JQ_BIN" '.e2e_checks = [] | .e2e_plan = []' "$verdict_file" > "${verdict_file}.tmp" \
+        && "$MV_BIN" "${verdict_file}.tmp" "$verdict_file"
+      update_e2e_baseline=0
     elif "$JQ_BIN" -e '.e2e_checks | length > 0' "$verdict_file" >/dev/null; then
       effective_e2e_decision="run_e2e"
       e2e_downgrade_note="（本轮评审列出必验场景）"

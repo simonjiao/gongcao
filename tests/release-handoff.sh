@@ -6,7 +6,7 @@ fixture="$(mktemp -d)"
 trap 'rm -rf -- "$fixture"' EXIT
 mkdir -p "$fixture/workflow/lib" "$fixture/repo/qa/ci" "$fixture/repo/docs/acceptance/release" "$fixture/repo/scripts"
 cp "$repo_dir"/{cleanup-merged,release-loop}.sh "$fixture/workflow/"
-cp "$repo_dir/lib/release-handoff.sh" "$fixture/workflow/lib/"
+cp "$repo_dir/lib"/{release-handoff,workflow-config}.sh "$fixture/workflow/lib/"
 source "$repo_dir/lib/release-handoff.sh"
 
 export STATE_ROOT="$fixture/state" REPO_DIR="$fixture/repo" REPO=example/fixture GONGCAO_HOME="$fixture/home" TEST_DIR="$fixture"

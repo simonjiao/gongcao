@@ -10,6 +10,7 @@ source "$SCRIPT_DIR/lib/diff-metrics.sh"
 source "$SCRIPT_DIR/lib/dev-lite-gate.sh"
 source "$SCRIPT_DIR/lib/project-rules.sh"
 source "$SCRIPT_DIR/lib/owner-notes.sh"
+source "$SCRIPT_DIR/lib/workflow-config.sh"
 GONGCAO_HOME="${GONGCAO_HOME:-${HOME}/.gongcao}"
 
 # 解析所需命令的绝对路径（一律全路径调用）
@@ -208,6 +209,8 @@ else
   REPO_SLUG="${REPO_ROOT##*/}"
 fi
 REPO_SLUG="${REPO_SLUG//[^a-zA-Z0-9._-]/_}"
+
+load_project_workflow_config "$REPO_SLUG" || exit 2
 
 # 持久化目录布局（统一位于 ~/.gongcao/state/<repo_slug>/）
 STATE_ROOT="${STATE_ROOT:-${STATE_BASE}/${REPO_SLUG}}"
@@ -1106,10 +1109,63 @@ sync_worktree_with_remote() {
 }
 
 check_dev_handoff() {
-  (( dev_lite_required == 1 )) || return 0
+  local mode="${DEV_GATE_MODE:-none}"
+  if (( dev_lite_required == 0 )) && [[ "$mode" != "hook" ]]; then
+    return 0
+  fi
   local sha report surefire_log surefire_summary selectors
+  sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD)" || {
+    dev_lite_note="无法读取待验证提交 SHA。"
+    return 1
+  }
+
+  if [[ "$mode" == "hook" ]]; then
+    if [[ -z "${DEV_GATE_CMD:-}" ]]; then
+      dev_lite_note="DEV_GATE_MODE=hook 但未配置 DEV_GATE_CMD（或 projects/${REPO_SLUG}/hooks/dev-gate.sh）。"
+      printf '%s\n' "$dev_lite_note" > "$session_dir/dev-gate-rework.md"
+      return 1
+    fi
+    local gate_report="${session_dir}/dev-gate-${sha}.json"
+    local gate_summary="${session_dir}/dev-gate-${sha}.summary.md"
+    local gate_log="${session_dir}/dev-gate-${run_ts}-${sha}.log"
+    "$RM_BIN" -f -- "$gate_report" "$gate_summary"
+    if ! WT_DIR="$wt_dir" \
+         HEAD_SHA="$sha" \
+         ISSUE_NUM="$number" \
+         REPO_SLUG="$REPO_SLUG" \
+         REPO_ROOT="$REPO_ROOT" \
+         STATE_ROOT="$STATE_ROOT" \
+         SESSION_DIR="$session_dir" \
+         GATE_REPORT_FILE="$gate_report" \
+         GATE_SUMMARY_FILE="$gate_summary" \
+         GATE_LOG_FILE="$gate_log" \
+         bash -lc "$DEV_GATE_CMD" >"$gate_log" 2>&1; then
+      local fail_tail=""
+      fail_tail="$("$TAIL_BIN" -n 40 "$gate_log" 2>/dev/null || true)"
+      dev_lite_note="宿主机 Dev Gate 未通过，候选 \`${sha}\`。已退回 Dev（日志：\`${gate_log}\`）。"
+      if [[ -n "$fail_tail" ]]; then
+        dev_lite_note+=$'\n```text\n'"${fail_tail:0:2000}"$'\n```'
+      fi
+      printf '%s\n' "$dev_lite_note" > "$session_dir/dev-gate-rework.md"
+      return 1
+    fi
+    "$RM_BIN" -f -- "$session_dir/dev-gate-rework.md"
+    if [[ ! -s "$gate_report" ]]; then
+      "$JQ_BIN" -n --arg sha "$sha" --arg issue "$number" --arg log "$gate_log" \
+        '{status:"passed", head_sha:$sha, issue_number:$issue, log_file:$log}' > "$gate_report"
+    fi
+    if [[ -s "$gate_summary" ]]; then
+      dev_lite_note="宿主机 Dev Gate 通过，候选 \`${sha}\`。"$'\n'"$("$HEAD_BIN" -c 2400 "$gate_summary" 2>/dev/null || true)"
+    else
+      local ok_tail=""
+      ok_tail="$("$TAIL_BIN" -n 15 "$gate_log" 2>/dev/null || true)"
+      dev_lite_note="宿主机 Dev Gate 通过，候选 \`${sha}\`（日志：\`${gate_log}\`）。${ok_tail:+$'\n```text\n'"${ok_tail:0:1200}"$'\n```'}"
+      printf '%s\n' "$dev_lite_note" > "$gate_summary"
+    fi
+    return 0
+  fi
+
   dev_lite_note="无法读取 Dev Lite 待验证提交。"
-  sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD)" || return 1
   report="${session_dir}/dev-lite-${run_ts}-${sha}.json"
   if ! run_dev_lite_gate "$wt_dir" "$number" "$report" "$sha" "$dev_lite_cases" "${dev_lite_surefire:-}" 2>"${report%.json}.log"; then
     dev_lite_note="Dev Lite 未通过，候选 \`${sha}\`。已退回 Dev。请核对本轮用例 \`${dev_lite_cases}\`、测试输出 \`${report%.json}.tap\`（如已执行）、定向 Surefire 日志 \`${report%.json}.surefire.log\`（如已执行）和日志 \`${report%.json}.log\`。"
@@ -1388,6 +1444,14 @@ run_agy_attempt() {
   if [[ -n "$DEV_EFFORT" ]]; then
     args+=(--effort "$DEV_EFFORT")
   fi
+  if [[ -n "${DEV_EXTRA_ADD_DIRS:-}" ]]; then
+    local _ed=""
+    local -a _ed_list=()
+    IFS=':' read -r -a _ed_list <<<"$DEV_EXTRA_ADD_DIRS"
+    for _ed in "${_ed_list[@]}"; do
+      [[ -n "$_ed" && -d "$_ed" ]] && args+=(--add-dir "$_ed")
+    done
+  fi
   if [[ -n "$current_session_id" ]]; then
     args=(--conversation "$current_session_id" "${args[@]}")
   fi
@@ -1408,6 +1472,14 @@ run_codex_attempt() {
   local eff="${DEV_ATTEMPT_EFFORT-$DEV_EFFORT}"
   if [[ -n "$eff" ]]; then
     args+=(-c "model_reasoning_effort=\"${eff}\"")
+  fi
+  if [[ -n "${DEV_EXTRA_ADD_DIRS:-}" ]]; then
+    local _ed=""
+    local -a _ed_list=()
+    IFS=':' read -r -a _ed_list <<<"$DEV_EXTRA_ADD_DIRS"
+    for _ed in "${_ed_list[@]}"; do
+      [[ -n "$_ed" && -d "$_ed" ]] && args+=(--add-dir "$_ed")
+    done
   fi
   if [[ -n "$current_session_id" ]]; then
     args+=(resume "$current_session_id")
@@ -2456,6 +2528,13 @@ while true; do
     merge_conflict_section=$'\n\n'"### 宿主机远端分支对账说明"$'\n'"- ${remote_sync_note}"
   fi
 
+  if [[ -n "${WORKTREE_SETUP_CMD:-}" ]]; then
+    if ! run_worktree_setup_hook "dev" "$wt_dir" "issue-${number}" ""; then
+      printf '[%s] 警告：Issue #%s 宿主机 worktree-setup 钩子失败，继续尝试执行...\n' \
+        "$("$DATE_BIN" '+%F %T')" "$number" >&2
+    fi
+  fi
+
   # 读取已有会话 ID（若存在且上一轮非 blocked 则自动续接；解除 blocked 后强制启新会话防过期记忆污染）
   existing_session_id=""
   session_handoff_section=""
@@ -2622,14 +2701,21 @@ EOF
 
   qa_handoff_rule='**目标 QA 环境的预检和实测都交给独立 E2E。** 若沙箱缺少仅在 QA 环境使用的浏览器、窗口管理器、引擎或权限，用本地测试核对入口及分支，记录目标环境的启动参数、命令和预期结果。代码修复与本地检查完成后返回 `completed`，仅缺这些实机结果无需标记 `blocked`，也不得将替身测试写成实机通过。'
   dev_lite_required=0
-  if [[ "$REPO_SLUG" == "simonjiao__airdb" ]] || {
-    [[ -z "$REPO" ]] && [[ "$("$GIT_BIN" -C "$wt_dir" remote get-url origin)" =~ github\.com[:/]simonjiao/airdb(\.git)?/?$ ]]
+  if [[ "${DEV_GATE_MODE:-none}" == "airdb-lite" ]] || {
+    [[ -z "${DEV_GATE_MODE:-}" || "${DEV_GATE_MODE:-}" == "none" ]] \
+      && [[ -z "$REPO" ]] \
+      && [[ "$("$GIT_BIN" -C "$wt_dir" remote get-url origin 2>/dev/null || true)" =~ github\.com[:/]simonjiao/airdb(\.git)?/?$ ]]
   }; then
     dev_lite_required=1
     qa_handoff_rule='Dev 负责改动相关的定向验证，在摘要记录操作、预期、实际结果和仍需全量 QA 的部分。你只需准备可重复执行的 Lite 用例，夹具应能在本 Issue 的已有数据库上重复运行。不要在 agent 沙箱启动 Lite 或请求 Docker 权限。开发代码提交后，宿主机在本工作树执行 qa/dev-lite.sh up，检查真实 MySQL、Flyway、登录和平台 API，记录候选 SHA。轻量 QA 通过后才交给 Review。真实引擎和跨系统流程由独立 QA 在固定候选上验收。'
     qa_handoff_rule+=$'\n   - 依据本次 diff 和 Issue 验收条件设计可执行 Lite 用例，将独立 ES 模块写入 $TMPDIR/dev-lite.test.mjs。使用 node:test 和 node:assert/strict，命名说明前置条件、操作及预期，针对受影响的业务行为断言实际响应，并覆盖相关的边界或失败路径。逐项对照验收条件、Review 阻塞项及 E2E 失败场景，说明单测与 Lite 的用例名、触发条件和关键断言。返工时覆盖原失败分支（含实际异常类型及包装方式），检查旧实现会在对应断言失败。只有真实环境可复现的部分注明原因并交接 E2E。\n   - 用例在候选 Lite 实例旁的 Node 24 容器运行，使用 fetch(process.env.DEV_LITE_URL + 路径)，认证读取 WORKSPACE_USER、WORKSPACE_PASSWORD 或 QA_CATALOG_VIEWER_USER、QA_CATALOG_VIEWER_PASSWORD，MySQL 只读夹具可用 SOURCE_PASSWORD。仅使用本实例，勿打印凭据。宿主机会执行并保存 TAP 结果；缺少用例或验证失败均退回 Dev。\n   - 若改动涉及的后端定向单测依赖本地回环套接字（127.0.0.1，例如 HttpServer 回环夹具）而在离线 Dev 沙箱内返回 EPERM，**保留原回环夹具与断言，不要为此删改夹具或标记 blocked**：将受影响的精确 Surefire 选择器逐行写入 $TMPDIR/dev-lite-surefire.txt（格式为 ClassName 或 ClassName#methodName，每行一项、至多 20 项，禁止附带命令参数）；宿主机将在无外网、仅回环隔离 Maven 容器内对固定候选 SHA 离线执行 mvn test 并归档 Surefire 日志，失败时退回 Dev。'
     if [[ -s "$session_dir/dev-lite-rework.md" ]]; then
       qa_handoff_rule+=$'\n   - 上轮轻量 QA 返工反馈：'"$(<"$session_dir/dev-lite-rework.md")"
+    fi
+  elif [[ "${DEV_GATE_MODE:-none}" == "hook" ]]; then
+    qa_handoff_rule+=$'\n   - **宿主机 Dev Gate 自动核验**：开发提交候选 SHA 后，宿主机将自动执行项目配置的 `dev-gate.sh`（可运行沙箱内因 `127.0.0.1` 回环限制 `EPERM` 无法直接跑通的全量单测或环境检查），并把通过摘要交给 Review；未通过时会自动退回 Dev 返工。'
+    if [[ -s "$session_dir/dev-gate-rework.md" ]]; then
+      qa_handoff_rule+=$'\n   - 上轮宿主机 Dev Gate 返工反馈：'"$(<"$session_dir/dev-gate-rework.md")"
     fi
   fi
   if (( repair_planning == 1 )); then

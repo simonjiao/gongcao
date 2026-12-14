@@ -6,6 +6,7 @@ set -euo pipefail
 #   ./start-gongcao.sh <owner/repo> [start|attach|status|stop]
 
 SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_SOURCE[0]%/*}" || printf '.')" && pwd)"
+source "${SCRIPT_DIR}/lib/workflow-config.sh"
 
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
 resolve_bin() {
@@ -53,11 +54,16 @@ if [[ -z "$REPO_ARG" || "$REPO_ARG" == "-h" || "$REPO_ARG" == "--help" ]]; then
   DRY_RUN            默认 0（设为 1 可全链路演练）
   POLL_INTERVAL      默认 60
   BASE_BRANCH        可选基准分支
+  WORKFLOW_PRESET    工作流预设: full-delivery | standard | human-eval | fast-track | pr-gate | custom（可由 projects/<slug>/workflow.env 声明）
+  WORKFLOW_STAGES    可选显式启用的阶段列表，逗号分隔（如 dev,review,e2e,final-gate,monitor）
+  DEV_GATE_MODE      Dev 宿主机交接门禁模式: airdb-lite | hook | none（默认按项目自动检测）
   DEV_CONCURRENCY    Dev 并发 worker 数量，默认 2（设为 1 可退回单 worker；设为 2+ 在 dev 窗口自动分屏启动多个并行 worker）
   MAX_INFLIGHT_PRS   可选：下游在途 PR 背压上限（默认 0 不限；仅限流新 todo，changes-requested 返工不受限）
   E2E_ENV_FILE       可选：项目私有 E2E 环境说明文件路径
   E2E_PREFLIGHT_CMD  可选：宿主机 E2E 轻量预检命令（exit 0=通过，10=退Dev，11=退Review，其他=blocked）
   E2E_CLEANUP_CMD    可选：宿主机幂等资源清理命令（每次验收结束、超时崩溃、启动补偿与 stop 时触发）
+  E2E_INLINE_IMAGE_PREVIEWS  1=在 PR E2E 评论中内嵌图片预览并生成 visual-review.html（human-eval 预设自动开启）
+  REQUIRE_OWNER_MERGE_APPROVAL 1=合入前强制等待 Owner 人工复核放行（/approve-merge <sha> 或 /request-changes <sha> <原因>；human-eval 预设自动开启）
   RELEASE_ACCEPTANCE_RUNNER  可选的发布验收入口，接收报告、CI 目录和发布状态目录
 
 在发版 Issue 正文单独放一行 <!-- gongcao-release -->，合入后的候选构建会进入 release 窗口。
@@ -124,6 +130,8 @@ case "$ACTION" in
     ;;
 
   start)
+    load_project_workflow_config "$REPO_SLUG" || exit 2
+
     agent_engine="${AGENT_ENGINE:-agy}"
     dev_engine="${DEV_ENGINE:-$agent_engine}"
     review_engine="${REVIEW_ENGINE:-$agent_engine}"
@@ -155,13 +163,28 @@ case "$ACTION" in
       exit 0
     fi
 
-    if [[ ! -d "${GONGCAO_HOME}/${dev_engine}" ]]; then
+    if workflow_stage_enabled "dev" && [[ ! -d "${GONGCAO_HOME}/${dev_engine}" ]]; then
       printf '错误：请先运行 DEV_ENGINE=%s %q login 初始化 %s/%s。\n' \
         "$dev_engine" "${SCRIPT_DIR}/issue-loop.sh" "$GONGCAO_HOME" "$dev_engine" >&2
       exit 1
     fi
 
-    if [[ "$review_engine" == "codex" || "$e2e_engine" == "codex" || "$final_gate_engine" == "codex" || "$release_engine" == "codex" ]]; then
+    _needs_codex_review=0
+    _needs_agy_review=0
+    for _st_eng in \
+      "review:${review_engine}" \
+      "e2e:${e2e_engine}" \
+      "final-gate:${final_gate_engine}" \
+      "release:${release_engine}"; do
+      _st="${_st_eng%%:*}"
+      _se="${_st_eng#*:}"
+      if workflow_stage_enabled "$_st"; then
+        [[ "$_se" == "codex" ]] && _needs_codex_review=1
+        [[ "$_se" == "agy" ]] && _needs_agy_review=1
+      fi
+    done
+
+    if (( _needs_codex_review == 1 )); then
       codex_review_home="${CODEX_REVIEW_HOME:-${GONGCAO_HOME}/codex-review}"
       if [[ ! -d "$codex_review_home" ]]; then
         printf '错误：请先运行 REVIEW_ENGINE=codex %q login 初始化评审/E2E/终审专用 Codex 目录 %s（避免使用个人默认 ~/.codex）。\n' \
@@ -170,7 +193,7 @@ case "$ACTION" in
       fi
     fi
 
-    if [[ "$review_engine" == "agy" || "$e2e_engine" == "agy" || "$final_gate_engine" == "agy" || "$release_engine" == "agy" ]]; then
+    if (( _needs_agy_review == 1 )); then
       agy_review_home="${AGY_REVIEW_HOME:-}"
       if [[ -z "$agy_review_home" ]]; then
         if [[ -d "${GONGCAO_HOME}/agy-review" ]]; then
@@ -190,9 +213,9 @@ case "$ACTION" in
     "$TOUCH_BIN" "$ACTIVITY_LOG"
 
     # 拼装共享环境前缀
-    env_prefix="REPO=$(printf '%q' "$REPO_ARG") GONGCAO_HOME=$(printf '%q' "$GONGCAO_HOME") DRY_RUN=$(printf '%q' "$DRY_RUN") POLL_INTERVAL=$(printf '%q' "$POLL_INTERVAL") AGENT_ENGINE=$(printf '%q' "$agent_engine")"
+    env_prefix="REPO=$(printf '%q' "$REPO_ARG") GONGCAO_HOME=$(printf '%q' "$GONGCAO_HOME") DRY_RUN=$(printf '%q' "$DRY_RUN") POLL_INTERVAL=$(printf '%q' "$POLL_INTERVAL") AGENT_ENGINE=$(printf '%q' "$agent_engine") WORKFLOW_PRESET=$(printf '%q' "$WORKFLOW_PRESET") WORKFLOW_STAGES=$(printf '%q' "$WORKFLOW_STAGES")"
     [[ -n "$BASE_BRANCH" ]] && env_prefix+=" BASE_BRANCH=$(printf '%q' "$BASE_BRANCH")"
-    for name in CODEX_REVIEW_HOME AGY_HOME AGY_REVIEW_HOME AGY_MODEL AGY_EFFORT AGY_DEV_MODEL AGY_REVIEW_MODEL AGY_E2E_MODEL AGY_FINAL_GATE_MODEL AGY_RELEASE_MODEL AGY_EVAL_MODEL AGY_FALLBACK_MODEL AUTO_EVALUATE_ON_MERGE AUTO_EVALUATE_MODE TODO_ALIAS_LABELS; do
+    for name in CODEX_REVIEW_HOME AGY_HOME AGY_REVIEW_HOME AGY_MODEL AGY_EFFORT AGY_DEV_MODEL AGY_REVIEW_MODEL AGY_E2E_MODEL AGY_FINAL_GATE_MODEL AGY_RELEASE_MODEL AGY_EVAL_MODEL AGY_FALLBACK_MODEL AUTO_EVALUATE_ON_MERGE AUTO_EVALUATE_MODE TODO_ALIAS_LABELS DEV_GATE_MODE DEV_GATE_CMD DEV_GATE_CLEANUP_CMD WORKTREE_SETUP_CMD DEV_EXTRA_ADD_DIRS REVIEW_EXTRA_ADD_DIRS DIFF_QA_GLOBS DIFF_TEST_GLOBS DIFF_DOCS_GLOBS ALLOW_SKIP_E2E PROJECT_RULES_DIR; do
       if [[ -n "${!name:-}" ]]; then
         env_prefix+=" ${name}=$(printf '%q' "${!name}")"
       fi
@@ -204,78 +227,107 @@ case "$ACTION" in
       fi
     done
 
-    # 窗口 0：dev（支持 DEV_CONCURRENCY 并发 worker 分屏）
-    dev_concurrency="${DEV_CONCURRENCY:-2}"
-    if ! [[ "$dev_concurrency" =~ ^[0-9]+$ ]] || (( dev_concurrency < 1 )); then
-      printf '错误：DEV_CONCURRENCY=%q 无效，须为正整数。\n' "$dev_concurrency" >&2
+    _session_started=0
+    _started_windows=()
+    _open_tmux_window() {
+      local wname="$1"
+      local wcmd="$2"
+      if (( _session_started == 0 )); then
+        "$TMUX_BIN" new-session -d -s "$SESSION_NAME" -n "$wname" "$wcmd"
+        "$TMUX_BIN" set-option -t "$SESSION_NAME" remain-on-exit on
+        _session_started=1
+      else
+        "$TMUX_BIN" new-window -t "$SESSION_NAME:" -n "$wname" "$wcmd"
+      fi
+      _started_windows+=("$wname")
+    }
+
+    if workflow_stage_enabled "dev"; then
+      dev_concurrency="${DEV_CONCURRENCY:-2}"
+      if ! [[ "$dev_concurrency" =~ ^[0-9]+$ ]] || (( dev_concurrency < 1 )); then
+        printf '错误：DEV_CONCURRENCY=%q 无效，须为正整数。\n' "$dev_concurrency" >&2
+        exit 2
+      fi
+      dev_env_prefix="$env_prefix DEV_CONCURRENCY=$(printf '%q' "$dev_concurrency")"
+      [[ -n "${MAX_INFLIGHT_PRS:-}" ]] && dev_env_prefix+=" MAX_INFLIGHT_PRS=$(printf '%q' "$MAX_INFLIGHT_PRS")"
+      if [[ "$dev_engine" == "codex" ]]; then
+        for name in CODEX_MODEL CODEX_REASONING_EFFORT CODEX_REWORK_REASONING_EFFORT CODEX_DEV_TIMEOUT DEV_SESSION_MAX_BYTES; do
+          if [[ -n "${!name:-}" ]]; then
+            dev_env_prefix+=" ${name}=$(printf '%q' "${!name}")"
+          fi
+        done
+      else
+        for name in AGY_MODE AGY_SKIP_PERMISSIONS DEV_TIMEOUT DEV_SESSION_MAX_BYTES; do
+          if [[ -n "${!name:-}" ]]; then
+            dev_env_prefix+=" ${name}=$(printf '%q' "${!name}")"
+          fi
+        done
+      fi
+      _open_tmux_window "dev" "${dev_env_prefix} DEV_ENGINE=$(printf '%q' "$dev_engine") DEV_WORKER_ID=1 $(printf '%q' "${SCRIPT_DIR}/issue-loop.sh")"
+      if (( dev_concurrency > 1 )); then
+        _dw=2
+        while (( _dw <= dev_concurrency )); do
+          "$TMUX_BIN" split-window -v -t "${SESSION_NAME}:dev" \
+            "${dev_env_prefix} DEV_ENGINE=$(printf '%q' "$dev_engine") DEV_WORKER_ID=${_dw} $(printf '%q' "${SCRIPT_DIR}/issue-loop.sh")"
+          _dw=$((_dw + 1))
+        done
+        "$TMUX_BIN" select-layout -t "${SESSION_NAME}:dev" even-vertical
+      fi
+    fi
+
+    if workflow_stage_enabled "review"; then
+      _open_tmux_window "review" "${env_prefix} REVIEW_ENGINE=$(printf '%q' "$review_engine") $(printf '%q' "${SCRIPT_DIR}/review-loop.sh")"
+    fi
+
+    if workflow_stage_enabled "e2e"; then
+      e2e_env_prefix="$env_prefix E2E_ENGINE=$(printf '%q' "$e2e_engine")"
+      for name in E2E_ENV_FILE E2E_PREFLIGHT_CMD E2E_PREPARE_CMD E2E_CLEANUP_CMD E2E_ON_CRASH_CLEANUP_CMD E2E_TIMEOUT E2E_INLINE_IMAGE_PREVIEWS E2E_MAX_INLINE_IMAGES; do
+        if [[ -n "${!name:-}" ]]; then
+          e2e_env_prefix+=" ${name}=$(printf '%q' "${!name}")"
+        fi
+      done
+      _open_tmux_window "e2e" "${e2e_env_prefix} $(printf '%q' "${SCRIPT_DIR}/e2e-loop.sh")"
+    fi
+
+    if workflow_stage_enabled "final-gate"; then
+      _open_tmux_window "final-gate" "${final_env_prefix} $(printf '%q' "${SCRIPT_DIR}/final-gate-loop.sh")"
+    fi
+
+    if workflow_stage_enabled "release"; then
+      release_env_prefix="$env_prefix RELEASE_ENGINE=$(printf '%q' "$release_engine")"
+      for name in RELEASE_ACCEPTANCE_RUNNER RELEASE_BUILD_CMD; do
+        if [[ -n "${!name:-}" ]]; then
+          release_env_prefix+=" ${name}=$(printf '%q' "${!name}")"
+        fi
+      done
+      _open_tmux_window "release" "${release_env_prefix} $(printf '%q' "${SCRIPT_DIR}/release-loop.sh")"
+    fi
+
+    if workflow_stage_enabled "monitor"; then
+      _open_tmux_window "monitor" "$(printf '%q' "$TAIL_BIN") -n 40 -F $(printf '%q' "$ACTIVITY_LOG")"
+      "$TMUX_BIN" split-window -v -t "${SESSION_NAME}:monitor" \
+        "${env_prefix} $(printf '%q' "${SCRIPT_DIR}/cleanup-merged.sh")"
+    fi
+
+    if (( _session_started == 0 )); then
+      printf '错误：WORKFLOW_STAGES=%q 未启用任何有效阶段。\n' "$WORKFLOW_STAGES" >&2
       exit 2
     fi
-    dev_env_prefix="$env_prefix DEV_CONCURRENCY=$(printf '%q' "$dev_concurrency")"
-    [[ -n "${MAX_INFLIGHT_PRS:-}" ]] && dev_env_prefix+=" MAX_INFLIGHT_PRS=$(printf '%q' "$MAX_INFLIGHT_PRS")"
-    if [[ "$dev_engine" == "codex" ]]; then
-      for name in CODEX_MODEL CODEX_REASONING_EFFORT CODEX_REWORK_REASONING_EFFORT CODEX_DEV_TIMEOUT DEV_SESSION_MAX_BYTES; do
-        if [[ -n "${!name:-}" ]]; then
-          dev_env_prefix+=" ${name}=$(printf '%q' "${!name}")"
-        fi
-      done
+
+    if workflow_stage_enabled "monitor"; then
+      "$TMUX_BIN" select-window -t "${SESSION_NAME}:monitor"
     else
-      for name in AGY_MODE AGY_SKIP_PERMISSIONS DEV_TIMEOUT DEV_SESSION_MAX_BYTES; do
-        if [[ -n "${!name:-}" ]]; then
-          dev_env_prefix+=" ${name}=$(printf '%q' "${!name}")"
-        fi
-      done
+      "$TMUX_BIN" select-window -t "${SESSION_NAME}:${_started_windows[0]}"
     fi
-    "$TMUX_BIN" new-session -d -s "$SESSION_NAME" -n "dev" \
-      "${dev_env_prefix} DEV_ENGINE=$(printf '%q' "$dev_engine") DEV_WORKER_ID=1 $(printf '%q' "${SCRIPT_DIR}/issue-loop.sh")"
-    if (( dev_concurrency > 1 )); then
-      _dw=2
-      while (( _dw <= dev_concurrency )); do
-        "$TMUX_BIN" split-window -v -t "${SESSION_NAME}:dev" \
-          "${dev_env_prefix} DEV_ENGINE=$(printf '%q' "$dev_engine") DEV_WORKER_ID=${_dw} $(printf '%q' "${SCRIPT_DIR}/issue-loop.sh")"
-        _dw=$((_dw + 1))
-      done
-      "$TMUX_BIN" select-layout -t "${SESSION_NAME}:dev" even-vertical
-    fi
-    # 防止任何窗口进程意外退出时窗口直接消失，保留最后报错现场
-    "$TMUX_BIN" set-option -t "$SESSION_NAME" remain-on-exit on
 
-    # 窗口 1：review (review-loop.sh)
-    "$TMUX_BIN" new-window -t "$SESSION_NAME:" -n "review" \
-      "${env_prefix} REVIEW_ENGINE=$(printf '%q' "$review_engine") $(printf '%q' "${SCRIPT_DIR}/review-loop.sh")"
-
-    # 窗口 2：e2e (e2e-loop.sh)
-    e2e_env_prefix="$env_prefix E2E_ENGINE=$(printf '%q' "$e2e_engine")"
-    for name in E2E_ENV_FILE E2E_PREFLIGHT_CMD E2E_CLEANUP_CMD E2E_ON_CRASH_CLEANUP_CMD; do
-      if [[ -n "${!name:-}" ]]; then
-        e2e_env_prefix+=" ${name}=$(printf '%q' "${!name}")"
-      fi
-    done
-    "$TMUX_BIN" new-window -t "$SESSION_NAME:" -n "e2e" \
-      "${e2e_env_prefix} $(printf '%q' "${SCRIPT_DIR}/e2e-loop.sh")"
-
-    # 窗口 3：final-gate (final-gate-loop.sh: 终审对账 + 更新信息 + 自动合并)
-    "$TMUX_BIN" new-window -t "$SESSION_NAME:" -n "final-gate" \
-      "${final_env_prefix} $(printf '%q' "${SCRIPT_DIR}/final-gate-loop.sh")"
-
-    release_env_prefix="$env_prefix RELEASE_ENGINE=$(printf '%q' "$release_engine")"
-    if [[ -n "${RELEASE_ACCEPTANCE_RUNNER:-}" ]]; then
-      release_env_prefix+=" RELEASE_ACCEPTANCE_RUNNER=$(printf '%q' "$RELEASE_ACCEPTANCE_RUNNER")"
-    fi
-    "$TMUX_BIN" new-window -t "$SESSION_NAME:" -n "release" \
-      "${release_env_prefix} $(printf '%q' "${SCRIPT_DIR}/release-loop.sh")"
-
-    # monitor（上 pane 实时总览 activity.log，下 pane 运行 cleanup-merged.sh）
-    "$TMUX_BIN" new-window -t "$SESSION_NAME:" -n "monitor" \
-      "$(printf '%q' "$TAIL_BIN") -n 40 -F $(printf '%q' "$ACTIVITY_LOG")"
-    "$TMUX_BIN" split-window -v -t "${SESSION_NAME}:monitor" \
-      "${env_prefix} $(printf '%q' "${SCRIPT_DIR}/cleanup-merged.sh")"
-
-    "$TMUX_BIN" select-window -t "${SESSION_NAME}:monitor"
-
+    _win_list="$(printf '%s | ' "${_started_windows[@]}")"
+    _win_list="${_win_list% | }"
     printf '已启动全链路 tmux 会话: %s\n' "$SESSION_NAME"
+    printf '  工作流   : preset=%s | stages=%s | dev_gate=%s | owner_merge_approval=%s | inline_images=%s\n' \
+      "$WORKFLOW_PRESET" "$WORKFLOW_STAGES" "${DEV_GATE_MODE:-none}" "${REQUIRE_OWNER_MERGE_APPROVAL:-0}" "${E2E_INLINE_IMAGE_PREVIEWS:-0}"
     printf '  引擎配置 : dev=%s | review=%s | e2e=%s | final-gate=%s | release=%s\n' \
       "$dev_engine" "$review_engine" "$e2e_engine" "$final_gate_engine" "$release_engine"
-    printf '  窗口列表 : dev | review | e2e | final-gate | release | monitor\n'
+    printf '  窗口列表 : %s\n' "$_win_list"
     printf '  进入看板 : %s attach-session -t %s\n' "$TMUX_BIN" "$SESSION_NAME"
     printf '  切换窗口 : Ctrl+b 然后按 w 列表选择\n'
     printf '  停止全部 : %s %s stop\n' "$0" "$REPO_ARG"

@@ -10,6 +10,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_SOURCE[0]%/*}" || printf '.')" && pwd)"
 GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
 source "$SCRIPT_DIR/lib/release-handoff.sh"
+source "$SCRIPT_DIR/lib/workflow-config.sh"
 
 SEARCH_PATH="${PATH}:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
 resolve_bin() {
@@ -93,6 +94,8 @@ else
 fi
 REPO_SLUG="${REPO_SLUG//[^a-zA-Z0-9._-]/_}"
 
+load_project_workflow_config "$REPO_SLUG" || exit 2
+
 STATE_ROOT="${STATE_ROOT:-${STATE_BASE}/${REPO_SLUG}}"
 WORKTREE_ROOT="${WORKTREE_ROOT:-${STATE_ROOT}/worktrees}"
 REPO_GIT_LOCK="${STATE_ROOT}/repo-git.lock"
@@ -147,6 +150,27 @@ remove_worktree_safe() {
 
 remove_issue_worktree() (
   local wt="$1" number="$2" instance="gongcao-dev-$2"
+  if [[ "${DEV_GATE_MODE:-none}" == "hook" && -n "${DEV_GATE_CLEANUP_CMD:-}" ]]; then
+    "$MKDIR_BIN" -p "${ISSUE_LOCKS_DIR:-$STATE_ROOT/issue-locks}" || return 1
+    exec 8>"${ISSUE_LOCKS_DIR:-$STATE_ROOT/issue-locks}/issue-$number.lock" || return 1
+    "$FLOCK_BIN" -n 8 || return 1
+    if [[ "$DRY_RUN" != 1 ]]; then
+      (
+        cd -- "$wt" && \
+        WT_DIR="$wt" \
+        ISSUE_NUM="$number" \
+        REPO_SLUG="$REPO_SLUG" \
+        STATE_ROOT="$STATE_ROOT" \
+        GONGCAO_HOME="$GONGCAO_HOME" \
+        bash -lc "$DEV_GATE_CLEANUP_CMD" >/dev/null
+      ) || {
+        printf 'Issue #%s dev-gate 清理钩子失败，保留 worktree 待下次重试。\n' "$number" >&2
+        return 1
+      }
+    fi
+    remove_worktree_safe "$wt"
+    return $?
+  fi
   local journal="${DEV_LITE_ROOT:-$HOME/.local/state/workspace-dev-lite}/instances/$instance/state.json"
   if [[ -f "$journal" ]] && "$JQ_BIN" -e --arg wt "$wt" '.worktree == $wt and .phase != "DESTROYED"' "$journal" >/dev/null; then
     "$MKDIR_BIN" -p "${ISSUE_LOCKS_DIR:-$STATE_ROOT/issue-locks}" || return 1
