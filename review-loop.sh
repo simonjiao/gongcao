@@ -157,6 +157,7 @@ fi
 REPO_SLUG="${REPO_SLUG//[^a-zA-Z0-9._-]/_}"
 
 load_project_workflow_config "$REPO_SLUG" || exit 2
+resolve_state_backend
 
 STATE_ROOT="${STATE_ROOT:-${STATE_BASE}/${REPO_SLUG}}"
 WORKTREE_ROOT="${WORKTREE_ROOT:-${STATE_ROOT}/worktrees}"
@@ -172,6 +173,8 @@ gh_state() {
   REPOS_ROOT="$REPOS_ROOT" \
   REPO_DIR="$REPO_ROOT" \
   REPO="$REPO" \
+  REPO_SLUG="$REPO_SLUG" \
+  STATE_ROOT="$STATE_ROOT" \
   LABEL_PREFIX="$LABEL_PREFIX" \
   DRY_RUN="$DRY_RUN" \
   "$GH_STATE_BIN" "$@"
@@ -1104,7 +1107,11 @@ EOF
     fi
   fi
 
-  review_diff_metrics_json="$(compute_diff_metrics "$GIT_BIN" "$JQ_BIN" "$review_wt" "origin/${base_branch}" HEAD)"
+  _review_base_ref="origin/${base_branch}"
+  if is_local_task_backend || ! "$GIT_BIN" -C "$review_wt" rev-parse --verify --quiet "${_review_base_ref}^{commit}" >/dev/null; then
+    _review_base_ref="${base_branch}"
+  fi
+  review_diff_metrics_json="$(compute_diff_metrics "$GIT_BIN" "$JQ_BIN" "$review_wt" "$_review_base_ref" HEAD)"
   acceptance_dir="${E2E_ROOT:-$STATE_ROOT/e2e}/issue-$issue_num"
   budget_body="$(resolve_effective_budget_body "$JQ_BIN" "$acceptance_dir" "${issue_body:-}")"
   review_test_budget_raw="$(parse_issue_test_budget "$budget_body" missing)"
@@ -1207,8 +1214,8 @@ EOF
 
   pr_diff_section=""
   if (( current_round >= 2 )) && [[ -n "$rereview_delta_section" ]]; then
-    pr_diff_stat="$("$GIT_BIN" -C "$review_wt" diff --stat "origin/${base_branch}...HEAD" 2>/dev/null || true)"
-    pr_diff_section="## PR 累计变更文件摘要（复审轮次精简 context）"$'\n'"\`\`\`text"$'\n'"${pr_diff_stat:-"(无变更文件摘要)"}"$'\n'"\`\`\`"$'\n'"（复审已在上文注入本轮增量 diff，此处省略全量 diff 摘录以控制 context 体积；如需核对完整上下文，请在当前只读工作区按需执行 \`git diff origin/${base_branch}...HEAD -- <path>\`。）"
+    pr_diff_stat="$("$GIT_BIN" -C "$review_wt" diff --stat "${_review_base_ref}...HEAD" 2>/dev/null || true)"
+    pr_diff_section="## PR 累计变更文件摘要（复审轮次精简 context）"$'\n'"\`\`\`text"$'\n'"${pr_diff_stat:-"(无变更文件摘要)"}"$'\n'"\`\`\`"$'\n'"（复审已在上文注入本轮增量 diff，此处省略全量 diff 摘录以控制 context 体积；如需核对完整上下文，请在当前只读工作区按需执行 \`git diff ${_review_base_ref}...HEAD -- <path>\`。）"
   else
     pr_diff_raw="$(gh_state get-pr-diff "$pr_num" 2>/dev/null || true)"
     # 使用纯 Bash 切片截断，避免 set -o pipefail 下 printf | head 触发 SIGPIPE (141) 退出
@@ -1265,6 +1272,11 @@ EOF
     review_plan_rules="$(<"$plan_rules_file")"
   fi
   project_rules_section="$(render_project_rules_section review "$REPO_SLUG")"
+  _task_cli_section="$(render_agent_task_cli_prompt review "${issue_num:-$pr_num}")"
+  [[ -n "$_task_cli_section" ]] && project_rules_section+="${_task_cli_section}"
+  if is_local_task_backend && [[ ",${REVIEW_EXTRA_ADD_DIRS:-}," != *",${STATE_ROOT},"* ]]; then
+    REVIEW_EXTRA_ADD_DIRS="${REVIEW_EXTRA_ADD_DIRS:+${REVIEW_EXTRA_ADD_DIRS},}${STATE_ROOT}"
+  fi
   owner_notes_section=""
   _review_owner_notes="$(extract_owner_notes_for_review "$pr_num" "$issue_num")"
   if [[ -n "$_review_owner_notes" ]]; then

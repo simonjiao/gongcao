@@ -57,7 +57,11 @@ PROTECTED_ANCHOR_KEYS = {
     "merged_sha",
     "pr_number",
     "pr_url",
+    "pr_title",
+    "pr_body",
+    "pr_ready",
     "e2e_checks_hash",
+    "e2e_evidence_dir",
     "worktree_path",
     "visual_baseline_sha",
 }
@@ -284,6 +288,15 @@ CREATE TABLE IF NOT EXISTS artifacts (
 
 CREATE INDEX IF NOT EXISTS idx_artifacts_task_id
     ON artifacts (task_id, id);
+
+CREATE TABLE IF NOT EXISTS comments (
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL DEFAULT 'pr' CHECK (kind IN ('issue', 'pr')),
+    marker TEXT NOT NULL,
+    body TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (task_id, kind, marker)
+);
 """
 
 
@@ -926,6 +939,95 @@ class TaskStore:
                 (task_id,),
             ).fetchall()
             return {r["key"]: dict(r) for r in rows}
+
+        return self._run_read(_rx)
+
+    def find_by_branch(self, branch: str) -> dict[str, Any] | None:
+        def _rx(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE branch = ? ORDER BY id DESC LIMIT 1",
+                (branch.strip(),),
+            ).fetchone()
+            return self._row_to_task(row) if row is not None else None
+
+        return self._run_read(_rx)
+
+    def get_by_ref(self, source: str, external_ref: str) -> dict[str, Any] | None:
+        def _rx(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE source = ? AND external_ref = ?",
+                (source, external_ref.strip()),
+            ).fetchone()
+            return self._row_to_task(row) if row is not None else None
+
+        return self._run_read(_rx)
+
+    # ---------- Pinned Comments (for unified loop/adapter handoff) ----------
+
+    def set_comment(
+        self,
+        task_id: int,
+        *,
+        kind: str,
+        marker: str,
+        body: str,
+        role: str = "host",
+    ) -> dict[str, Any]:
+        require_privileged(role, "comment set")
+        if kind not in ("issue", "pr"):
+            raise StoreError(f"Invalid comment kind: {kind}", EXIT_USAGE)
+        clean_marker = marker.strip() or "default"
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._ensure_task_exists(conn, task_id)
+            now = iso_utc()
+            conn.execute(
+                """
+                INSERT INTO comments (task_id, kind, marker, body, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, kind, marker) DO UPDATE SET
+                    body = excluded.body,
+                    updated_at = excluded.updated_at
+                """,
+                (task_id, kind, clean_marker, body, now),
+            )
+            conn.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (now, task_id))
+            return {
+                "task_id": task_id,
+                "kind": kind,
+                "marker": clean_marker,
+                "updated_at": now,
+            }
+
+        return self._run_write(_tx)
+
+    def get_comment(self, task_id: int, *, kind: str, marker: str) -> str:
+        clean_marker = marker.strip() or "default"
+
+        def _rx(conn: sqlite3.Connection) -> str:
+            self._ensure_task_exists(conn, task_id)
+            row = conn.execute(
+                "SELECT body FROM comments WHERE task_id = ? AND kind = ? AND marker = ?",
+                (task_id, kind, clean_marker),
+            ).fetchone()
+            return row["body"] if row is not None else ""
+
+        return self._run_read(_rx)
+
+    def list_comments(self, task_id: int, *, kind: str | None = None) -> list[dict[str, Any]]:
+        def _rx(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            self._ensure_task_exists(conn, task_id)
+            if kind:
+                rows = conn.execute(
+                    "SELECT task_id, kind, marker, body, updated_at FROM comments WHERE task_id = ? AND kind = ? ORDER BY updated_at ASC",
+                    (task_id, kind),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT task_id, kind, marker, body, updated_at FROM comments WHERE task_id = ? ORDER BY updated_at ASC",
+                    (task_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
 
         return self._run_read(_rx)
 
@@ -1621,6 +1723,31 @@ def build_parser() -> argparse.ArgumentParser:
     dcon = sub.add_parser("consume-decision", help="Mark a decision as consumed (privileged)")
     dcon.add_argument("decision_id", type=int)
 
+    # find-branch / get-by-ref
+    fb = sub.add_parser("find-branch", help="Find task associated with a git branch")
+    fb.add_argument("branch")
+
+    gbr = sub.add_parser("get-by-ref", help="Find task by source and external_ref")
+    gbr.add_argument("source", choices=VALID_SOURCES)
+    gbr.add_argument("external_ref")
+
+    # comment (pinned stage comments keyed by marker)
+    cm = sub.add_parser("comment", help="Read or write pinned stage comments")
+    cm_sub = cm.add_subparsers(dest="comment_cmd", required=True)
+    cm_set = cm_sub.add_parser("set")
+    cm_set.add_argument("kind", choices=("issue", "pr"))
+    cm_set.add_argument("task_id", type=int)
+    cm_set.add_argument("--marker", required=True)
+    cm_set.add_argument("--body", default=None)
+    cm_set.add_argument("--body-file", default=None)
+    cm_get = cm_sub.add_parser("get")
+    cm_get.add_argument("kind", choices=("issue", "pr"))
+    cm_get.add_argument("task_id", type=int)
+    cm_get.add_argument("--marker", required=True)
+    cm_ls = cm_sub.add_parser("list")
+    cm_ls.add_argument("task_id", type=int)
+    cm_ls.add_argument("--kind", default=None, choices=("issue", "pr"))
+
     return p
 
 
@@ -1843,6 +1970,34 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "consume-decision":
             emit_json(store.consume_decision(args.decision_id, role=role))
+            return 0
+
+        if args.cmd == "find-branch":
+            emit_json(store.find_by_branch(args.branch))
+            return 0
+
+        if args.cmd == "get-by-ref":
+            emit_json(store.get_by_ref(args.source, args.external_ref))
+            return 0
+
+        if args.cmd == "comment":
+            if args.comment_cmd == "set":
+                body = read_text_arg(args.body, args.body_file)
+                if body is None:
+                    raise StoreError("comment set requires --body or --body-file", EXIT_USAGE)
+                emit_json(
+                    store.set_comment(
+                        args.task_id, kind=args.kind, marker=args.marker, body=body, role=role
+                    )
+                )
+            elif args.comment_cmd == "get":
+                text = store.get_comment(args.task_id, kind=args.kind, marker=args.marker)
+                if text:
+                    sys.stdout.write(text)
+                    if not text.endswith("\n"):
+                        sys.stdout.write("\n")
+            elif args.comment_cmd == "list":
+                emit_json(store.list_comments(args.task_id, kind=args.kind))
             return 0
 
         raise StoreError(f"Unknown command: {args.cmd}", EXIT_USAGE)

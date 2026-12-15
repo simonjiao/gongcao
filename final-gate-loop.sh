@@ -172,6 +172,7 @@ fi
 REPO_SLUG="${REPO_SLUG//[^a-zA-Z0-9._-]/_}"
 
 load_project_workflow_config "$REPO_SLUG" || exit 2
+resolve_state_backend
 
 STATE_ROOT="${STATE_ROOT:-${STATE_BASE}/${REPO_SLUG}}"
 WORKTREE_ROOT="${WORKTREE_ROOT:-${STATE_ROOT}/worktrees}"
@@ -186,6 +187,8 @@ gh_state() {
   REPOS_ROOT="$REPOS_ROOT" \
   REPO_DIR="$REPO_ROOT" \
   REPO="$REPO" \
+  REPO_SLUG="$REPO_SLUG" \
+  STATE_ROOT="$STATE_ROOT" \
   LABEL_PREFIX="$LABEL_PREFIX" \
   TODO_ALIAS_LABELS="$TODO_ALIAS_LABELS" \
   DRY_RUN="$DRY_RUN" \
@@ -354,6 +357,14 @@ prepare_final_worktree() {
 
 # 只读检出远端 QA 证据分支最新快照，返回 <ev_wt>\t<ev_branch_sha>
 prepare_evidence_checkout() {
+  if is_local_task_backend; then
+    local local_ev_root="${STATE_ROOT}/evidence"
+    if [[ -d "$local_ev_root" ]]; then
+      printf '%s\tlocal\n' "$local_ev_root"
+    fi
+    return 0
+  fi
+
   local ev_wt="${WORKTREE_ROOT}/final-evidence"
   local ev_sha=""
 
@@ -386,6 +397,9 @@ inspect_git_merge_state() {
   local head_sha="$2"
   local do_fetch="${3:-0}"
   local base_ref="origin/${base_branch}"
+  if is_local_task_backend || ! "$GIT_BIN" -C "$REPO_ROOT" rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
+    base_ref="${base_branch}"
+  fi
 
   local mt_status="unknown"
   local behind_count=0
@@ -399,7 +413,7 @@ inspect_git_merge_state() {
 
   (
     "$FLOCK_BIN" -x 9
-    if [[ "$do_fetch" == "1" ]]; then
+    if [[ "$do_fetch" == "1" ]] && ! is_local_task_backend; then
       "$GIT_BIN" -C "$REPO_ROOT" fetch --prune origin "$base_branch" >/dev/null 2>&1 || true
     fi
 
@@ -569,6 +583,9 @@ triage_and_resolve_conflict() {
 
   local resolve_wt="${WORKTREE_ROOT}/final-resolve-pr-${pr_num}"
   local base_ref="origin/${base_branch}"
+  if is_local_task_backend || ! "$GIT_BIN" -C "$REPO_ROOT" rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
+    base_ref="${base_branch}"
+  fi
 
   emit_triage_json() {
     "$JQ_BIN" -n \
@@ -1845,8 +1862,11 @@ EOF
     fi
     if [[ -n "$ev_entry_dir" && -d "$ev_entry_dir" ]]; then
       ev_entry_rel="${ev_entry_dir#${ev_wt}/}"
-      [[ -n "$repo_web_base" && "$repo_web_base" != "$pr_url" && -n "$ev_branch_sha" ]] && \
+      if [[ "$ev_branch_sha" == "local" ]]; then
+        ev_web_url="file://${ev_entry_dir}"
+      elif [[ -n "$repo_web_base" && "$repo_web_base" != "$pr_url" && -n "$ev_branch_sha" ]]; then
         ev_web_url="${repo_web_base}/tree/${ev_branch_sha}/${ev_entry_rel}"
+      fi
       if [[ -f "${ev_entry_dir}/manifest.json" ]]; then
         ev_manifest_json="$("$CAT_BIN" "${ev_entry_dir}/manifest.json")"
         ev_tested_sha="$("$JQ_BIN" -r '.tested_sha // ""' "${ev_entry_dir}/manifest.json" 2>/dev/null || true)"
@@ -1971,6 +1991,8 @@ EOF
   fi
 
   project_rules_section="$(render_project_rules_section final-gate "$REPO_SLUG")"
+  _task_cli_section="$(render_agent_task_cli_prompt final-gate "${issue_num:-$pr_num}")"
+  [[ -n "$_task_cli_section" ]] && project_rules_section+="${_task_cli_section}"
   "$CAT_BIN" > "$prompt_file" <<EOF
 你是本流水线的**终审合入门禁官（Final Gate / Release Reviewer）**。本 PR 通过 \`${e2e_entry_mode_desc}\` 进入终审，请你从发布合入角度，对 **原始 Issue、最终代码、远端 QA 证据/免测依据、CI 状态与 PR 信息** 做最后一次全面对账，决定是否满足合入要求，并生成最终规范化的 PR 标题、PR 正文与 Issue 收口说明。
 

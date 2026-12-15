@@ -95,6 +95,7 @@ fi
 REPO_SLUG="${REPO_SLUG//[^a-zA-Z0-9._-]/_}"
 
 load_project_workflow_config "$REPO_SLUG" || exit 2
+resolve_state_backend
 
 STATE_ROOT="${STATE_ROOT:-${STATE_BASE}/${REPO_SLUG}}"
 WORKTREE_ROOT="${WORKTREE_ROOT:-${STATE_ROOT}/worktrees}"
@@ -109,6 +110,8 @@ gh_state() {
   REPOS_ROOT="$REPOS_ROOT" \
   REPO_DIR="$REPO_ROOT" \
   REPO="$REPO" \
+  REPO_SLUG="$REPO_SLUG" \
+  STATE_ROOT="$STATE_ROOT" \
   LABEL_PREFIX="$LABEL_PREFIX" \
   DRY_RUN="$DRY_RUN" \
   "$GH_STATE_BIN" "$@"

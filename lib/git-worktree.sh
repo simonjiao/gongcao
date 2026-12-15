@@ -16,12 +16,14 @@ checkout_exact_pr_worktree() {
   (
     "$FLOCK_BIN" -x 9 || exit 1
     "$GIT_BIN" -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
-    "$GIT_BIN" -C "$REPO_ROOT" fetch --prune origin >&2 || true
+    if [[ "${TASK_BACKEND:-github}" != "local" ]]; then
+      "$GIT_BIN" -C "$REPO_ROOT" fetch --prune origin >&2 || true
 
-    if ! "$GIT_BIN" -C "$REPO_ROOT" cat-file -e "${head_sha}^{commit}" 2>/dev/null; then
-      "$GIT_BIN" -C "$REPO_ROOT" fetch origin "pull/${pr_num}/head" >&2 || \
-        "$GIT_BIN" -C "$REPO_ROOT" fetch origin "$head_branch" >&2 || \
-        "$GIT_BIN" -C "$REPO_ROOT" fetch origin "$head_sha" >&2 || true
+      if ! "$GIT_BIN" -C "$REPO_ROOT" cat-file -e "${head_sha}^{commit}" 2>/dev/null; then
+        "$GIT_BIN" -C "$REPO_ROOT" fetch origin "pull/${pr_num}/head" >&2 || \
+          "$GIT_BIN" -C "$REPO_ROOT" fetch origin "$head_branch" >&2 || \
+          "$GIT_BIN" -C "$REPO_ROOT" fetch origin "$head_sha" >&2 || true
+      fi
     fi
 
     if ! "$GIT_BIN" -C "$REPO_ROOT" cat-file -e "${head_sha}^{commit}" 2>/dev/null; then

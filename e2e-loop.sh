@@ -170,6 +170,7 @@ fi
 REPO_SLUG="${REPO_SLUG//[^a-zA-Z0-9._-]/_}"
 
 load_project_workflow_config "$REPO_SLUG" || exit 2
+resolve_state_backend
 if [[ -n "${E2E_TIMEOUT:-}" && -z "${_GONGCAO_LOCKED_KEYS[CODEX_TIMEOUT]:-}" ]]; then
   CODEX_TIMEOUT="$E2E_TIMEOUT"
 fi
@@ -200,6 +201,8 @@ gh_state() {
   REPOS_ROOT="$REPOS_ROOT" \
   REPO_DIR="$REPO_ROOT" \
   REPO="$REPO" \
+  REPO_SLUG="$REPO_SLUG" \
+  STATE_ROOT="$STATE_ROOT" \
   LABEL_PREFIX="$LABEL_PREFIX" \
   DRY_RUN="$DRY_RUN" \
   "$GH_STATE_BIN" "$@"
@@ -557,39 +560,44 @@ publish_e2e_evidence() {
   fi
 
   local ev_wt="${WORKTREE_ROOT}/evidence-branch"
-  (
-    "$FLOCK_BIN" -x 9
-    "$GIT_BIN" -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
-    "$GIT_BIN" -C "$REPO_ROOT" fetch origin "$E2E_EVIDENCE_BRANCH" >/dev/null 2>&1 || true
+  local dest_dir=""
+  if is_local_task_backend; then
+    dest_dir="${STATE_ROOT}/evidence/${rel_dir}"
+  else
+    (
+      "$FLOCK_BIN" -x 9
+      "$GIT_BIN" -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
+      "$GIT_BIN" -C "$REPO_ROOT" fetch origin "$E2E_EVIDENCE_BRANCH" >/dev/null 2>&1 || true
 
-    if [[ -e "${ev_wt}/.git" ]]; then
-      if "$GIT_BIN" -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/origin/${E2E_EVIDENCE_BRANCH}"; then
-        "$GIT_BIN" -C "$ev_wt" checkout -B "$E2E_EVIDENCE_BRANCH" "origin/${E2E_EVIDENCE_BRANCH}" >/dev/null 2>&1
+      if [[ -e "${ev_wt}/.git" ]]; then
+        if "$GIT_BIN" -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/origin/${E2E_EVIDENCE_BRANCH}"; then
+          "$GIT_BIN" -C "$ev_wt" checkout -B "$E2E_EVIDENCE_BRANCH" "origin/${E2E_EVIDENCE_BRANCH}" >/dev/null 2>&1
+        else
+          "$GIT_BIN" -C "$ev_wt" checkout "$E2E_EVIDENCE_BRANCH" >/dev/null 2>&1 || true
+        fi
+        "$GIT_BIN" -C "$ev_wt" clean -fd >/dev/null 2>&1 || true
       else
-        "$GIT_BIN" -C "$ev_wt" checkout "$E2E_EVIDENCE_BRANCH" >/dev/null 2>&1 || true
+        if "$GIT_BIN" -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/origin/${E2E_EVIDENCE_BRANCH}"; then
+          "$GIT_BIN" -C "$REPO_ROOT" worktree add --track -b "$E2E_EVIDENCE_BRANCH" "$ev_wt" "origin/${E2E_EVIDENCE_BRANCH}" >&2
+        elif "$GIT_BIN" -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/${E2E_EVIDENCE_BRANCH}"; then
+          "$GIT_BIN" -C "$REPO_ROOT" worktree add "$ev_wt" "$E2E_EVIDENCE_BRANCH" >&2
+        else
+          "$GIT_BIN" -C "$REPO_ROOT" worktree add --orphan -b "$E2E_EVIDENCE_BRANCH" "$ev_wt" >&2
+        fi
       fi
-      "$GIT_BIN" -C "$ev_wt" clean -fd >/dev/null 2>&1 || true
-    else
-      if "$GIT_BIN" -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/origin/${E2E_EVIDENCE_BRANCH}"; then
-        "$GIT_BIN" -C "$REPO_ROOT" worktree add --track -b "$E2E_EVIDENCE_BRANCH" "$ev_wt" "origin/${E2E_EVIDENCE_BRANCH}" >&2
-      elif "$GIT_BIN" -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/${E2E_EVIDENCE_BRANCH}"; then
-        "$GIT_BIN" -C "$REPO_ROOT" worktree add "$ev_wt" "$E2E_EVIDENCE_BRANCH" >&2
-      else
-        "$GIT_BIN" -C "$REPO_ROOT" worktree add --orphan -b "$E2E_EVIDENCE_BRANCH" "$ev_wt" >&2
-      fi
-    fi
-  ) 9>"$REPO_GIT_LOCK" || return 1
+    ) 9>"$REPO_GIT_LOCK" || return 1
 
-  local dest_dir="${ev_wt}/${rel_dir}"
-  if "$GIT_BIN" -C "$ev_wt" cat-file -e "HEAD:$rel_dir/manifest.json" 2>/dev/null; then
-    # 重启可发生在归档提交与推送之间，原样补传已生成的提交。
-    if ! "$GIT_BIN" -C "$ev_wt" push -u origin "$E2E_EVIDENCE_BRANCH" >&2; then
-      "$GIT_BIN" -C "$ev_wt" pull --rebase origin "$E2E_EVIDENCE_BRANCH" >&2 || return 1
-      "$GIT_BIN" -C "$ev_wt" push -u origin "$E2E_EVIDENCE_BRANCH" >&2 || return 1
+    dest_dir="${ev_wt}/${rel_dir}"
+    if "$GIT_BIN" -C "$ev_wt" cat-file -e "HEAD:$rel_dir/manifest.json" 2>/dev/null; then
+      # 重启可发生在归档提交与推送之间，原样补传已生成的提交。
+      if ! "$GIT_BIN" -C "$ev_wt" push -u origin "$E2E_EVIDENCE_BRANCH" >&2; then
+        "$GIT_BIN" -C "$ev_wt" pull --rebase origin "$E2E_EVIDENCE_BRANCH" >&2 || return 1
+        "$GIT_BIN" -C "$ev_wt" push -u origin "$E2E_EVIDENCE_BRANCH" >&2 || return 1
+      fi
+      "$JQ_BIN" -r '.files[], "manifest.json"' "$dest_dir/manifest.json" > "$archived_list_file" || return 1
+      printf '%s\t%s\n' "$("$GIT_BIN" -C "$ev_wt" rev-parse HEAD)" "$rel_dir"
+      return 0
     fi
-    "$JQ_BIN" -r '.files[], "manifest.json"' "$dest_dir/manifest.json" > "$archived_list_file" || return 1
-    printf '%s\t%s\n' "$("$GIT_BIN" -C "$ev_wt" rev-parse HEAD)" "$rel_dir"
-    return 0
   fi
   "$MKDIR_BIN" -p "$dest_dir"
   "$CP_BIN" "$result_file" "${dest_dir}/result.json" || return 1
@@ -652,6 +660,30 @@ publish_e2e_evidence() {
       file_hashes: $file_hashes
     }' > "${dest_dir}/manifest.json"
   printf 'manifest.json\n' >> "$archived_list_file"
+
+  if is_local_task_backend; then
+    if [[ -x "${SCRIPT_DIR}/task.sh" ]]; then
+      local _tid="${issue_num:-$pr_num}"
+      local _af_line=""
+      while IFS= read -r _af_line; do
+        [[ "$_af_line" == artifacts/* && -f "${dest_dir}/${_af_line}" ]] || continue
+        GONGCAO_HOME="$GONGCAO_HOME" STATE_ROOT="$STATE_ROOT" TASK_ROLE="host" \
+          "${SCRIPT_DIR}/task.sh" artifact add "$_tid" "${dest_dir}/${_af_line}" \
+          --stage e2e --head-sha "$head_sha" >/dev/null 2>&1 || true
+      done < "$archived_list_file"
+      GONGCAO_HOME="$GONGCAO_HOME" STATE_ROOT="$STATE_ROOT" TASK_ROLE="host" \
+        "${SCRIPT_DIR}/task.sh" gallery "$_tid" >/dev/null 2>&1 || true
+      GONGCAO_HOME="$GONGCAO_HOME" STATE_ROOT="$STATE_ROOT" TASK_ROLE="host" \
+        "${SCRIPT_DIR}/task.sh" anchor set "$_tid" e2e_evidence_dir "$dest_dir" >/dev/null 2>&1 || true
+      if [[ "$verdict" == "pass" ]]; then
+        GONGCAO_HOME="$GONGCAO_HOME" STATE_ROOT="$STATE_ROOT" TASK_ROLE="host" \
+          "${SCRIPT_DIR}/task.sh" anchor set "$_tid" e2e_passed_sha "$head_sha" >/dev/null 2>&1 || true
+      fi
+    fi
+    printf '已归档本地 QA 证据: %s\n' "$dest_dir" >&2
+    printf 'local\t%s\n' "$rel_dir"
+    return 0
+  fi
 
   "$GIT_BIN" -C "$ev_wt" add -- "$rel_dir" >&2 || return 1
   "$GIT_BIN" -C "$ev_wt" commit -m "qa(e2e): archive evidence for ${subject_kind^^} #${pr_num} (${head_sha:0:10}, ${verdict})" >&2 || return 1
@@ -1078,7 +1110,18 @@ publish_e2e_handoff() {
     evidence_files_md=""
     repo_web_base="${pr_url%/pull/*}"
     [[ "$subject_kind" == issue ]] && repo_web_base="${pr_url%/issues/*}"
-    if [[ -n "$repo_web_base" && "$repo_web_base" != "$pr_url" && -n "$evidence_sha" && "$evidence_sha" != "(dry-run)" ]]; then
+    if [[ "$evidence_sha" == "local" ]]; then
+      evidence_url="file://${STATE_ROOT}/evidence/${evidence_rel_dir}"
+      local_lines=""
+      while IFS= read -r af; do
+        [[ -z "$af" ]] && continue
+        local_lines+="- [\`${af}\`](file://${STATE_ROOT}/evidence/${evidence_rel_dir}/${af})"$'\n'
+      done < "$archived_list_file"
+      evidence_files_md="${local_lines%$'\n'}"
+      if [[ -f "${artifacts_dir}/visual-review.html" ]]; then
+        evidence_files_md+=$'\n'"- 人工看图图库：\`${artifacts_dir}/visual-review.html\`"
+      fi
+    elif [[ -n "$repo_web_base" && "$repo_web_base" != "$pr_url" && -n "$evidence_sha" && "$evidence_sha" != "(dry-run)" ]]; then
       evidence_url="${repo_web_base}/tree/${evidence_sha}/${evidence_rel_dir}"
       local_lines=""
       while IFS= read -r af; do
@@ -1905,7 +1948,11 @@ EOF
   if [[ "$subject_kind" == issue ]]; then
     pr_diff_stat="(纯验收固定基线提交，无 PR 增量改动)"
   else
-    pr_diff_stat="$("$GIT_BIN" -C "$e2e_wt" diff --stat "origin/${base_branch}...HEAD" 2>/dev/null || true)"
+    _e2e_base_ref="origin/${base_branch}"
+    if is_local_task_backend || ! "$GIT_BIN" -C "$e2e_wt" rev-parse --verify --quiet "${_e2e_base_ref}^{commit}" >/dev/null; then
+      _e2e_base_ref="${base_branch}"
+    fi
+    pr_diff_stat="$("$GIT_BIN" -C "$e2e_wt" diff --stat "${_e2e_base_ref}...HEAD" 2>/dev/null || true)"
     if [[ -z "$pr_diff_stat" ]]; then
       pr_diff_stat="$("$GIT_BIN" -C "$e2e_wt" show --stat --format='' HEAD 2>/dev/null || true)"
     fi
@@ -1918,6 +1965,8 @@ EOF
     env_file_section=$'\n\n'"## 外部 E2E 环境说明（来自 ${E2E_ENV_FILE}）"$'\n'"${env_file_content}"
   fi
   project_rules_section="$(render_project_rules_section e2e "$REPO_SLUG")"
+  _task_cli_section="$(render_agent_task_cli_prompt e2e "${issue_num:-$pr_num}")"
+  [[ -n "$_task_cli_section" ]] && project_rules_section+="${_task_cli_section}"
 
   failure_history_file="${e2e_dir}/e2e-failure-history.jsonl"
   failure_history_section=""

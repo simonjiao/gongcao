@@ -211,6 +211,7 @@ fi
 REPO_SLUG="${REPO_SLUG//[^a-zA-Z0-9._-]/_}"
 
 load_project_workflow_config "$REPO_SLUG" || exit 2
+resolve_state_backend
 
 # 持久化目录布局（统一位于 ~/.gongcao/state/<repo_slug>/）
 STATE_ROOT="${STATE_ROOT:-${STATE_BASE}/${REPO_SLUG}}"
@@ -328,6 +329,8 @@ gh_state() {
   REPOS_ROOT="$REPOS_ROOT" \
   REPO_DIR="$REPO_ROOT" \
   REPO="$REPO" \
+  REPO_SLUG="$REPO_SLUG" \
+  STATE_ROOT="$STATE_ROOT" \
   LABEL_PREFIX="$LABEL_PREFIX" \
   TODO_ALIAS_LABELS="$TODO_ALIAS_LABELS" \
   DRY_RUN="$DRY_RUN" \
@@ -374,7 +377,7 @@ resolve_base_ref() {
     return 0
   fi
   local origin_head=""
-  if origin_head="$("$GIT_BIN" -C "$REPO_ROOT" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)"; then
+  if ! is_local_task_backend && origin_head="$("$GIT_BIN" -C "$REPO_ROOT" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)"; then
     printf '%s' "$origin_head"
     return 0
   fi
@@ -2693,6 +2696,11 @@ EOF
   fi
 
   project_rules_section="$(render_project_rules_section dev "$REPO_SLUG")"
+  _task_cli_section="$(render_agent_task_cli_prompt dev "$number")"
+  [[ -n "$_task_cli_section" ]] && project_rules_section+="${_task_cli_section}"
+  if is_local_task_backend && [[ ",${DEV_EXTRA_ADD_DIRS:-}," != *",${STATE_ROOT},"* ]]; then
+    DEV_EXTRA_ADD_DIRS="${DEV_EXTRA_ADD_DIRS:+${DEV_EXTRA_ADD_DIRS},}${STATE_ROOT}"
+  fi
   if (( picked_from_changes_requested == 1 )) && [[ -n "${owner_notes_section}${merge_conflict_section}${session_handoff_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}" ]]; then
     issue_and_feedback_block=$'\n\n'"### 关联 Issue 原始要求"$'\n'"${body}${owner_notes_section}${merge_conflict_section}${session_handoff_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}${project_rules_section}"
   else
@@ -3339,7 +3347,9 @@ EOF
             push_diag_file="${session_dir}/push-diag-${run_ts}.txt"
             push_conflicts_file="${session_dir}/push-conflicts-${run_ts}.txt"
             push_rc=0
-            push_branch_with_conflict_handling "$wt_dir" "$branch" "$session_dir" "$number" "$run_ts" "$push_diag_file" "$push_conflicts_file" || push_rc=$?
+            if ! is_local_task_backend; then
+              push_branch_with_conflict_handling "$wt_dir" "$branch" "$session_dir" "$number" "$run_ts" "$push_diag_file" "$push_conflicts_file" || push_rc=$?
+            fi
 
             if (( push_rc == 0 )); then
               issue_reference="Closes #${number}"

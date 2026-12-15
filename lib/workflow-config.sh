@@ -202,6 +202,54 @@ load_project_workflow_config() {
 
   export WORKFLOW_PRESET WORKFLOW_STAGES DEV_GATE_MODE \
     WORKTREE_SETUP_CMD DEV_GATE_CMD DEV_GATE_CLEANUP_CMD RELEASE_BUILD_CMD
+
+  _gongcao_set_if_unlocked TASK_BACKEND "github"
+  case "${TASK_BACKEND}" in
+    github|local) ;;
+    *)
+      printf '错误：TASK_BACKEND=%q 无效（支持 github|local）。\n' "$TASK_BACKEND" >&2
+      return 2
+      ;;
+  esac
+  if [[ "$TASK_BACKEND" == "local" ]]; then
+    _gongcao_set_if_unlocked GIT_FETCH "0"
+    _gongcao_set_if_unlocked AUTO_CLONE "0"
+  fi
+  export TASK_BACKEND
+}
+
+is_local_task_backend() {
+  [[ "${TASK_BACKEND:-github}" == "local" ]]
+}
+
+resolve_state_backend() {
+  if is_local_task_backend; then
+    GH_STATE_BIN="${SCRIPT_DIR}/local-state.sh"
+  else
+    GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
+  fi
+  export GH_STATE_BIN
+}
+
+render_agent_task_cli_prompt() {
+  local stage="$1"
+  local task_id="$2"
+  [[ -n "$task_id" ]] || return 0
+  if ! is_local_task_backend && [[ "${TASK_PROMPT_CLI:-0}" != "1" ]]; then
+    return 0
+  fi
+  local task_cli="${SCRIPT_DIR}/task.sh"
+  [[ -x "$task_cli" ]] || return 0
+  local env_str="TASK_ROLE=agent-${stage} STATE_ROOT=${STATE_ROOT:-} TASK_DB=${TASK_DB:-${STATE_ROOT:-}/tasks.db} TASK_ARTIFACTS_DIR=${TASK_ARTIFACTS_DIR:-${STATE_ROOT:-}/artifacts}"
+  cat <<EOF
+
+## 统一任务读写脚本（不区分本地/远程来源）
+当前任务 ID：\`#${task_id}\`（你无需关心任务来自本地还是 GitHub，统一通过以下脚本读写进展、锚定点与产物；状态跃迁与签核锚点由宿主机受控管理）：
+- 读取完整上下文与人工反馈：\`${env_str} ${task_cli} context ${task_id} --format md\`
+- 查看/写入工作锚定点：\`${env_str} ${task_cli} anchor list ${task_id}\` / \`${env_str} ${task_cli} anchor set ${task_id} <key> <value>\`
+- 追加阶段进展：\`${env_str} ${task_cli} progress add ${task_id} --stage ${stage} --summary "<进展摘要>"\`
+- 挂载产物（图片/日志/报告）：\`${env_str} ${task_cli} artifact add ${task_id} <file_path> --stage ${stage}\`
+EOF
 }
 
 run_worktree_setup_hook() {
