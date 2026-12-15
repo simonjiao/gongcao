@@ -29,6 +29,7 @@ export MOCK_DIR="$fixture"
 export REPO_DIR="$fixture/repo"
 export REPO=example/issue-fixture
 export GONGCAO_HOME="$fixture/home"
+export TASK_BACKEND=github
 export INIT_LABELS=0
 export POLL_INTERVAL=1
 export PATH="$fixture/bin:$PATH"

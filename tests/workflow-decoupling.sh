@@ -236,6 +236,7 @@ mkdir -p "$fixture/e2e-mock"
   export PATH="$fixture/e2e-bin:$PATH"
   export E2E_MOCK_DIR="$fixture/e2e-mock" E2E_SHA="$E2E_SHA"
   export REPO="simonjiao/image_roi_edit" REPO_DIR="$fixture/e2e-repo" GONGCAO_HOME="$fixture/e2e-home"
+  export TASK_BACKEND="github"
   export E2E_ENGINE="codex" CODEX_E2E_BYPASS_APPROVALS="0" INIT_LABELS="0" POLL_INTERVAL="1"
   export PUBLISH_EVIDENCE="1" E2E_MAX_INLINE_IMAGES="2"
   timeout 25 bash "$fixture/e2e-wf/e2e-loop.sh" >"$fixture/e2e-loop.log" 2>&1 &
@@ -395,6 +396,7 @@ run_fg_until_state() {
     export PATH="$fixture/fg-bin:$PATH"
     export FG_MOCK_DIR="$fixture/fg-mock" E2E_MOCK_DIR="$fixture/e2e-mock" E2E_SHA="$E2E_SHA"
     export REPO="simonjiao/image_roi_edit" REPO_DIR="$fixture/e2e-repo" GONGCAO_HOME="$fixture/fg-home"
+    export TASK_BACKEND="github"
     export FINAL_GATE_ENGINE="codex" INIT_LABELS="0" POLL_INTERVAL="1"
     export AUTO_MERGE="1" REQUIRE_CI_PASS="0" CREATE_FOLLOWUP_ISSUES="0" AUTO_QUEUE_NEXT_ISSUES="0"
     timeout "$max_wait" bash "$fixture/fg-wf/final-gate-loop.sh" >>"$fixture/fg-loop.log" 2>&1 &
@@ -564,6 +566,7 @@ chmod +x "$fixture/ft-wf/gh-state.sh"
   export PATH="$fixture/ft-bin:$PATH"
   export FT_MOCK_DIR="$fixture/ft-mock" E2E_SHA="$E2E_SHA"
   export REPO="acme/fast-lib" REPO_DIR="$fixture/e2e-repo" GONGCAO_HOME="$fixture/ft-home"
+  export TASK_BACKEND="github"
   export REVIEW_ENGINE="codex" INIT_LABELS="0" POLL_INTERVAL="1" WORKFLOW_PRESET="fast-track"
   timeout 25 bash "$fixture/ft-wf/review-loop.sh" >"$fixture/ft-loop.log" 2>&1 &
   pid=$!

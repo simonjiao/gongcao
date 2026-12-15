@@ -203,11 +203,11 @@ load_project_workflow_config() {
   export WORKFLOW_PRESET WORKFLOW_STAGES DEV_GATE_MODE \
     WORKTREE_SETUP_CMD DEV_GATE_CMD DEV_GATE_CLEANUP_CMD RELEASE_BUILD_CMD
 
-  _gongcao_set_if_unlocked TASK_BACKEND "github"
+  _gongcao_set_if_unlocked TASK_BACKEND "hybrid"
   case "${TASK_BACKEND}" in
     github|local|hybrid) ;;
     *)
-      printf '错误：TASK_BACKEND=%q 无效（支持 github|local|hybrid）。\n' "$TASK_BACKEND" >&2
+      printf '错误：TASK_BACKEND=%q 无效（支持 hybrid|github|local）。\n' "$TASK_BACKEND" >&2
       return 2
       ;;
   esac
@@ -219,15 +219,15 @@ load_project_workflow_config() {
 }
 
 is_local_task_backend() {
-  [[ "${TASK_BACKEND:-github}" == "local" ]]
+  [[ "${TASK_BACKEND:-hybrid}" == "local" ]]
 }
 
 is_hybrid_task_backend() {
-  [[ "${TASK_BACKEND:-github}" == "hybrid" ]]
+  [[ "${TASK_BACKEND:-hybrid}" == "hybrid" ]]
 }
 
 is_sqlite_task_backend() {
-  [[ "${TASK_BACKEND:-github}" == "local" || "${TASK_BACKEND:-github}" == "hybrid" ]]
+  [[ "${TASK_BACKEND:-hybrid}" == "local" || "${TASK_BACKEND:-hybrid}" == "hybrid" ]]
 }
 
 # 按单任务维度动态判断是否需要走远端 Git / GitHub PR / 远端证据分支：
@@ -236,7 +236,7 @@ is_sqlite_task_backend() {
 #   - TASK_BACKEND=hybrid -> 读取该任务在 SQLite 中的 delivery_mode：github-pr 走远端 (0)，local-* 走本地 (1)
 task_uses_remote_git() {
   local task_id="${1:-}"
-  case "${TASK_BACKEND:-github}" in
+  case "${TASK_BACKEND:-hybrid}" in
     github) return 0 ;;
     local) return 1 ;;
     hybrid)
@@ -254,7 +254,7 @@ task_uses_remote_git() {
 }
 
 resolve_state_backend() {
-  if is_sqlite_task_backend; then
+  if is_sqlite_task_backend && [[ -x "${SCRIPT_DIR}/local-state.sh" && -x "${SCRIPT_DIR}/task.sh" ]]; then
     GH_STATE_BIN="${SCRIPT_DIR}/local-state.sh"
   else
     GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"

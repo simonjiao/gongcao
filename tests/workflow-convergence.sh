@@ -22,7 +22,7 @@ git -C "$fixture/repo" config user.email test@example.invalid
 git -C "$fixture/repo" commit -qm initial --allow-empty
 git clone -q --bare "$fixture/repo" "$fixture/origin"
 git -C "$fixture/repo" remote add origin "$fixture/origin"
-export MOCK_DIR="$fixture" REPO_DIR="$fixture/repo" REPO=example/fixture AGENT_ENGINE=codex
+export MOCK_DIR="$fixture" REPO_DIR="$fixture/repo" REPO=example/fixture AGENT_ENGINE=codex TASK_BACKEND=github
 export PATH="$fixture/bin:$PATH" GONGCAO_HOME="$fixture/home" INIT_LABELS=0 POLL_INTERVAL=1 PUBLISH_EVIDENCE=0
 export MOCK_SHA="$(git -C "$fixture/repo" rev-parse HEAD)"
 export CODEX_E2E_BYPASS_APPROVALS=0

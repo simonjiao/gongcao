@@ -210,6 +210,13 @@ case "$*" in
   'list-issues open '*)
     cat "$SYNC_MOCK_DIR/issues.json"
     ;;
+  'list-prs open '*)
+    if [[ -f "$SYNC_MOCK_DIR/open-prs.json" ]]; then
+      cat "$SYNC_MOCK_DIR/open-prs.json"
+    else
+      printf '[]\n'
+    fi
+    ;;
   'get-issue-comments 42')
     cat "$SYNC_MOCK_DIR/issue-comments.json"
     ;;
@@ -437,11 +444,19 @@ case "${1:-}" in
 esac
 EOF
 chmod +x "$fixture/hyb-tmux-bin/tmux"
-TMUX_LOG="$fixture/hyb-tmux.log" \
+env -u TASK_BACKEND \
+  TMUX_LOG="$fixture/hyb-tmux.log" \
   PATH="$fixture/hyb-tmux-bin:$PATH" GONGCAO_HOME="$fixture/hyb-home" \
-  TASK_BACKEND="hybrid" WORKFLOW_PRESET="standard" \
+  WORKFLOW_PRESET="standard" \
   bash "$repo_dir/start-gongcao.sh" acme/hybrid-demo start >"$fixture/hyb-start.out"
-assert_contains "$(cat "$fixture/hyb-start.out")" "backend=hybrid" "start summary prints backend=hybrid"
-assert_contains "$(cat "$fixture/hyb-tmux.log")" "sync-github.sh loop" "hybrid mode auto-launches sync-github.sh loop pane"
+assert_contains "$(cat "$fixture/hyb-start.out")" "backend=hybrid" "default TASK_BACKEND must be hybrid without explicit env"
+assert_contains "$(cat "$fixture/hyb-tmux.log")" "sync-github.sh loop" "default hybrid mode auto-launches sync-github.sh loop pane"
+
+# 验证 sync-github.sh pull 也能补拉在途 Open PR（如 pr-gate 无 Issue PR）
+printf '[{"number":105,"title":"In-flight PR","body":"Direct PR","url":"https://github.com/acme/demo/pull/105","headRefName":"feat/direct","baseRefName":"main","headRefOid":"1234567890abcdef1234567890abcdef12345678","labels":[{"name":"agy:in-review"}]}]\n' > "$fixture/sync-mock/open-prs.json"
+run_sync pull >/dev/null
+pr_only_task="$(STATE_ROOT="$SYNC_STATE" "$repo_dir/task.sh" get-by-ref github "github:acme/demo#pr-105")"
+assert_eq "in-review" "$(jq -r '.state' <<<"$pr_only_task")" "sync-github pull should ingest in-flight Open PR"
+assert_eq "105" "$(STATE_ROOT="$SYNC_STATE" "$repo_dir/task.sh" anchor get "$(jq -r '.id' <<<"$pr_only_task")" pr_number)" "in-flight PR pr_number anchor set"
 
 printf 'local workflow E2E + sync-github + hybrid mixed-queue tests passed\n'

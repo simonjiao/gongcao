@@ -13,7 +13,7 @@
 
 | 路径 | 生效阶段 | 说明 |
 | --- | --- | --- |
-| `workflow.env` | 全链路 | 声明 `WORKFLOW_PRESET` / `WORKFLOW_STAGES`、`DEV_GATE_MODE`、`DEV_CONCURRENCY`、`DIFF_*_GLOBS`、`E2E_INLINE_IMAGE_PREVIEWS`、`REQUIRE_OWNER_MERGE_APPROVAL` 等配置 |
+| `workflow.env` | 全链路 | 声明 `WORKFLOW_PRESET` / `WORKFLOW_STAGES`、`TASK_BACKEND`（默认 `hybrid` 混跑，可选 `local` / `github`）、`DEV_GATE_MODE`、`DEV_CONCURRENCY`、`DIFF_*_GLOBS`、`E2E_INLINE_IMAGE_PREVIEWS`、`REQUIRE_OWNER_MERGE_APPROVAL` 等配置 |
 | `hooks/worktree-setup.sh` | Dev / Review / E2E | worktree 准备完成后的环境挂载（如软链共享 `.venv` / `node_modules` / 字体目录） |
 | `hooks/dev-gate.sh` | Dev (`DEV_GATE_MODE=hook`) | 宿主机确定性交接门禁（运行单测/构建，输出 `GATE_REPORT_FILE` 与 `GATE_SUMMARY_FILE` 供 Review 复核） |
 | `hooks/dev-gate-cleanup.sh` | Cleanup | 合并清理 worktree 前的 Dev 门禁资源回收钩子 |

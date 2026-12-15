@@ -56,7 +56,7 @@ if [[ -z "$REPO_ARG" || "$REPO_ARG" == "-h" || "$REPO_ARG" == "--help" ]]; then
   BASE_BRANCH        可选基准分支
   WORKFLOW_PRESET    工作流预设: full-delivery | standard | human-eval | fast-track | pr-gate | custom（可由 projects/<slug>/workflow.env 声明）
   WORKFLOW_STAGES    可选显式启用的阶段列表，逗号分隔（如 dev,review,e2e,final-gate,monitor）
-  TASK_BACKEND       任务状态后端: github (默认) | local（纯本地 SQLite WAL） | hybrid（本地 + GitHub 同队列混跑，按任务 delivery_mode 自动分流）
+  TASK_BACKEND       任务状态后端: hybrid (默认，本地 + GitHub 同队列混跑并按任务 delivery_mode 自动分流) | github（纯 GitHub） | local（纯本地 SQLite WAL）
   SYNC_INTERVAL      hybrid 模式下 sync-github 后台同步间隔秒数，默认 45
   TASK_PROMPT_CLI    1=即使在 github 后端也向 Agent prompt 注入 task.sh 统一读写说明
   DEV_GATE_MODE      Dev 宿主机交接门禁模式: airdb-lite | hook | none（默认按项目自动检测）
@@ -334,7 +334,7 @@ case "$ACTION" in
     _win_list="${_win_list% | }"
     printf '已启动全链路 tmux 会话: %s\n' "$SESSION_NAME"
     printf '  工作流   : preset=%s | backend=%s | stages=%s | dev_gate=%s | owner_merge_approval=%s | inline_images=%s\n' \
-      "$WORKFLOW_PRESET" "${TASK_BACKEND:-github}" "$WORKFLOW_STAGES" "${DEV_GATE_MODE:-none}" "${REQUIRE_OWNER_MERGE_APPROVAL:-0}" "${E2E_INLINE_IMAGE_PREVIEWS:-0}"
+      "$WORKFLOW_PRESET" "${TASK_BACKEND:-hybrid}" "$WORKFLOW_STAGES" "${DEV_GATE_MODE:-none}" "${REQUIRE_OWNER_MERGE_APPROVAL:-0}" "${E2E_INLINE_IMAGE_PREVIEWS:-0}"
     printf '  引擎配置 : dev=%s | review=%s | e2e=%s | final-gate=%s | release=%s\n' \
       "$dev_engine" "$review_engine" "$e2e_engine" "$final_gate_engine" "$release_engine"
     printf '  窗口列表 : %s\n' "$_win_list"

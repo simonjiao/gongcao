@@ -172,6 +172,74 @@ cmd_pull() {
     ingest_github_comments "$tid" issue "$inum"
   done < <("$JQ_BIN" -c '.[]' <<<"$issues_json")
 
+  # 补拉带工作流标签的在途 Open PR（兼容存量 PR 与 pr-gate 无 Issue PR）
+  local open_prs_json=""
+  if open_prs_json="$(gh_state list-prs open "" "$ISSUE_LIMIT" 2>/dev/null)" \
+    && "$JQ_BIN" -e 'type == "array"' >/dev/null 2>&1 <<<"$open_prs_json"; then
+    local prow="" pnum="" ptitle="" pbody="" purl="" pbranch="" pbase="" psha="" pstate="" linked_issue="" pref="" pexisting="" ptid=""
+    while IFS= read -r prow; do
+      [[ -n "$prow" ]] || continue
+      pstate="$("$JQ_BIN" -r --arg prefix "$LABEL_PREFIX" '
+        ([.labels[]?.name // empty | select(startswith($prefix)) | ltrimstr($prefix)] | first) // ""
+      ' <<<"$prow")"
+      [[ -n "$pstate" && "$pstate" != "done" ]] || continue
+      pnum="$("$JQ_BIN" -r '.number' <<<"$prow")"
+      ptitle="$("$JQ_BIN" -r '.title // ""' <<<"$prow")"
+      pbody="$("$JQ_BIN" -r '.body // ""' <<<"$prow")"
+      purl="$("$JQ_BIN" -r '.url // ""' <<<"$prow")"
+      pbranch="$("$JQ_BIN" -r '.headRefName // ""' <<<"$prow")"
+      pbase="$("$JQ_BIN" -r '.baseRefName // ""' <<<"$prow")"
+      psha="$("$JQ_BIN" -r '.headRefOid // ""' <<<"$prow")"
+
+      linked_issue="$(printf '%s' "$pbody" | grep -oiE -m 1 '(close[sd]?|fix(e[sd])?|resolve[sd]?)[[:space:]]+#[0-9]+' | grep -oE '[0-9]+' || true)"
+      if [[ -n "$linked_issue" ]]; then
+        pref="github:${REPO}#${linked_issue}"
+      else
+        pref="github:${REPO}#pr-${pnum}"
+      fi
+      pexisting="$(run_task get-by-ref github "$pref")"
+      if [[ "$pexisting" == "null" || -z "$pexisting" ]]; then
+        local created_pr_task=""
+        created_pr_task="$(printf '%s' "$pbody" | run_task create \
+          --title "$ptitle" \
+          --description-file - \
+          --source github \
+          --external-ref "$pref" \
+          --delivery-mode github-pr \
+          --state "$pstate" \
+          --branch "$pbranch" \
+          --base-branch "$pbase")"
+        ptid="$("$JQ_BIN" -r '.id' <<<"$created_pr_task")"
+        if [[ -n "$linked_issue" ]]; then
+          run_task anchor set "$ptid" gh_issue_number "$linked_issue" >/dev/null
+        fi
+        run_task anchor set "$ptid" pr_number "$pnum" >/dev/null
+        if [[ -n "$purl" ]]; then
+          run_task anchor set "$ptid" pr_url "$purl" >/dev/null
+        fi
+        if [[ -n "$psha" ]]; then
+          run_task anchor set "$ptid" head_sha "$psha" >/dev/null
+        fi
+        run_task anchor set "$ptid" "sync.gh_state" "$pstate" >/dev/null
+        printf '[sync-github] pulled in-flight PR #%s -> local Task #%s (state=%s)\n' "$pnum" "$ptid" "$pstate"
+      else
+        ptid="$("$JQ_BIN" -r '.id' <<<"$pexisting")"
+        local cur_pr_num=""
+        cur_pr_num="$(run_task anchor get "$ptid" pr_number 2>/dev/null || true)"
+        if [[ -z "$cur_pr_num" ]]; then
+          run_task update "$ptid" --branch "$pbranch" --base-branch "$pbase" >/dev/null
+          run_task anchor set "$ptid" pr_number "$pnum" >/dev/null
+          if [[ -n "$purl" ]]; then
+            run_task anchor set "$ptid" pr_url "$purl" >/dev/null
+          fi
+          if [[ -n "$psha" ]]; then
+            run_task anchor set "$ptid" head_sha "$psha" >/dev/null
+          fi
+        fi
+      fi
+    done < <("$JQ_BIN" -c '.[]' <<<"$open_prs_json")
+  fi
+
   # 同步所有尚未关闭的 github 来源任务的 PR 评论（Owner 放行/退回指令）
   local local_gh_tasks="" trow="" ltid="" anchors="" pr_num="" gh_num=""
   local_gh_tasks="$(run_task list --source github --limit 200)"
@@ -184,8 +252,12 @@ cmd_pull() {
     anchors="$(run_task anchor list "$ltid" 2>/dev/null || printf '{}')"
     pr_num="$("$JQ_BIN" -r '.pr_number.value // ""' <<<"$anchors")"
     gh_num="$("$JQ_BIN" -r '.gh_issue_number.value // ""' <<<"$anchors")"
-    [[ -n "$pr_num" ]] && ingest_github_comments "$ltid" pr "$pr_num"
-    [[ -n "$gh_num" ]] && ingest_github_comments "$ltid" issue "$gh_num"
+    if [[ -n "$pr_num" ]]; then
+      ingest_github_comments "$ltid" pr "$pr_num"
+    fi
+    if [[ -n "$gh_num" ]]; then
+      ingest_github_comments "$ltid" issue "$gh_num"
+    fi
   done < <("$JQ_BIN" -c '.[]' <<<"$local_gh_tasks")
 }
 
