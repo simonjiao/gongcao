@@ -2386,6 +2386,35 @@ while true; do
 
   base_ref="$(resolve_base_ref)"
   pr_base_branch="$(strip_origin_prefix "$base_ref")"
+  if is_sqlite_task_backend && [[ -x "${SCRIPT_DIR}/task.sh" ]]; then
+    _task_base_branch=""
+    _task_base_sha=""
+    _task_row_json="$(GONGCAO_HOME="$GONGCAO_HOME" STATE_ROOT="$STATE_ROOT" TASK_ROLE="host" \
+      "${SCRIPT_DIR}/task.sh" get "$number" 2>/dev/null || true)"
+    if [[ -n "$_task_row_json" ]]; then
+      _task_base_branch="$("$JQ_BIN" -r '.base_branch // ""' <<<"$_task_row_json" 2>/dev/null || true)"
+    fi
+    _task_base_sha="$(GONGCAO_HOME="$GONGCAO_HOME" STATE_ROOT="$STATE_ROOT" TASK_ROLE="host" \
+      "${SCRIPT_DIR}/task.sh" anchor get "$number" base_sha 2>/dev/null || true)"
+
+    if [[ -n "$_task_base_branch" ]]; then
+      pr_base_branch="$_task_base_branch"
+    fi
+    if ! task_uses_remote_git "$number" && [[ -n "$_task_base_sha" ]] \
+      && "$GIT_BIN" -C "$REPO_ROOT" rev-parse --verify --quiet "${_task_base_sha}^{commit}" >/dev/null 2>&1; then
+      base_ref="$_task_base_sha"
+    elif [[ -n "$_task_base_branch" ]]; then
+      if task_uses_remote_git "$number" \
+        && "$GIT_BIN" -C "$REPO_ROOT" rev-parse --verify --quiet "refs/remotes/origin/${_task_base_branch}^{commit}" >/dev/null 2>&1; then
+        base_ref="origin/${_task_base_branch}"
+      elif "$GIT_BIN" -C "$REPO_ROOT" rev-parse --verify --quiet "refs/heads/${_task_base_branch}^{commit}" >/dev/null 2>&1; then
+        base_ref="$_task_base_branch"
+      fi
+    elif [[ -n "$_task_base_sha" ]] \
+      && "$GIT_BIN" -C "$REPO_ROOT" rev-parse --verify --quiet "${_task_base_sha}^{commit}" >/dev/null 2>&1; then
+      base_ref="$_task_base_sha"
+    fi
+  fi
 
   printf '[%s] 准备 Issue #%s 的独立 worktree (base=%s, branch=%s)...\n' "$("$DATE_BIN" '+%F %T')" "$number" "$base_ref" "$branch"
   wt_prep_fail_file="${session_dir}/worktree-prep-failures.txt"

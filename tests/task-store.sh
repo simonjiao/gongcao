@@ -208,4 +208,61 @@ assert_contains "$ctx_md" "定位到 mask 羽化半径偏大" "context md has ti
 table_out="$("$TASK_BIN" list --format table)"
 assert_contains "$table_out" "修复 ROI 边缘发灰" "table list shows task"
 
+# ==============================================================================
+# 6. Git 基线自动锚定（base_branch + base_sha 优先级与安全边界）
+# ==============================================================================
+anchor_repo="$fixture/anchor-repo"
+git init -q "$anchor_repo"
+git -C "$anchor_repo" config user.email "a@example.invalid"
+git -C "$anchor_repo" config user.name "Anchor"
+printf 'c1\n' > "$anchor_repo/f.txt"
+git -C "$anchor_repo" add f.txt
+git -C "$anchor_repo" commit -q -m "c1"
+git -C "$anchor_repo" branch -M main
+SHA_C1="$(git -C "$anchor_repo" rev-parse HEAD)"
+
+printf 'c2\n' >> "$anchor_repo/f.txt"
+git -C "$anchor_repo" add f.txt
+git -C "$anchor_repo" commit -q -m "c2"
+SHA_MAIN="$(git -C "$anchor_repo" rev-parse HEAD)"
+
+git -C "$anchor_repo" checkout -q -b exp/v2-render
+printf 'exp\n' >> "$anchor_repo/f.txt"
+git -C "$anchor_repo" add f.txt
+git -C "$anchor_repo" commit -q -m "exp"
+SHA_EXP="$(git -C "$anchor_repo" rev-parse HEAD)"
+
+# 6a. 默认自动锚定目标仓库当前分支 exp/v2-render 与 HEAD SHA
+a_auto="$(REPO_DIR="$anchor_repo" "$TASK_BIN" create --title "自动锚定当前分支")"
+a_auto_id="$(jq -r '.id' <<<"$a_auto")"
+assert_eq "exp/v2-render" "$(jq -r '.base_branch' <<<"$a_auto")" "auto base_branch from current branch"
+assert_eq "$SHA_EXP" "$("$TASK_BIN" anchor get "$a_auto_id" base_sha)" "auto base_sha from current HEAD"
+
+# 6b. 显式 --base-branch main 覆盖当前分支并解析 main 的 SHA
+a_main="$(REPO_DIR="$anchor_repo" "$TASK_BIN" create --title "显式指定 main" --base-branch main)"
+a_main_id="$(jq -r '.id' <<<"$a_main")"
+assert_eq "main" "$(jq -r '.base_branch' <<<"$a_main")" "explicit --base-branch wins"
+assert_eq "$SHA_MAIN" "$("$TASK_BIN" anchor get "$a_main_id" base_sha)" "base_sha resolved from explicit base-branch"
+
+# 6c. 显式 --base-sha 短哈希自动展开并锁定历史提交
+a_hist="$(REPO_DIR="$anchor_repo" "$TASK_BIN" create --title "锁定历史提交" --base-branch main --base-sha "${SHA_C1:0:8}")"
+a_hist_id="$(jq -r '.id' <<<"$a_hist")"
+assert_eq "$SHA_C1" "$("$TASK_BIN" anchor get "$a_hist_id" base_sha)" "explicit short --base-sha expanded to full 40-char SHA"
+
+# 6d. --no-git-anchor 跳过自动探测
+a_no="$(REPO_DIR="$anchor_repo" "$TASK_BIN" create --title "不锚定" --no-git-anchor)"
+a_no_id="$(jq -r '.id' <<<"$a_no")"
+assert_eq "" "$(jq -r '.base_branch' <<<"$a_no")" "--no-git-anchor leaves base_branch empty"
+rc=0
+"$TASK_BIN" anchor get "$a_no_id" base_sha >/dev/null 2>&1 || rc=$?
+assert_eq "4" "$rc" "--no-git-anchor should not write base_sha"
+
+# 6e. 仅传 REPO=acme/uncloned 且未克隆时，绝不误锚当前 pwd 的仓库
+a_uncloned="$(cd "$anchor_repo" && env -u REPO_DIR REPO="acme/uncloned-demo" "$TASK_BIN" create --title "未克隆仓库不误锚 pwd")"
+a_uncloned_id="$(jq -r '.id' <<<"$a_uncloned")"
+assert_eq "" "$(jq -r '.base_branch' <<<"$a_uncloned")" "uncloned REPO must not steal pwd branch"
+rc=0
+env -u REPO_DIR REPO="acme/uncloned-demo" "$TASK_BIN" anchor get "$a_uncloned_id" base_sha >/dev/null 2>&1 || rc=$?
+assert_eq "4" "$rc" "uncloned REPO must not steal pwd commit SHA"
+
 printf 'task store (SQLite WAL + concurrency + visual review) tests passed\n'

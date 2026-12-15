@@ -14,7 +14,8 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || $# -eq 0 ]]; then
 
 常用子命令:
   init                                        初始化 SQLite 数据库与表结构
-  create --title <t> [--description <d>] ...  创建本地或外部同步任务（host/human/sync）
+  create --title <t> [--description <d>] [--base-branch <b>] [--base-sha <sha>] [--no-git-anchor]
+                                              创建本地或外部同步任务（本地任务默认自动锚定 base_branch + base_sha）
   update <id> [--title ...] [--description ...] 更新任务描述/元信息（host/human/sync）
   get <id>                                    读取任务详情（JSON）
   list [--states s1,s2] [--format json|table] 列出任务队列
@@ -69,27 +70,61 @@ if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]]; then
 fi
 
 GONGCAO_HOME="${GONGCAO_HOME:-${HOME}/.gongcao}"
+REPOS_ROOT="${REPOS_ROOT:-${GONGCAO_HOME}/repos}"
 STATE_BASE="${STATE_BASE:-${GONGCAO_HOME}/state}"
 
+_slug="${REPO_SLUG:-}"
+if [[ -z "$_slug" && -n "${REPO:-}" ]]; then
+  _slug="${REPO//\//__}"
+fi
+if [[ -z "$_slug" ]]; then
+  if _git_top="$(git -C "${REPO_DIR:-.}" rev-parse --show-toplevel 2>/dev/null)"; then
+    _slug="${_git_top##*/}"
+  else
+    _slug="$(basename -- "$(pwd)")"
+  fi
+fi
+_slug="${_slug//[^a-zA-Z0-9._-]/_}"
+
 if [[ -z "${STATE_ROOT:-}" ]]; then
-  _slug="${REPO_SLUG:-}"
-  if [[ -z "$_slug" && -n "${REPO:-}" ]]; then
-    _slug="${REPO//\//__}"
-  fi
-  if [[ -z "$_slug" ]]; then
-    if _git_top="$(git -C "${REPO_DIR:-.}" rev-parse --show-toplevel 2>/dev/null)"; then
-      _slug="${_git_top##*/}"
-    else
-      _slug="$(basename -- "$(pwd)")"
-    fi
-  fi
-  _slug="${_slug//[^a-zA-Z0-9._-]/_}"
   STATE_ROOT="${STATE_BASE}/${_slug}"
+fi
+
+# 精准定位目标 Git 仓库（用于 create 自动锚定 base_branch + base_sha；
+# 传了 REPO 但未传 REPO_DIR 时仅探测 ~/.gongcao/repos/<slug|short>，绝不误锚当前目录的其他仓库）
+_resolved_repo_dir=""
+if [[ -n "${REPO_DIR:-}" ]]; then
+  _resolved_repo_dir="$REPO_DIR"
+elif [[ -n "${REPO:-}" ]]; then
+  _short="${REPO##*/}"
+  _short="${_short//[^a-zA-Z0-9._-]/_}"
+  if [[ -e "${REPOS_ROOT}/${_slug}/.git" ]]; then
+    _resolved_repo_dir="${REPOS_ROOT}/${_slug}"
+  elif [[ -e "${REPOS_ROOT}/${_short}/.git" ]]; then
+    _resolved_repo_dir="${REPOS_ROOT}/${_short}"
+  fi
+else
+  _resolved_repo_dir="$(pwd)"
+fi
+
+_default_base_branch="${BASE_BRANCH:-}"
+if [[ -z "$_default_base_branch" && -f "${SCRIPT_DIR}/lib/workflow-config.sh" ]]; then
+  # 静默读取项目 workflow.env 中可能声明的 BASE_BRANCH
+  _wf_base="$(
+    SCRIPT_DIR="$SCRIPT_DIR" GONGCAO_HOME="$GONGCAO_HOME" REPO_SLUG="$_slug" bash -c '
+      source "$SCRIPT_DIR/lib/workflow-config.sh"
+      load_project_workflow_config "$REPO_SLUG" >/dev/null 2>&1 || true
+      printf "%s" "${BASE_BRANCH:-}"
+    ' 2>/dev/null || true
+  )"
+  [[ -n "$_wf_base" ]] && _default_base_branch="$_wf_base"
 fi
 
 TASK_DB="${TASK_DB:-${STATE_ROOT}/tasks.db}"
 TASK_ARTIFACTS_DIR="${TASK_ARTIFACTS_DIR:-${STATE_ROOT}/artifacts}"
 
+TASK_REPO_DIR="$_resolved_repo_dir" \
+TASK_DEFAULT_BASE_BRANCH="$_default_base_branch" \
 exec "$PYTHON_BIN" -B "${SCRIPT_DIR}/lib/task_store.py" \
   --db "$TASK_DB" \
   --artifacts-dir "$TASK_ARTIFACTS_DIR" \

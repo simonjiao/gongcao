@@ -17,6 +17,7 @@ import random
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -147,6 +148,94 @@ def require_privileged(role: str, operation: str) -> None:
 
 def is_protected_anchor(key: str) -> bool:
     return key in PROTECTED_ANCHOR_KEYS or key.startswith(("gate.", "signed."))
+
+
+def _git_out(repo_dir: Path, *args: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), *args],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def resolve_git_creation_anchors(
+    *,
+    repo_dir: str | None,
+    explicit_base_branch: str,
+    default_base_branch: str,
+    explicit_base_sha: str,
+    explicit_branch: str,
+    no_git_anchor: bool,
+) -> tuple[str, str, str]:
+    """Return (base_branch, base_sha, head_sha) resolved from explicit args + git repo."""
+    base_branch = explicit_base_branch.strip()
+    base_sha = explicit_base_sha.strip()
+    branch = explicit_branch.strip()
+    head_sha = ""
+
+    if not base_branch and default_base_branch.strip():
+        base_branch = default_base_branch.strip()
+
+    if no_git_anchor or not repo_dir:
+        return base_branch, base_sha, head_sha
+
+    rp = Path(repo_dir)
+    if not rp.is_dir():
+        return base_branch, base_sha, head_sha
+    top = _git_out(rp, "rev-parse", "--show-toplevel")
+    if not top:
+        return base_branch, base_sha, head_sha
+    git_root = Path(top)
+
+    if not base_branch:
+        cur = _git_out(git_root, "symbolic-ref", "--quiet", "--short", "HEAD")
+        if cur:
+            base_branch = cur
+        else:
+            origin_head = _git_out(
+                git_root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"
+            )
+            if origin_head:
+                base_branch = origin_head.removeprefix("origin/")
+
+    if base_sha:
+        expanded = _git_out(git_root, "rev-parse", "--verify", f"{base_sha}^{{commit}}")
+        if expanded:
+            base_sha = expanded
+    else:
+        candidates: list[str] = []
+        if base_branch:
+            candidates.extend(
+                [
+                    f"refs/heads/{base_branch}^{{commit}}",
+                    f"refs/remotes/origin/{base_branch}^{{commit}}",
+                    f"{base_branch}^{{commit}}",
+                ]
+            )
+        candidates.append("HEAD^{commit}")
+        for ref in candidates:
+            resolved = _git_out(git_root, "rev-parse", "--verify", ref)
+            if resolved:
+                base_sha = resolved
+                break
+
+    if branch:
+        for ref in (
+            f"refs/heads/{branch}^{{commit}}",
+            f"refs/remotes/origin/{branch}^{{commit}}",
+        ):
+            resolved = _git_out(git_root, "rev-parse", "--verify", ref)
+            if resolved:
+                head_sha = resolved
+                break
+
+    return base_branch, base_sha, head_sha
 
 
 def read_text_arg(value: str | None, file_path: str | None) -> str | None:
@@ -443,6 +532,8 @@ class TaskStore:
         labels: list[str] | None = None,
         branch: str = "",
         base_branch: str = "",
+        base_sha: str = "",
+        head_sha: str = "",
         role: str = "human",
     ) -> dict[str, Any]:
         require_privileged(role, "create")
@@ -461,6 +552,9 @@ class TaskStore:
         ext_ref = external_ref.strip() if external_ref else None
         norm_labels = sorted({x.strip() for x in (labels or []) if x.strip()})
         desc_sha = sha256_text(description)[:16]
+        clean_base_branch = base_branch.strip()
+        clean_base_sha = base_sha.strip()
+        clean_head_sha = head_sha.strip()
         now = iso_utc()
 
         def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -492,24 +586,55 @@ class TaskStore:
                     priority,
                     json.dumps(norm_labels, ensure_ascii=False),
                     branch.strip(),
-                    base_branch.strip(),
+                    clean_base_branch,
                     now,
                     now,
                 ),
             )
             task_id = int(cur.lastrowid)
+            initial_anchors: dict[str, str] = {}
+            if clean_base_sha:
+                conn.execute(
+                    """
+                    INSERT INTO anchors (task_id, key, value, set_by_role, updated_at)
+                    VALUES (?, 'base_sha', ?, ?, ?)
+                    """,
+                    (task_id, clean_base_sha, role, now),
+                )
+                initial_anchors["base_sha"] = clean_base_sha
+            if clean_head_sha:
+                conn.execute(
+                    """
+                    INSERT INTO anchors (task_id, key, value, set_by_role, updated_at)
+                    VALUES (?, 'head_sha', ?, ?, ?)
+                    """,
+                    (task_id, clean_head_sha, role, now),
+                )
+                initial_anchors["head_sha"] = clean_head_sha
+            anchor_note = ""
+            if clean_base_branch or clean_base_sha:
+                anchor_note = f", base={clean_base_branch or '(detached)'}@{clean_base_sha[:10] or '?'}"
             self._append_timeline_tx(
                 conn,
                 task_id,
                 role,
                 "created",
-                summary=f"Created task ({source}, state={state}, delivery={eff_delivery})",
-                payload={"source": source, "external_ref": ext_ref, "state": state},
+                head_sha=clean_head_sha or clean_base_sha,
+                summary=f"Created task ({source}, state={state}, delivery={eff_delivery}{anchor_note})",
+                payload={
+                    "source": source,
+                    "external_ref": ext_ref,
+                    "state": state,
+                    "base_branch": clean_base_branch,
+                    "base_sha": clean_base_sha,
+                },
                 created_at=now,
             )
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             res = self._row_to_task(row)
             res["created"] = True
+            if initial_anchors:
+                res["anchors"] = initial_anchors
             return res
 
         return self._run_write(_tx)
@@ -1584,6 +1709,9 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--labels", default="", help="Comma-separated labels")
     c.add_argument("--branch", default="")
     c.add_argument("--base-branch", default="")
+    c.add_argument("--base-sha", default="")
+    c.add_argument("--repo-dir", default=None)
+    c.add_argument("--no-git-anchor", action="store_true")
 
     # update
     u = sub.add_parser("update", help="Update task metadata/description")
@@ -1766,6 +1894,23 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "create":
             desc = read_text_arg(args.description, args.description_file) or ""
             labels = [x for x in args.labels.split(",") if x.strip()] if args.labels else []
+            eff_repo_dir = args.repo_dir or os.environ.get("TASK_REPO_DIR") or None
+            default_base = os.environ.get("TASK_DEFAULT_BASE_BRANCH", "")
+            # 仅对本地任务（或显式指定 --repo-dir/--base-sha/--base-branch）执行自动 Git 基线锚定
+            skip_git = args.no_git_anchor or (
+                args.source != "local"
+                and not args.repo_dir
+                and not args.base_branch
+                and not args.base_sha
+            )
+            res_base_branch, res_base_sha, res_head_sha = resolve_git_creation_anchors(
+                repo_dir=eff_repo_dir,
+                explicit_base_branch=args.base_branch,
+                default_base_branch=default_base if args.source == "local" else "",
+                explicit_base_sha=args.base_sha,
+                explicit_branch=args.branch,
+                no_git_anchor=skip_git,
+            )
             emit_json(
                 store.create_task(
                     title=args.title,
@@ -1777,7 +1922,9 @@ def main(argv: list[str] | None = None) -> int:
                     priority=args.priority,
                     labels=labels,
                     branch=args.branch,
-                    base_branch=args.base_branch,
+                    base_branch=res_base_branch,
+                    base_sha=res_base_sha,
+                    head_sha=res_head_sha,
                     role=role,
                 )
             )
