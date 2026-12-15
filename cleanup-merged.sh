@@ -112,6 +112,7 @@ gh_state() {
   REPO="$REPO" \
   REPO_SLUG="$REPO_SLUG" \
   STATE_ROOT="$STATE_ROOT" \
+  TASK_BACKEND="${TASK_BACKEND:-github}" \
   LABEL_PREFIX="$LABEL_PREFIX" \
   DRY_RUN="$DRY_RUN" \
   "$GH_STATE_BIN" "$@"

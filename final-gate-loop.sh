@@ -189,6 +189,7 @@ gh_state() {
   REPO="$REPO" \
   REPO_SLUG="$REPO_SLUG" \
   STATE_ROOT="$STATE_ROOT" \
+  TASK_BACKEND="${TASK_BACKEND:-github}" \
   LABEL_PREFIX="$LABEL_PREFIX" \
   TODO_ALIAS_LABELS="$TODO_ALIAS_LABELS" \
   DRY_RUN="$DRY_RUN" \
@@ -357,7 +358,8 @@ prepare_final_worktree() {
 
 # 只读检出远端 QA 证据分支最新快照，返回 <ev_wt>\t<ev_branch_sha>
 prepare_evidence_checkout() {
-  if is_local_task_backend; then
+  local task_id="${1:-}"
+  if ! task_uses_remote_git "$task_id"; then
     local local_ev_root="${STATE_ROOT}/evidence"
     if [[ -d "$local_ev_root" ]]; then
       printf '%s\tlocal\n' "$local_ev_root"
@@ -396,8 +398,9 @@ inspect_git_merge_state() {
   local base_branch="$1"
   local head_sha="$2"
   local do_fetch="${3:-0}"
+  local task_id="${4:-}"
   local base_ref="origin/${base_branch}"
-  if is_local_task_backend || ! "$GIT_BIN" -C "$REPO_ROOT" rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
+  if ! task_uses_remote_git "$task_id" || ! "$GIT_BIN" -C "$REPO_ROOT" rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
     base_ref="${base_branch}"
   fi
 
@@ -413,7 +416,7 @@ inspect_git_merge_state() {
 
   (
     "$FLOCK_BIN" -x 9
-    if [[ "$do_fetch" == "1" ]] && ! is_local_task_backend; then
+    if [[ "$do_fetch" == "1" ]] && task_uses_remote_git "$task_id"; then
       "$GIT_BIN" -C "$REPO_ROOT" fetch --prune origin "$base_branch" >/dev/null 2>&1 || true
     fi
 
@@ -1687,7 +1690,7 @@ while true; do
   # 3.1 本地确定性合并演练（git merge-tree）+ 冲突分诊（简单机械冲突就地消解，实质冲突才退回开发）
   resolved_from_sha="$(lookup_resolved_from_sha "$final_dir" "$head_sha")"
   resolved_conflict_note=""
-  merge_sim_json="$(inspect_git_merge_state "$base_branch" "$head_sha" 0)"
+  merge_sim_json="$(inspect_git_merge_state "$base_branch" "$head_sha" 0 "$pr_num")"
   mt_status="$("$JQ_BIN" -r '.status // "unknown"' <<<"$merge_sim_json")"
   mt_behind="$("$JQ_BIN" -r '.behind_count // 0' <<<"$merge_sim_json")"
   mt_ahead="$("$JQ_BIN" -r '.ahead_count // 0' <<<"$merge_sim_json")"
@@ -1718,7 +1721,7 @@ while true; do
         "$SLEEP_BIN" "$POLL_INTERVAL"
         continue
       fi
-      merge_sim_json="$(inspect_git_merge_state "$base_branch" "$head_sha" 0)"
+      merge_sim_json="$(inspect_git_merge_state "$base_branch" "$head_sha" 0 "$pr_num")"
       mt_status="$("$JQ_BIN" -r '.status // "unknown"' <<<"$merge_sim_json")"
       mt_behind="$("$JQ_BIN" -r '.behind_count // 0' <<<"$merge_sim_json")"
       mt_ahead="$("$JQ_BIN" -r '.ahead_count // 0' <<<"$merge_sim_json")"
@@ -1829,7 +1832,7 @@ EOF
   ev_web_url=""
   repo_web_base="${pr_url%/pull/*}"
 
-  if ev_out="$(prepare_evidence_checkout)" && [[ -n "$ev_out" ]]; then
+  if ev_out="$(prepare_evidence_checkout "$pr_num")" && [[ -n "$ev_out" ]]; then
     ev_wt="${ev_out%%$'\t'*}"
     ev_branch_sha="${ev_out#*$'\t'}"
     # 检索优先顺序：
@@ -2245,7 +2248,7 @@ EOF
     recheck_block=0
     recheck_conflict_md=""
     if [[ "$AUTO_MERGE" == "1" ]]; then
-      recheck_json="$(inspect_git_merge_state "$base_branch" "$head_sha" 1)"
+      recheck_json="$(inspect_git_merge_state "$base_branch" "$head_sha" 1 "$pr_num")"
       recheck_status="$("$JQ_BIN" -r '.status // "unknown"' <<<"$recheck_json")"
       if [[ "$recheck_status" == "conflict" ]]; then
         recheck_triage="$(triage_and_resolve_conflict "$pr_num" "$head_branch" "$base_branch" "$head_sha" "$final_dir" "$run_ts" "pre-merge")"

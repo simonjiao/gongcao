@@ -252,6 +252,22 @@ cmd_push() {
   done < <("$JQ_BIN" -c '.[]' <<<"$local_gh_tasks")
 }
 
+SYNC_INTERVAL="${SYNC_INTERVAL:-45}"
+
+cmd_loop() {
+  printf '[%s] 启动 sync-github 后台同步循环 (repo=%s, interval=%ss, DRY_RUN=%s)\n' \
+    "$(date '+%F %T')" "$REPO" "$SYNC_INTERVAL" "$DRY_RUN"
+  while true; do
+    if ! cmd_pull; then
+      printf '[%s] 警告：sync-github pull 失败，将在 %ss 后重试。\n' "$(date '+%F %T')" "$SYNC_INTERVAL" >&2
+    fi
+    if ! cmd_push; then
+      printf '[%s] 警告：sync-github push 失败，将在 %ss 后重试。\n' "$(date '+%F %T')" "$SYNC_INTERVAL" >&2
+    fi
+    sleep "$SYNC_INTERVAL"
+  done
+}
+
 action="${1:-sync}"
 shift || true
 
@@ -262,11 +278,14 @@ case "$action" in
     cmd_pull
     cmd_push
     ;;
+  loop|--loop)
+    cmd_loop
+    ;;
   -h|--help)
-    printf '用法: REPO=owner/repo %s [pull|push [task_id]|sync]\n' "$0" >&2
+    printf '用法: REPO=owner/repo %s [pull|push [task_id]|sync|loop]\n' "$0" >&2
     ;;
   *)
-    printf '错误：未知操作 %q（支持 pull|push|sync）\n' "$action" >&2
+    printf '错误：未知操作 %q（支持 pull|push|sync|loop）\n' "$action" >&2
     exit 2
     ;;
 esac

@@ -331,6 +331,7 @@ gh_state() {
   REPO="$REPO" \
   REPO_SLUG="$REPO_SLUG" \
   STATE_ROOT="$STATE_ROOT" \
+  TASK_BACKEND="${TASK_BACKEND:-github}" \
   LABEL_PREFIX="$LABEL_PREFIX" \
   TODO_ALIAS_LABELS="$TODO_ALIAS_LABELS" \
   DRY_RUN="$DRY_RUN" \
@@ -2698,7 +2699,7 @@ EOF
   project_rules_section="$(render_project_rules_section dev "$REPO_SLUG")"
   _task_cli_section="$(render_agent_task_cli_prompt dev "$number")"
   [[ -n "$_task_cli_section" ]] && project_rules_section+="${_task_cli_section}"
-  if is_local_task_backend && [[ ",${DEV_EXTRA_ADD_DIRS:-}," != *",${STATE_ROOT},"* ]]; then
+  if is_sqlite_task_backend && [[ ",${DEV_EXTRA_ADD_DIRS:-}," != *",${STATE_ROOT},"* ]]; then
     DEV_EXTRA_ADD_DIRS="${DEV_EXTRA_ADD_DIRS:+${DEV_EXTRA_ADD_DIRS},}${STATE_ROOT}"
   fi
   if (( picked_from_changes_requested == 1 )) && [[ -n "${owner_notes_section}${merge_conflict_section}${session_handoff_section}${rework_checklist_section}${e2e_regression_guard_section}${review_feedback_section}" ]]; then
@@ -3347,7 +3348,7 @@ EOF
             push_diag_file="${session_dir}/push-diag-${run_ts}.txt"
             push_conflicts_file="${session_dir}/push-conflicts-${run_ts}.txt"
             push_rc=0
-            if ! is_local_task_backend; then
+            if task_uses_remote_git "$number"; then
               push_branch_with_conflict_handling "$wt_dir" "$branch" "$session_dir" "$number" "$run_ts" "$push_diag_file" "$push_conflicts_file" || push_rc=$?
             fi
 

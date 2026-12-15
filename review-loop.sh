@@ -175,6 +175,7 @@ gh_state() {
   REPO="$REPO" \
   REPO_SLUG="$REPO_SLUG" \
   STATE_ROOT="$STATE_ROOT" \
+  TASK_BACKEND="${TASK_BACKEND:-github}" \
   LABEL_PREFIX="$LABEL_PREFIX" \
   DRY_RUN="$DRY_RUN" \
   "$GH_STATE_BIN" "$@"
@@ -1108,7 +1109,7 @@ EOF
   fi
 
   _review_base_ref="origin/${base_branch}"
-  if is_local_task_backend || ! "$GIT_BIN" -C "$review_wt" rev-parse --verify --quiet "${_review_base_ref}^{commit}" >/dev/null; then
+  if ! task_uses_remote_git "$pr_num" || ! "$GIT_BIN" -C "$review_wt" rev-parse --verify --quiet "${_review_base_ref}^{commit}" >/dev/null; then
     _review_base_ref="${base_branch}"
   fi
   review_diff_metrics_json="$(compute_diff_metrics "$GIT_BIN" "$JQ_BIN" "$review_wt" "$_review_base_ref" HEAD)"
@@ -1274,7 +1275,7 @@ EOF
   project_rules_section="$(render_project_rules_section review "$REPO_SLUG")"
   _task_cli_section="$(render_agent_task_cli_prompt review "${issue_num:-$pr_num}")"
   [[ -n "$_task_cli_section" ]] && project_rules_section+="${_task_cli_section}"
-  if is_local_task_backend && [[ ",${REVIEW_EXTRA_ADD_DIRS:-}," != *",${STATE_ROOT},"* ]]; then
+  if is_sqlite_task_backend && [[ ",${REVIEW_EXTRA_ADD_DIRS:-}," != *",${STATE_ROOT},"* ]]; then
     REVIEW_EXTRA_ADD_DIRS="${REVIEW_EXTRA_ADD_DIRS:+${REVIEW_EXTRA_ADD_DIRS},}${STATE_ROOT}"
   fi
   owner_notes_section=""

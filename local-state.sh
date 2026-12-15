@@ -8,6 +8,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_SOURCE[0]%/*}" || printf '.')" && pwd)"
 TASK_BIN="${SCRIPT_DIR}/task.sh"
+GH_REMOTE_BIN="${GH_REMOTE_BIN:-${SCRIPT_DIR}/gh-state.sh}"
 
 SEARCH_PATH="${PATH}:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
 resolve_bin() {
@@ -33,6 +34,7 @@ REPO_DIR="${REPO_DIR:-$(pwd)}"
 LABEL_PREFIX="${LABEL_PREFIX:-agy:}"
 TODO_ALIAS_LABELS="${TODO_ALIAS_LABELS:-ready-for-agent}"
 COMMENT_MARKER="${COMMENT_MARKER:-<!-- agy-status-comment -->}"
+TASK_BACKEND="${TASK_BACKEND:-local}"
 DRY_RUN="${DRY_RUN:-0}"
 
 if [[ -z "${STATE_ROOT:-}" ]]; then
@@ -61,6 +63,25 @@ run_task() {
   TASK_ARTIFACTS_DIR="${TASK_ARTIFACTS_DIR:-${STATE_ROOT}/artifacts}" \
   TASK_ROLE="host" \
     "$TASK_BIN" "$@"
+}
+
+run_gh_remote() {
+  GONGCAO_HOME="$GONGCAO_HOME" \
+  REPOS_ROOT="$REPOS_ROOT" \
+  REPO_DIR="$REPO_DIR" \
+  REPO="$REPO" \
+  LABEL_PREFIX="$LABEL_PREFIX" \
+  TODO_ALIAS_LABELS="$TODO_ALIAS_LABELS" \
+  DRY_RUN="$DRY_RUN" \
+    "$GH_REMOTE_BIN" "$@"
+}
+
+is_hybrid_github_task() {
+  local task_json="$1"
+  [[ "$TASK_BACKEND" == "hybrid" ]] || return 1
+  local dmode=""
+  dmode="$("$JQ_BIN" -r '.delivery_mode // ""' <<<"$task_json" 2>/dev/null || true)"
+  [[ "$dmode" == "github-pr" ]]
 }
 
 # 将单个 SQLite task JSON 渲染为 gh-state.sh 兼容的 issue JSON 对象
@@ -101,9 +122,14 @@ render_pr_json() {
   pr_body="$("$JQ_BIN" -r '.pr_body.value // ""' <<<"$anchors_json")"
   pr_ready="$("$JQ_BIN" -r '.pr_ready.value // ""' <<<"$anchors_json")"
   merged_sha="$("$JQ_BIN" -r '.merged_sha.value // ""' <<<"$anchors_json")"
+  local pr_url=""
+  pr_url="$("$JQ_BIN" -r '.pr_url.value // ""' <<<"$anchors_json")"
   head_sha=""
   if [[ -n "$branch" ]]; then
     head_sha="$("$GIT_BIN" -C "$REPO_DIR" rev-parse --verify "refs/heads/${branch}" 2>/dev/null || true)"
+    if [[ -z "$head_sha" ]]; then
+      head_sha="$("$GIT_BIN" -C "$REPO_DIR" rev-parse --verify "refs/remotes/origin/${branch}" 2>/dev/null || true)"
+    fi
   fi
   if [[ -z "$head_sha" ]]; then
     head_sha="$("$JQ_BIN" -r '.head_sha.value // ""' <<<"$anchors_json")"
@@ -120,6 +146,7 @@ render_pr_json() {
     --arg pr_title "$pr_title" \
     --arg pr_body "$pr_body" \
     --arg pr_ready "$pr_ready" \
+    --arg pr_url "$pr_url" \
     --arg head_sha "$head_sha" \
     --arg base_branch "$base_branch" \
     --arg merged_sha "$merged_sha" '
@@ -143,7 +170,7 @@ render_pr_json() {
           [{name: ($prefix + $t.state)}]
           + [($t.labels // [])[] | {name: .}]
         ),
-        url: ("local://task/" + ($t.id | tostring)),
+        url: (if $pr_url != "" then $pr_url else ("local://task/" + ($t.id | tostring)) end),
         updatedAt: $t.updated_at,
         mergeCommit: (if $merged_sha != "" then {oid: $merged_sha} else null end)
       }
@@ -318,19 +345,60 @@ cmd_ensure_pr() {
     return 0
   fi
 
+  local task_json="" anchors_json=""
+  task_json="$(run_task get "$issue_num")"
+  anchors_json="$(run_task anchor list "$issue_num" 2>/dev/null || printf '{}')"
+
   local pr_body=""
   if [[ -n "$body_file" && -f "$body_file" ]]; then
     pr_body="$("$CAT_BIN" "$body_file")"
   fi
   if [[ -z "$pr_body" ]]; then
-    pr_body="Automated local task delivery for #${issue_num}."
-  fi
-  if [[ "$pr_body" != *"Closes #${issue_num}"* ]]; then
-    pr_body="${pr_body}"$'\n\n'"Closes #${issue_num}"
+    pr_body="Automated task delivery for #${issue_num}."
   fi
 
   local head_sha=""
   head_sha="$("$GIT_BIN" -C "$REPO_DIR" rev-parse --verify "refs/heads/${head_branch}" 2>/dev/null || true)"
+  if [[ -z "$head_sha" ]]; then
+    head_sha="$("$GIT_BIN" -C "$REPO_DIR" rev-parse --verify "refs/remotes/origin/${head_branch}" 2>/dev/null || true)"
+  fi
+
+  local out_url="local://task/${issue_num}"
+  if is_hybrid_github_task "$task_json"; then
+    local gh_issue="" gh_body="" tmp_gh_body="" gh_pr_url="" gh_pr_num=""
+    gh_issue="$("$JQ_BIN" -r '.gh_issue_number.value // ""' <<<"$anchors_json")"
+    [[ -n "$gh_issue" ]] || gh_issue="$issue_num"
+    gh_body="$pr_body"
+    if [[ "$gh_issue" != "$issue_num" ]]; then
+      gh_body="${gh_body//Closes #${issue_num}/Closes #${gh_issue}}"
+    fi
+    if [[ "$gh_body" != *"Closes #${gh_issue}"* ]]; then
+      gh_body="${gh_body}"$'\n\n'"Closes #${gh_issue}"
+    fi
+    tmp_gh_body="$(mktemp)"
+    printf '%s\n' "$gh_body" > "$tmp_gh_body"
+    if gh_pr_url="$(run_gh_remote ensure-pr "$gh_issue" "$head_branch" "$base_branch" "$pr_title" "$tmp_gh_body")"; then
+      rm -f -- "$tmp_gh_body"
+      out_url="$gh_pr_url"
+      gh_pr_num="${gh_pr_url##*/}"
+      if [[ "$gh_pr_num" =~ ^[0-9]+$ ]]; then
+        run_task anchor set "$issue_num" pr_number "$gh_pr_num" >/dev/null
+      fi
+      [[ -n "$gh_pr_url" ]] && run_task anchor set "$issue_num" pr_url "$gh_pr_url" >/dev/null
+      run_gh_remote set-state issue "$gh_issue" in-review >/dev/null 2>&1 || true
+      run_task anchor set "$issue_num" "sync.gh_state" "in-review" >/dev/null
+    else
+      rm -f -- "$tmp_gh_body"
+      return 1
+    fi
+    if [[ "$pr_body" != *"Closes #${issue_num}"* ]]; then
+      pr_body="${pr_body}"$'\n\n'"Closes #${issue_num}"
+    fi
+  else
+    if [[ "$pr_body" != *"Closes #${issue_num}"* ]]; then
+      pr_body="${pr_body}"$'\n\n'"Closes #${issue_num}"
+    fi
+  fi
 
   run_task update "$issue_num" --branch "$head_branch" --base-branch "$base_branch" >/dev/null
   run_task anchor set "$issue_num" pr_title "$pr_title" >/dev/null
@@ -338,8 +406,8 @@ cmd_ensure_pr() {
   if [[ -n "$head_sha" ]]; then
     run_task anchor set "$issue_num" head_sha "$head_sha" >/dev/null
   fi
-  run_task set-state "$issue_num" in-review --reason "local-pr-ensured" --head-sha "$head_sha" >/dev/null
-  printf 'local://task/%s\n' "$issue_num"
+  run_task set-state "$issue_num" in-review --reason "pr-ensured" --head-sha "$head_sha" >/dev/null
+  printf '%s\n' "$out_url"
 }
 
 cmd_update_pr() {
@@ -351,8 +419,30 @@ cmd_update_pr() {
     return 0
   fi
   run_task anchor set "$pr_num" pr_title "$pr_title" >/dev/null
+  local body_content=""
   if [[ -n "$body_file" && -f "$body_file" ]]; then
-    run_task anchor set "$pr_num" pr_body "$("$CAT_BIN" "$body_file")" >/dev/null
+    body_content="$("$CAT_BIN" "$body_file")"
+    run_task anchor set "$pr_num" pr_body "$body_content" >/dev/null
+  fi
+
+  local task_json="" anchors_json="" gh_pr_num="" gh_issue=""
+  task_json="$(run_task get "$pr_num")"
+  if is_hybrid_github_task "$task_json"; then
+    anchors_json="$(run_task anchor list "$pr_num" 2>/dev/null || printf '{}')"
+    gh_pr_num="$("$JQ_BIN" -r '.pr_number.value // ""' <<<"$anchors_json")"
+    gh_issue="$("$JQ_BIN" -r '.gh_issue_number.value // ""' <<<"$anchors_json")"
+    if [[ -n "$gh_pr_num" ]]; then
+      if [[ -n "$body_content" ]]; then
+        local tmp_gh_body="" gh_body="$body_content"
+        [[ -n "$gh_issue" && "$gh_issue" != "$pr_num" ]] && gh_body="${gh_body//Closes #${pr_num}/Closes #${gh_issue}}"
+        tmp_gh_body="$(mktemp)"
+        printf '%s\n' "$gh_body" > "$tmp_gh_body"
+        run_gh_remote update-pr "$gh_pr_num" "$pr_title" "$tmp_gh_body" || true
+        rm -f -- "$tmp_gh_body"
+      else
+        run_gh_remote update-pr "$gh_pr_num" "$pr_title" || true
+      fi
+    fi
   fi
 }
 
@@ -377,6 +467,19 @@ cmd_set_state() {
     return 0
   fi
   run_task set-state "$num" "$state" --reason "set-state(${kind})" >/dev/null
+  local task_json="" anchors_json="" gh_num="" gh_pr_num=""
+  task_json="$(run_task get "$num")"
+  if is_hybrid_github_task "$task_json"; then
+    anchors_json="$(run_task anchor list "$num" 2>/dev/null || printf '{}')"
+    gh_num="$("$JQ_BIN" -r '.gh_issue_number.value // ""' <<<"$anchors_json")"
+    gh_pr_num="$("$JQ_BIN" -r '.pr_number.value // ""' <<<"$anchors_json")"
+    if [[ "$kind" == "pr" && -n "$gh_pr_num" ]]; then
+      run_gh_remote set-state pr "$gh_pr_num" "$state" || true
+    elif [[ "$kind" == "issue" && -n "$gh_num" ]]; then
+      run_gh_remote set-state issue "$gh_num" "$state" || true
+    fi
+    run_task anchor set "$num" "sync.gh_state" "$state" >/dev/null
+  fi
 }
 
 cmd_comment() {
@@ -399,6 +502,25 @@ cmd_comment() {
     return 0
   fi
   printf '%s' "$body" | run_task comment set "$kind" "$num" --marker "$marker" --body-file - >/dev/null
+
+  local task_json="" anchors_json="" target_num=""
+  task_json="$(run_task get "$num")"
+  if is_hybrid_github_task "$task_json"; then
+    anchors_json="$(run_task anchor list "$num" 2>/dev/null || printf '{}')"
+    if [[ "$kind" == "pr" ]]; then
+      target_num="$("$JQ_BIN" -r '.pr_number.value // ""' <<<"$anchors_json")"
+    else
+      target_num="$("$JQ_BIN" -r '.gh_issue_number.value // ""' <<<"$anchors_json")"
+    fi
+    if [[ -n "$target_num" ]]; then
+      if printf '%s' "$body" | run_gh_remote comment "$kind" "$target_num" - "$marker" >/dev/null 2>&1; then
+        local mhash="" cdigest=""
+        mhash="$(printf '%s' "$marker" | "$SHA256SUM_BIN")"
+        cdigest="$(printf '%s' "$body" | "$SHA256SUM_BIN")"
+        run_task anchor set "$num" "sync.comment_${kind}_${mhash:0:12}" "${cdigest:0:16}" >/dev/null
+      fi
+    fi
+  fi
 }
 
 cmd_get_comment() {
@@ -409,10 +531,11 @@ cmd_get_comment() {
 }
 
 cmd_get_comments_list() {
-  local num="${1:?需要 <number>}"
-  local decs_json=""
+  local kind="$1"
+  local num="${2:?需要 <number>}"
+  local decs_json="" local_comments="[]"
   decs_json="$(run_task decisions "$num" 2>/dev/null || printf '[]')"
-  "$JQ_BIN" -c '
+  local_comments="$("$JQ_BIN" -c '
     [
       .[]
       | . as $d
@@ -434,7 +557,26 @@ cmd_get_comments_list() {
           body: $rendered_body
         }
     ]
-  ' <<<"$decs_json"
+  ' <<<"$decs_json")"
+
+  local task_json="" anchors_json="" gh_target="" gh_comments="[]"
+  task_json="$(run_task get "$num" 2>/dev/null || printf '{}')"
+  if is_hybrid_github_task "$task_json"; then
+    anchors_json="$(run_task anchor list "$num" 2>/dev/null || printf '{}')"
+    if [[ "$kind" == "pr" ]]; then
+      gh_target="$("$JQ_BIN" -r '.pr_number.value // ""' <<<"$anchors_json")"
+      [[ -n "$gh_target" ]] && gh_comments="$(run_gh_remote get-pr-comments "$gh_target" 2>/dev/null || printf '[]')"
+    else
+      gh_target="$("$JQ_BIN" -r '.gh_issue_number.value // ""' <<<"$anchors_json")"
+      [[ -n "$gh_target" ]] && gh_comments="$(run_gh_remote get-issue-comments "$gh_target" 2>/dev/null || printf '[]')"
+    fi
+    if "$JQ_BIN" -e 'type == "array" and length > 0' >/dev/null 2>&1 <<<"$gh_comments"; then
+      "$JQ_BIN" -cn --argjson loc "$local_comments" --argjson rem "$gh_comments" \
+        '($loc + $rem) | unique_by([.author, .created_at, .body]) | sort_by(.created_at // "")'
+      return 0
+    fi
+  fi
+  printf '%s\n' "$local_comments"
 }
 
 cmd_mark_pr_ready() {
@@ -443,6 +585,13 @@ cmd_mark_pr_ready() {
     return 0
   fi
   run_task anchor set "$num" pr_ready "true" >/dev/null
+  local task_json="" anchors_json="" gh_pr_num=""
+  task_json="$(run_task get "$num")"
+  if is_hybrid_github_task "$task_json"; then
+    anchors_json="$(run_task anchor list "$num" 2>/dev/null || printf '{}')"
+    gh_pr_num="$("$JQ_BIN" -r '.pr_number.value // ""' <<<"$anchors_json")"
+    [[ -n "$gh_pr_num" ]] && run_gh_remote mark-pr-ready "$gh_pr_num"
+  fi
 }
 
 cmd_merge_pr() {
@@ -460,6 +609,24 @@ cmd_merge_pr() {
   branch="$("$JQ_BIN" -r '.branch // ""' <<<"$task_json")"
   base_branch="$("$JQ_BIN" -r '.base_branch // "main"' <<<"$task_json")"
   delivery_mode="$("$JQ_BIN" -r '.delivery_mode // "local-branch"' <<<"$task_json")"
+
+  if is_hybrid_github_task "$task_json"; then
+    local anchors_json="" gh_pr_num="" gh_issue=""
+    anchors_json="$(run_task anchor list "$num" 2>/dev/null || printf '{}')"
+    gh_pr_num="$("$JQ_BIN" -r '.pr_number.value // ""' <<<"$anchors_json")"
+    gh_issue="$("$JQ_BIN" -r '.gh_issue_number.value // ""' <<<"$anchors_json")"
+    [[ -n "$gh_pr_num" ]] || {
+      printf '错误：hybrid github-pr 任务 #%s 缺少 pr_number 锚点，无法合并 GitHub PR。\n' "$num" >&2
+      return 1
+    }
+    run_gh_remote merge-pr "$gh_pr_num" "$method" "$expected_sha"
+    local done_sha="${expected_sha:-$("$JQ_BIN" -r '.head_sha.value // ""' <<<"$anchors_json")}"
+    [[ -n "$done_sha" ]] && run_task anchor set "$num" merged_sha "$done_sha" >/dev/null
+    run_task anchor set "$num" "sync.gh_state" "done" >/dev/null
+    run_task set-state "$num" done --reason "merged(github-pr:${method})" --head-sha "$done_sha" --release-claim >/dev/null
+    [[ -n "$gh_issue" ]] && run_gh_remote set-state issue "$gh_issue" done >/dev/null 2>&1 || true
+    return 0
+  fi
 
   [[ -n "$branch" ]] || {
     printf '错误：任务 #%s 未关联分支，无法执行本地合入。\n' "$num" >&2
@@ -555,6 +722,14 @@ cmd_merge_pr() {
 }
 
 cmd_get_repo_merge_settings() {
+  if [[ "$TASK_BACKEND" == "hybrid" && -n "$REPO" ]]; then
+    local remote_settings=""
+    if remote_settings="$(run_gh_remote get-repo-merge-settings 2>/dev/null)" \
+      && "$JQ_BIN" -e 'type == "object"' >/dev/null 2>&1 <<<"$remote_settings"; then
+      printf '%s\n' "$remote_settings"
+      return 0
+    fi
+  fi
   printf '{"allow_merge_commit":true,"allow_squash_merge":true,"allow_rebase_merge":true}\n'
 }
 
@@ -562,7 +737,12 @@ cmd="${1:-}"
 shift || true
 
 case "$cmd" in
-  init-labels) cmd_init_labels "$@" ;;
+  init-labels)
+    cmd_init_labels "$@"
+    if [[ "$TASK_BACKEND" == "hybrid" && -n "$REPO" ]]; then
+      run_gh_remote init-labels >/dev/null 2>&1 || true
+    fi
+    ;;
   list-issues) cmd_list_issues "$@" ;;
   get-issue) cmd_get_issue "$@" ;;
   close-issue) cmd_close_issue "$@" ;;
@@ -577,13 +757,17 @@ case "$cmd" in
   set-state) cmd_set_state "$@" ;;
   comment) cmd_comment "$@" ;;
   get-comment) cmd_get_comment "$@" ;;
-  get-pr-comments|get-issue-comments) cmd_get_comments_list "$@" ;;
+  get-pr-comments) cmd_get_comments_list pr "$@" ;;
+  get-issue-comments) cmd_get_comments_list issue "$@" ;;
   mark-pr-ready) cmd_mark_pr_ready "$@" ;;
   merge-pr) cmd_merge_pr "$@" ;;
   get-repo-merge-settings) cmd_get_repo_merge_settings "$@" ;;
   clone-repo)
-    printf '提示：local-state.sh 不执行远端 clone-repo，请直接使用本地 REPO_DIR。\n' >&2
-    exit 0
+    if [[ "$TASK_BACKEND" == "hybrid" && -n "$REPO" ]]; then
+      run_gh_remote clone-repo "$@"
+    else
+      printf '提示：local-state.sh 不执行远端 clone-repo，请直接使用本地 REPO_DIR。\n' >&2
+    fi
     ;;
   *)
     printf '错误：local-state.sh 未知子命令 %q\n' "$cmd" >&2

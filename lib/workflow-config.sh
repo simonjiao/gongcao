@@ -205,9 +205,9 @@ load_project_workflow_config() {
 
   _gongcao_set_if_unlocked TASK_BACKEND "github"
   case "${TASK_BACKEND}" in
-    github|local) ;;
+    github|local|hybrid) ;;
     *)
-      printf '错误：TASK_BACKEND=%q 无效（支持 github|local）。\n' "$TASK_BACKEND" >&2
+      printf '错误：TASK_BACKEND=%q 无效（支持 github|local|hybrid）。\n' "$TASK_BACKEND" >&2
       return 2
       ;;
   esac
@@ -222,8 +222,39 @@ is_local_task_backend() {
   [[ "${TASK_BACKEND:-github}" == "local" ]]
 }
 
+is_hybrid_task_backend() {
+  [[ "${TASK_BACKEND:-github}" == "hybrid" ]]
+}
+
+is_sqlite_task_backend() {
+  [[ "${TASK_BACKEND:-github}" == "local" || "${TASK_BACKEND:-github}" == "hybrid" ]]
+}
+
+# 按单任务维度动态判断是否需要走远端 Git / GitHub PR / 远端证据分支：
+#   - TASK_BACKEND=github -> 一律走远端 (return 0)
+#   - TASK_BACKEND=local  -> 一律走本地 (return 1)
+#   - TASK_BACKEND=hybrid -> 读取该任务在 SQLite 中的 delivery_mode：github-pr 走远端 (0)，local-* 走本地 (1)
+task_uses_remote_git() {
+  local task_id="${1:-}"
+  case "${TASK_BACKEND:-github}" in
+    github) return 0 ;;
+    local) return 1 ;;
+    hybrid)
+      [[ -n "$task_id" && "$task_id" =~ ^[0-9]+$ ]] || return 1
+      local task_cli="${SCRIPT_DIR}/task.sh"
+      [[ -x "$task_cli" ]] || return 1
+      local dmode=""
+      dmode="$(GONGCAO_HOME="${GONGCAO_HOME:-${HOME}/.gongcao}" STATE_ROOT="${STATE_ROOT:-}" TASK_ROLE="host" \
+        "$task_cli" get "$task_id" 2>/dev/null | "${JQ_BIN:-jq}" -r '.delivery_mode // "local-branch"' 2>/dev/null || printf 'local-branch')"
+      [[ "$dmode" == "github-pr" ]]
+      return $?
+      ;;
+    *) return 0 ;;
+  esac
+}
+
 resolve_state_backend() {
-  if is_local_task_backend; then
+  if is_sqlite_task_backend; then
     GH_STATE_BIN="${SCRIPT_DIR}/local-state.sh"
   else
     GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
@@ -235,7 +266,7 @@ render_agent_task_cli_prompt() {
   local stage="$1"
   local task_id="$2"
   [[ -n "$task_id" ]] || return 0
-  if ! is_local_task_backend && [[ "${TASK_PROMPT_CLI:-0}" != "1" ]]; then
+  if ! is_sqlite_task_backend && [[ "${TASK_PROMPT_CLI:-0}" != "1" ]]; then
     return 0
   fi
   local task_cli="${SCRIPT_DIR}/task.sh"

@@ -401,6 +401,7 @@ run_fg_until_state() {
     pid=$!
     for _ in $(seq 1 $((max_wait * 2))); do
       if [[ "$(cat "$fixture/fg-mock/pr-state")" == "$want_state" ]]; then
+        sleep 0.5
         break
       fi
       sleep 0.5

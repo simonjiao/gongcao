@@ -56,7 +56,8 @@ if [[ -z "$REPO_ARG" || "$REPO_ARG" == "-h" || "$REPO_ARG" == "--help" ]]; then
   BASE_BRANCH        可选基准分支
   WORKFLOW_PRESET    工作流预设: full-delivery | standard | human-eval | fast-track | pr-gate | custom（可由 projects/<slug>/workflow.env 声明）
   WORKFLOW_STAGES    可选显式启用的阶段列表，逗号分隔（如 dev,review,e2e,final-gate,monitor）
-  TASK_BACKEND       任务状态后端: github (默认) | local（纯本地 SQLite WAL 任务队列，零 GitHub 依赖）
+  TASK_BACKEND       任务状态后端: github (默认) | local（纯本地 SQLite WAL） | hybrid（本地 + GitHub 同队列混跑，按任务 delivery_mode 自动分流）
+  SYNC_INTERVAL      hybrid 模式下 sync-github 后台同步间隔秒数，默认 45
   TASK_PROMPT_CLI    1=即使在 github 后端也向 Agent prompt 注入 task.sh 统一读写说明
   DEV_GATE_MODE      Dev 宿主机交接门禁模式: airdb-lite | hook | none（默认按项目自动检测）
   DEV_CONCURRENCY    Dev 并发 worker 数量，默认 2（设为 1 可退回单 worker；设为 2+ 在 dev 窗口自动分屏启动多个并行 worker）
@@ -217,7 +218,7 @@ case "$ACTION" in
     # 拼装共享环境前缀
     env_prefix="REPO=$(printf '%q' "$REPO_ARG") GONGCAO_HOME=$(printf '%q' "$GONGCAO_HOME") DRY_RUN=$(printf '%q' "$DRY_RUN") POLL_INTERVAL=$(printf '%q' "$POLL_INTERVAL") AGENT_ENGINE=$(printf '%q' "$agent_engine") WORKFLOW_PRESET=$(printf '%q' "$WORKFLOW_PRESET") WORKFLOW_STAGES=$(printf '%q' "$WORKFLOW_STAGES")"
     [[ -n "$BASE_BRANCH" ]] && env_prefix+=" BASE_BRANCH=$(printf '%q' "$BASE_BRANCH")"
-    for name in CODEX_REVIEW_HOME AGY_HOME AGY_REVIEW_HOME AGY_MODEL AGY_EFFORT AGY_DEV_MODEL AGY_REVIEW_MODEL AGY_E2E_MODEL AGY_FINAL_GATE_MODEL AGY_RELEASE_MODEL AGY_EVAL_MODEL AGY_FALLBACK_MODEL AUTO_EVALUATE_ON_MERGE AUTO_EVALUATE_MODE TODO_ALIAS_LABELS DEV_GATE_MODE DEV_GATE_CMD DEV_GATE_CLEANUP_CMD WORKTREE_SETUP_CMD DEV_EXTRA_ADD_DIRS REVIEW_EXTRA_ADD_DIRS DIFF_QA_GLOBS DIFF_TEST_GLOBS DIFF_DOCS_GLOBS ALLOW_SKIP_E2E PROJECT_RULES_DIR TASK_BACKEND TASK_PROMPT_CLI TASK_DB TASK_ARTIFACTS_DIR; do
+    for name in CODEX_REVIEW_HOME AGY_HOME AGY_REVIEW_HOME AGY_MODEL AGY_EFFORT AGY_DEV_MODEL AGY_REVIEW_MODEL AGY_E2E_MODEL AGY_FINAL_GATE_MODEL AGY_RELEASE_MODEL AGY_EVAL_MODEL AGY_FALLBACK_MODEL AUTO_EVALUATE_ON_MERGE AUTO_EVALUATE_MODE TODO_ALIAS_LABELS DEV_GATE_MODE DEV_GATE_CMD DEV_GATE_CLEANUP_CMD WORKTREE_SETUP_CMD DEV_EXTRA_ADD_DIRS REVIEW_EXTRA_ADD_DIRS DIFF_QA_GLOBS DIFF_TEST_GLOBS DIFF_DOCS_GLOBS ALLOW_SKIP_E2E PROJECT_RULES_DIR TASK_BACKEND SYNC_INTERVAL TASK_PROMPT_CLI TASK_DB TASK_ARTIFACTS_DIR; do
       if [[ -n "${!name:-}" ]]; then
         env_prefix+=" ${name}=$(printf '%q' "${!name}")"
       fi
@@ -309,6 +310,13 @@ case "$ACTION" in
       _open_tmux_window "monitor" "$(printf '%q' "$TAIL_BIN") -n 40 -F $(printf '%q' "$ACTIVITY_LOG")"
       "$TMUX_BIN" split-window -v -t "${SESSION_NAME}:monitor" \
         "${env_prefix} $(printf '%q' "${SCRIPT_DIR}/cleanup-merged.sh")"
+      if [[ "${TASK_BACKEND:-github}" == "hybrid" ]]; then
+        "$TMUX_BIN" split-window -v -t "${SESSION_NAME}:monitor" \
+          "${env_prefix} $(printf '%q' "${SCRIPT_DIR}/sync-github.sh") loop"
+        "$TMUX_BIN" select-layout -t "${SESSION_NAME}:monitor" even-vertical
+      fi
+    elif [[ "${TASK_BACKEND:-github}" == "hybrid" ]]; then
+      _open_tmux_window "sync" "${env_prefix} $(printf '%q' "${SCRIPT_DIR}/sync-github.sh") loop"
     fi
 
     if (( _session_started == 0 )); then

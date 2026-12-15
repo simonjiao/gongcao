@@ -203,6 +203,7 @@ gh_state() {
   REPO="$REPO" \
   REPO_SLUG="$REPO_SLUG" \
   STATE_ROOT="$STATE_ROOT" \
+  TASK_BACKEND="${TASK_BACKEND:-github}" \
   LABEL_PREFIX="$LABEL_PREFIX" \
   DRY_RUN="$DRY_RUN" \
   "$GH_STATE_BIN" "$@"
@@ -561,7 +562,11 @@ publish_e2e_evidence() {
 
   local ev_wt="${WORKTREE_ROOT}/evidence-branch"
   local dest_dir=""
-  if is_local_task_backend; then
+  local use_remote_ev=0
+  if task_uses_remote_git "${issue_num:-$pr_num}"; then
+    use_remote_ev=1
+  fi
+  if (( use_remote_ev == 0 )); then
     dest_dir="${STATE_ROOT}/evidence/${rel_dir}"
   else
     (
@@ -661,25 +666,26 @@ publish_e2e_evidence() {
     }' > "${dest_dir}/manifest.json"
   printf 'manifest.json\n' >> "$archived_list_file"
 
-  if is_local_task_backend; then
-    if [[ -x "${SCRIPT_DIR}/task.sh" ]]; then
-      local _tid="${issue_num:-$pr_num}"
-      local _af_line=""
-      while IFS= read -r _af_line; do
-        [[ "$_af_line" == artifacts/* && -f "${dest_dir}/${_af_line}" ]] || continue
-        GONGCAO_HOME="$GONGCAO_HOME" STATE_ROOT="$STATE_ROOT" TASK_ROLE="host" \
-          "${SCRIPT_DIR}/task.sh" artifact add "$_tid" "${dest_dir}/${_af_line}" \
-          --stage e2e --head-sha "$head_sha" >/dev/null 2>&1 || true
-      done < "$archived_list_file"
+  if is_sqlite_task_backend && [[ -x "${SCRIPT_DIR}/task.sh" ]]; then
+    local _tid="${issue_num:-$pr_num}"
+    local _af_line=""
+    while IFS= read -r _af_line; do
+      [[ "$_af_line" == artifacts/* && -f "${dest_dir}/${_af_line}" ]] || continue
       GONGCAO_HOME="$GONGCAO_HOME" STATE_ROOT="$STATE_ROOT" TASK_ROLE="host" \
-        "${SCRIPT_DIR}/task.sh" gallery "$_tid" >/dev/null 2>&1 || true
+        "${SCRIPT_DIR}/task.sh" artifact add "$_tid" "${dest_dir}/${_af_line}" \
+        --stage e2e --head-sha "$head_sha" >/dev/null 2>&1 || true
+    done < "$archived_list_file"
+    GONGCAO_HOME="$GONGCAO_HOME" STATE_ROOT="$STATE_ROOT" TASK_ROLE="host" \
+      "${SCRIPT_DIR}/task.sh" gallery "$_tid" >/dev/null 2>&1 || true
+    GONGCAO_HOME="$GONGCAO_HOME" STATE_ROOT="$STATE_ROOT" TASK_ROLE="host" \
+      "${SCRIPT_DIR}/task.sh" anchor set "$_tid" e2e_evidence_dir "$dest_dir" >/dev/null 2>&1 || true
+    if [[ "$verdict" == "pass" ]]; then
       GONGCAO_HOME="$GONGCAO_HOME" STATE_ROOT="$STATE_ROOT" TASK_ROLE="host" \
-        "${SCRIPT_DIR}/task.sh" anchor set "$_tid" e2e_evidence_dir "$dest_dir" >/dev/null 2>&1 || true
-      if [[ "$verdict" == "pass" ]]; then
-        GONGCAO_HOME="$GONGCAO_HOME" STATE_ROOT="$STATE_ROOT" TASK_ROLE="host" \
-          "${SCRIPT_DIR}/task.sh" anchor set "$_tid" e2e_passed_sha "$head_sha" >/dev/null 2>&1 || true
-      fi
+        "${SCRIPT_DIR}/task.sh" anchor set "$_tid" e2e_passed_sha "$head_sha" >/dev/null 2>&1 || true
     fi
+  fi
+
+  if (( use_remote_ev == 0 )); then
     printf '已归档本地 QA 证据: %s\n' "$dest_dir" >&2
     printf 'local\t%s\n' "$rel_dir"
     return 0
@@ -1949,7 +1955,7 @@ EOF
     pr_diff_stat="(纯验收固定基线提交，无 PR 增量改动)"
   else
     _e2e_base_ref="origin/${base_branch}"
-    if is_local_task_backend || ! "$GIT_BIN" -C "$e2e_wt" rev-parse --verify --quiet "${_e2e_base_ref}^{commit}" >/dev/null; then
+    if ! task_uses_remote_git "${issue_num:-$pr_num}" || ! "$GIT_BIN" -C "$e2e_wt" rev-parse --verify --quiet "${_e2e_base_ref}^{commit}" >/dev/null; then
       _e2e_base_ref="${base_branch}"
     fi
     pr_diff_stat="$("$GIT_BIN" -C "$e2e_wt" diff --stat "${_e2e_base_ref}...HEAD" 2>/dev/null || true)"

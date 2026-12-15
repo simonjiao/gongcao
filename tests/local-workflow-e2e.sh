@@ -275,4 +275,173 @@ run_sync push >/dev/null
 second_push_count="$(wc -l < "$fixture/sync-mock/push-calls" | tr -d ' ')"
 assert_eq "$first_push_count" "$second_push_count" "second push must be idempotent no-op"
 
-printf 'local workflow E2E + sync-github adapter tests passed\n'
+# ==============================================================================
+# PART 3: TASK_BACKEND=hybrid 同队列混跑（同一流水线同时自动分流 local-merge 与 github-pr！）
+# ==============================================================================
+mkdir -p "$fixture/hyb-bare.git" "$fixture/hyb-repo" "$fixture/hyb-mock" "$fixture/hyb-home/codex-review"
+git init --bare -q "$fixture/hyb-bare.git"
+git init -q "$fixture/hyb-repo"
+git -C "$fixture/hyb-repo" config user.email "hyb@example.invalid"
+git -C "$fixture/hyb-repo" config user.name "Hybrid Tester"
+git -C "$fixture/hyb-repo" remote add origin "$fixture/hyb-bare.git"
+printf 'base\n' > "$fixture/hyb-repo/app.py"
+git -C "$fixture/hyb-repo" add app.py
+git -C "$fixture/hyb-repo" commit -q -m "init"
+git -C "$fixture/hyb-repo" branch -M main
+git -C "$fixture/hyb-repo" push -q -u origin main
+
+# 准备本地任务分支（不推 origin）与 GitHub 任务分支（推 origin）
+git -C "$fixture/hyb-repo" checkout -q -b feat/local-only
+printf 'local-change\n' >> "$fixture/hyb-repo/app.py"
+git -C "$fixture/hyb-repo" add app.py
+git -C "$fixture/hyb-repo" commit -q -m "feat: local only task"
+HYB_LOCAL_SHA="$(git -C "$fixture/hyb-repo" rev-parse HEAD)"
+
+git -C "$fixture/hyb-repo" checkout -q main
+git -C "$fixture/hyb-repo" checkout -q -b feat/gh-remote
+printf 'remote-change\n' > "$fixture/hyb-repo/remote.py"
+git -C "$fixture/hyb-repo" add remote.py
+git -C "$fixture/hyb-repo" commit -q -m "feat: remote github task"
+git -C "$fixture/hyb-repo" push -q -u origin feat/gh-remote
+HYB_GH_SHA="$(git -C "$fixture/hyb-repo" rev-parse HEAD)"
+git -C "$fixture/hyb-repo" checkout -q main
+
+cat > "$fixture/hyb-mock/gh-state.sh" <<'EOF'
+#!/usr/bin/bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$HYB_MOCK_DIR/remote-calls"
+case "$*" in
+  'ensure-pr 77 '*)
+    body_f="${6:-}"
+    [[ -n "$body_f" && -f "$body_f" ]] && cp "$body_f" "$HYB_MOCK_DIR/pr-77-body.md"
+    printf 'https://github.com/acme/hybrid-demo/pull/88\n'
+    ;;
+  'comment pr 88 - <!-- codex-e2e-comment -->')
+    cat > "$HYB_MOCK_DIR/pr-88-e2e-comment.md"
+    ;;
+  'comment '*)
+    cat >/dev/null
+    ;;
+  'get-pr-comments '*|'get-issue-comments '*)
+    printf '[]\n'
+    ;;
+  'get-repo-merge-settings')
+    printf '{"allow_merge_commit":true,"allow_squash_merge":true,"allow_rebase_merge":true}\n'
+    ;;
+  'init-labels'|'set-state '*|'update-pr '*|'mark-pr-ready '*|'merge-pr '*)
+    ;;
+  *)
+    printf 'unexpected hyb gh-state call: %s\n' "$*" >&2
+    exit 99
+    ;;
+esac
+EOF
+chmod +x "$fixture/hyb-mock/gh-state.sh"
+
+HYB_STATE="$fixture/hyb-home/state/acme__hybrid-demo"
+hyb_env() {
+  GONGCAO_HOME="$fixture/hyb-home" \
+  REPO="acme/hybrid-demo" \
+  REPO_SLUG="acme__hybrid-demo" \
+  REPO_DIR="$fixture/hyb-repo" \
+  STATE_ROOT="$HYB_STATE" \
+  TASK_BACKEND="hybrid" \
+  WORKFLOW_PRESET="standard" \
+  REQUIRE_OWNER_MERGE_APPROVAL="0" \
+  E2E_INLINE_IMAGE_PREVIEWS="1" \
+  GH_REMOTE_BIN="$fixture/hyb-mock/gh-state.sh" \
+  HYB_MOCK_DIR="$fixture/hyb-mock" \
+  INIT_LABELS="0" \
+  POLL_INTERVAL="1" \
+  PATH="$fixture/bin:$PATH" \
+  MOCK_DIR="$fixture/mock" \
+  REVIEW_ENGINE="codex" E2E_ENGINE="codex" FINAL_GATE_ENGINE="codex" \
+  CODEX_E2E_BYPASS_APPROVALS="0" AUTO_MERGE="1" REQUIRE_CI_PASS="0" \
+  CREATE_FOLLOWUP_ISSUES="0" AUTO_QUEUE_NEXT_ISSUES="0" \
+    "$@"
+}
+
+# 创建混合队列中的两个任务：Task #1 (local-merge) 和 Task #2 (github-pr, 映射 GitHub Issue #77)
+t_loc_id="$(jq -r '.id' <<<"$(hyb_env "$repo_dir/task.sh" create --title "本地任务 A" --delivery-mode local-merge)")"
+t_gh_id="$(jq -r '.id' <<<"$(hyb_env "$repo_dir/task.sh" create --title "远端任务 B" --source github --external-ref "github:acme/hybrid-demo#77" --delivery-mode github-pr)")"
+hyb_env "$repo_dir/task.sh" anchor set "$t_gh_id" gh_issue_number "77" >/dev/null
+
+# 两个任务均调用同一个 local-state.sh ensure-pr：
+#   - Task #1 不触碰远端 mock；
+#   - Task #2 自动调用远端 ensure-pr 77 并把 Closes #2 改写为 Closes #77！
+printf 'Summary A\n\nCloses #%s\n' "$t_loc_id" > "$fixture/hyb-body-a.md"
+printf 'Summary B\n\nCloses #%s\n' "$t_gh_id" > "$fixture/hyb-body-b.md"
+url_a="$(hyb_env "$repo_dir/local-state.sh" ensure-pr "$t_loc_id" "feat/local-only" "main" "feat: local A" "$fixture/hyb-body-a.md")"
+url_b="$(hyb_env "$repo_dir/local-state.sh" ensure-pr "$t_gh_id" "feat/gh-remote" "main" "feat: remote B" "$fixture/hyb-body-b.md")"
+assert_eq "local://task/${t_loc_id}" "$url_a" "hybrid local task stays local://"
+assert_eq "https://github.com/acme/hybrid-demo/pull/88" "$url_b" "hybrid github task returns real PR url"
+assert_contains "$(cat "$fixture/hyb-mock/pr-77-body.md")" "Closes #77" "hybrid rewrites local task id to real GitHub issue #77"
+assert_eq "88" "$(hyb_env "$repo_dir/task.sh" anchor get "$t_gh_id" pr_number)" "pr_number anchor stored"
+
+# 直接写入两个任务的评审签核评论并切至 approved，让同一个 e2e-loop.sh 进程连续处理本地与远端两个任务！
+for pair in "${t_loc_id}:${HYB_LOCAL_SHA}" "${t_gh_id}:${HYB_GH_SHA}"; do
+  _id="${pair%%:*}"
+  _sha="${pair#*:}"
+  printf '<!-- codex-review-comment -->\n<!-- codex-review-meta:{"head_sha":"%s","verdict":"approve","e2e_decision":"run_e2e","e2e_checks":["输出 Before/After 对比图"],"e2e_plan":[{"id":"S1","scenario":"输出 Before/After 对比图","capability_basis":"cli","entrypoint":"app.py","preflight_hint":"python3","preserve_first_run":false}]} -->\n' "$_sha" \
+    | hyb_env "$repo_dir/task.sh" comment set pr "$_id" --marker "<!-- codex-review-comment -->" --body-file - >/dev/null
+  hyb_env "$repo_dir/task.sh" set-state "$_id" approved >/dev/null
+done
+
+# 同一个 e2e-loop.sh 实例自动分流：Task #1 仅本地归档，Task #2 推远端 qa/e2e-evidence + 在 PR #88 内嵌 ?raw=true 预览图！
+(
+  hyb_env timeout 30 bash "$repo_dir/e2e-loop.sh" >"$fixture/hyb-e2e.log" 2>&1 &
+  pid=$!
+  for _ in $(seq 1 60); do
+    s1="$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_loc_id")")"
+    s2="$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_gh_id")")"
+    [[ "$s1" == "e2e-passed" && "$s2" == "e2e-passed" ]] && break
+    sleep 0.5
+  done
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+)
+assert_eq "e2e-passed" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_loc_id")")" "hybrid e2e passed local task (log: $(tail -n 25 "$fixture/hyb-e2e.log"))"
+assert_eq "e2e-passed" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_gh_id")")" "hybrid e2e passed github task (log: $(tail -n 25 "$fixture/hyb-e2e.log"))"
+[[ -d "$HYB_STATE/evidence/pr-${t_loc_id}" ]] || fail "local task should archive evidence locally"
+git -C "$fixture/hyb-bare.git" show-ref --verify --quiet refs/heads/qa/e2e-evidence || fail "github task should push remote qa/e2e-evidence branch"
+assert_contains "$(cat "$fixture/hyb-mock/pr-88-e2e-comment.md")" "compare-roi.png?raw=true" "github task PR comment should embed ?raw=true image preview"
+
+# 同一个 final-gate-loop.sh 实例自动分流：Task #1 执行本地 git merge，Task #2 调用远端 merge-pr 88！
+(
+  hyb_env timeout 35 bash "$repo_dir/final-gate-loop.sh" >"$fixture/hyb-fg.log" 2>&1 &
+  pid=$!
+  for _ in $(seq 1 70); do
+    s1="$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_loc_id")")"
+    s2="$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_gh_id")")"
+    [[ "$s1" == "done" && "$s2" == "done" ]] && break
+    sleep 0.5
+  done
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+)
+assert_eq "done" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_loc_id")")" "hybrid final-gate completed local task (log: $(tail -n 25 "$fixture/hyb-fg.log"))"
+assert_eq "done" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_gh_id")")" "hybrid final-gate completed github task (log: $(tail -n 25 "$fixture/hyb-fg.log"))"
+grep -q "local-change" "$fixture/hyb-repo/app.py" || fail "hybrid local task should be merged into local main"
+! grep -q "merge-pr ${t_loc_id} " "$fixture/hyb-mock/remote-calls" || fail "hybrid local task must NOT call remote merge-pr"
+grep -q "^merge-pr 88 " "$fixture/hyb-mock/remote-calls" || fail "hybrid github task MUST call remote merge-pr 88"
+grep -Fxq "set-state issue 77 done" "$fixture/hyb-mock/remote-calls" || fail "hybrid github task must mark remote issue #77 done"
+
+# 验证 start-gongcao.sh 在 TASK_BACKEND=hybrid 下自动在 monitor 窗口挂载 sync-github.sh loop
+mkdir -p "$fixture/hyb-tmux-bin" "$fixture/hyb-home/agy"
+cat > "$fixture/hyb-tmux-bin/tmux" <<'EOF'
+#!/usr/bin/bash
+set -euo pipefail
+case "${1:-}" in
+  has-session) exit 1 ;;
+  *) printf '%s\n' "$*" >> "$TMUX_LOG" ;;
+esac
+EOF
+chmod +x "$fixture/hyb-tmux-bin/tmux"
+TMUX_LOG="$fixture/hyb-tmux.log" \
+  PATH="$fixture/hyb-tmux-bin:$PATH" GONGCAO_HOME="$fixture/hyb-home" \
+  TASK_BACKEND="hybrid" WORKFLOW_PRESET="standard" \
+  bash "$repo_dir/start-gongcao.sh" acme/hybrid-demo start >"$fixture/hyb-start.out"
+assert_contains "$(cat "$fixture/hyb-start.out")" "backend=hybrid" "start summary prints backend=hybrid"
+assert_contains "$(cat "$fixture/hyb-tmux.log")" "sync-github.sh loop" "hybrid mode auto-launches sync-github.sh loop pane"
+
+printf 'local workflow E2E + sync-github + hybrid mixed-queue tests passed\n'
