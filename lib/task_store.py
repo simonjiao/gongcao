@@ -26,6 +26,7 @@ from typing import Any
 SCHEMA_VERSION = "1"
 
 VALID_STATES = (
+    "backlog",
     "todo",
     "in-progress",
     "in-review",
@@ -197,7 +198,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     description_sha TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'todo'
         CHECK (state IN (
-            'todo', 'in-progress', 'in-review', 'changes-requested',
+            'backlog', 'todo', 'in-progress', 'in-review', 'changes-requested',
             'defect-confirmed', 'ready-for-e2e', 'approved',
             'e2e-passed', 'e2e-skipped', 'release-pending',
             'ready-to-merge', 'blocked', 'done', 'cancelled'

@@ -268,7 +268,31 @@ cmd_create_issue() {
     return 0
   fi
 
-  local -a args=(create --title "$title" --description-file "$body_file" --source local)
+  # hybrid 模式下优先委托远端 GitHub 建单（避免 Final Gate 后续追踪单自举落入本地 todo 队列）
+  if [[ "$TASK_BACKEND" == "hybrid" && -n "$REPO" ]]; then
+    run_gh_remote create-issue "$title" "$body_file" "$labels_csv" "$dedup_key"
+    return $?
+  fi
+
+  # 纯本地模式下：仅当显式携带 todo / ready-for-agent 标签时才进入 todo；否则落入 backlog 防止自举循环
+  local init_state="backlog"
+  if [[ -n "$labels_csv" ]]; then
+    local _norm_csv=",${labels_csv,,},"
+    local _pref_todo=",${LABEL_PREFIX,,}todo,"
+    if [[ "$_norm_csv" == *",todo,"* || "$_norm_csv" == *"$_pref_todo"* ]]; then
+      init_state="todo"
+    else
+      local _al=""
+      IFS=',' read -r -a _alias_arr <<<"${TODO_ALIAS_LABELS,,}"
+      for _al in "${_alias_arr[@]}"; do
+        _al="${_al#"${_al%%[![:space:]]*}"}"
+        _al="${_al%"${_al##*[![:space:]]}"}"
+        [[ -n "$_al" && "$_norm_csv" == *",${_al},"* ]] && init_state="todo"
+      done
+    fi
+  fi
+
+  local -a args=(create --title "$title" --description-file "$body_file" --source local --state "$init_state")
   [[ -n "$labels_csv" ]] && args+=(--labels "$labels_csv")
   if [[ -n "$dedup_key" ]]; then
     local dk_hash=""
@@ -276,7 +300,15 @@ cmd_create_issue() {
     args+=(--external-ref "local-dedup:${dk_hash%% *}")
   fi
   local res="" tid="" created=""
-  res="$(run_task "${args[@]}")"
+  if ! res="$(run_task "${args[@]}" 2>/dev/null)"; then
+    # 兼容旧版尚未含 backlog 约束的 tasks.db：退回 blocked+backlog 标签，绝不落入 todo
+    local -a fallback_args=(create --title "$title" --description-file "$body_file" --source local --state blocked)
+    fallback_args+=(--labels "${labels_csv:+${labels_csv},}backlog")
+    if [[ -n "$dedup_key" ]]; then
+      fallback_args+=(--external-ref "local-dedup:${dk_hash%% *}")
+    fi
+    res="$(run_task "${fallback_args[@]}")"
+  fi
   tid="$("$JQ_BIN" -r '.id' <<<"$res")"
   created="$("$JQ_BIN" -r '.created' <<<"$res")"
   if [[ "$created" == "true" ]]; then

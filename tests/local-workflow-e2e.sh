@@ -335,6 +335,9 @@ case "$*" in
   'get-repo-merge-settings')
     printf '{"allow_merge_commit":true,"allow_squash_merge":true,"allow_rebase_merge":true}\n'
     ;;
+  'create-issue '*)
+    printf '199\thttps://github.com/acme/hybrid-demo/issues/199\tcreated\n'
+    ;;
   'init-labels'|'set-state '*|'update-pr '*|'mark-pr-ready '*|'merge-pr '*)
     ;;
   *)
@@ -458,5 +461,18 @@ run_sync pull >/dev/null
 pr_only_task="$(STATE_ROOT="$SYNC_STATE" "$repo_dir/task.sh" get-by-ref github "github:acme/demo#pr-105")"
 assert_eq "in-review" "$(jq -r '.state' <<<"$pr_only_task")" "sync-github pull should ingest in-flight Open PR"
 assert_eq "105" "$(STATE_ROOT="$SYNC_STATE" "$repo_dir/task.sh" anchor get "$(jq -r '.id' <<<"$pr_only_task")" pr_number)" "in-flight PR pr_number anchor set"
+
+# 验证 create-issue 防自举：
+#   - local 模式下不带 todo 标签落入 backlog（绝不进 todo）
+#   - hybrid 模式下委托远端 GitHub 建单（不写本地 todo 队列）
+fu_body="$fixture/fu-body.md"
+printf 'follow-up body\n' > "$fu_body"
+loc_fu_out="$("$repo_dir/local-state.sh" create-issue "Local follow-up" "$fu_body" "" "fu-k1")"
+loc_fu_id="${loc_fu_out%%$'\t'*}"
+assert_eq "backlog" "$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$loc_fu_id")")" "local follow-up without todo label must land in backlog"
+
+hyb_fu_out="$(hyb_env "$repo_dir/local-state.sh" create-issue "Hybrid follow-up" "$fu_body" "" "fu-k2")"
+assert_contains "$hyb_fu_out" "https://github.com/acme/hybrid-demo/issues/199" "hybrid create-issue must delegate to remote GitHub"
+grep -q '^create-issue Hybrid follow-up ' "$fixture/hyb-mock/remote-calls" || fail "hybrid create-issue should invoke remote gh-state"
 
 printf 'local workflow E2E + sync-github + hybrid mixed-queue tests passed\n'
