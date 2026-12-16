@@ -87,10 +87,11 @@ source "${SCRIPT_DIR}/lib/codex-profile.sh"
 source "${SCRIPT_DIR}/lib/agy-runner.sh"
 # shellcheck source=lib/git-worktree.sh
 source "${SCRIPT_DIR}/lib/git-worktree.sh"
+parse_loop_common_args "final-gate-loop.sh" "$@"
 if [[ "$FINAL_GATE_ENGINE" == "agy" ]]; then
-  init_agy_review_profile "final-gate-loop.sh" "${1:-run}"
+  init_agy_review_profile "final-gate-loop.sh" "$LOOP_ACTION"
 else
-  init_codex_review_profile "final-gate-loop.sh" "${1:-run}"
+  init_codex_review_profile "final-gate-loop.sh" "$LOOP_ACTION"
 fi
 
 REPO="${REPO:-}"                             # 目标 GitHub 仓库 "owner/repo"
@@ -1213,6 +1214,7 @@ publish_owner_rejection_handoff() {
     "$("$DATE_BIN" '+%F %T')" "$author" "$pnum" "${psha:0:10}" "$LABEL_PREFIX"
   printf '[%s] [codex-final-gate] PR #%s (Issue #%s) -> owner-rejected (%schanges-requested, by @%s)\n' \
     "$("$DATE_BIN" '+%F %T')" "$pnum" "${issue_num:-?}" "$LABEL_PREFIX" "$author" >> "$ACTIVITY_LOG"
+  FINAL_GATE_ONCE_WORK_DONE=1
 }
 
 retry_pending_owner_rejections() {
@@ -1220,7 +1222,11 @@ retry_pending_owner_rejections() {
   local pending_file=""
   for pending_file in "${FINAL_ROOT}"/pr-*/owner-reject-handoff.json; do
     [[ -f "$pending_file" ]] || continue
-    if ! publish_owner_rejection_handoff "$pending_file"; then
+    if publish_owner_rejection_handoff "$pending_file"; then
+      if (( ONCE == 1 )); then
+        return 0
+      fi
+    else
       printf '[%s] 警告：Owner 退回交接未完成，保留待重试状态：%s\n' \
         "$("$DATE_BIN" '+%F %T')" "$pending_file" >&2
     fi
@@ -1233,6 +1239,9 @@ retry_pending_owner_rejections() {
 poll_ready_to_merge_owner_decisions() {
   [[ "$DRY_RUN" != "1" ]] || return 0
   retry_pending_owner_rejections
+  if (( ONCE == 1 && FINAL_GATE_ONCE_WORK_DONE == 1 )); then
+    return 0
+  fi
   local rtm_label="${LABEL_PREFIX}ready-to-merge"
   local rtm_prs_json=""
   if ! rtm_prs_json="$(gh_state list-prs open "$rtm_label" "$PR_LIMIT" 2>/dev/null)" \
@@ -1295,6 +1304,10 @@ poll_ready_to_merge_owner_decisions() {
           "$("$DATE_BIN" '+%F %T')" "$author" "$pnum" "${psha:0:10}" "$LABEL_PREFIX" "$requeue_state"
         printf '[%s] [codex-final-gate] PR #%s (Issue #%s) -> owner-approved-requeued (%s%s, by @%s)\n' \
           "$("$DATE_BIN" '+%F %T')" "$pnum" "${issue_num:-?}" "$LABEL_PREFIX" "$requeue_state" "$author" >> "$ACTIVITY_LOG"
+        FINAL_GATE_ONCE_WORK_DONE=1
+        if (( ONCE == 1 )); then
+          break
+        fi
       fi
     elif [[ "$action" == "reject" ]]; then
       local rej_key="" rej_file="${fdir}/owner_rejections.txt" pending_rej="${fdir}/owner-reject-handoff.json"
@@ -1343,7 +1356,11 @@ EOF
           issue_comment_written: false,
           issue_state_written: false
         }' > "${pending_rej}.tmp" && "$MV_BIN" "${pending_rej}.tmp" "$pending_rej" || continue
-      if ! publish_owner_rejection_handoff "$pending_rej"; then
+      if publish_owner_rejection_handoff "$pending_rej"; then
+        if (( ONCE == 1 )); then
+          break
+        fi
+      else
         printf '[%s] 警告：PR #%s Owner 退回交接未全部落盘，将在下次轮询或重启后自动重试。\n' \
           "$("$DATE_BIN" '+%F %T')" "$pnum" >&2
       fi
@@ -1592,10 +1609,10 @@ publish_acceptance_defect() (
 consecutive_poll_errors=0
 idle_announced=0
 ACTIVITY_LOG="${STATE_ROOT}/activity.log"
-auto_reload_init "$SCRIPT_DIR"
+(( ONCE == 0 )) && auto_reload_init "$SCRIPT_DIR"
 
 while true; do
-  auto_reload_check_and_exec "final-gate-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
+  (( ONCE == 0 )) && auto_reload_check_and_exec "final-gate-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
 
   _fg_profile_dir="${AGY_PROFILE_DIR:-}"
   [[ "$FINAL_GATE_ENGINE" == "codex" ]] && _fg_profile_dir="${CODEX_PROFILE_DIR:-}"
@@ -1609,7 +1626,7 @@ while true; do
       printf '[%s] 空闲等待中（共享账号配额冷却，剩余 %ss）：到期后恢复终审...\n' "$("$DATE_BIN" '+%F %T')" "$_q_rem"
       idle_announced=1
     fi
-    "$SLEEP_BIN" "$_q_chunk"
+    loop_finish_or_sleep "$_q_chunk" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
   if [[ "$INIT_LABELS" == "1" && "$LABELS_READY" == "0" ]]; then
@@ -1618,12 +1635,25 @@ while true; do
     fi
   fi
 
+  FINAL_GATE_ONCE_WORK_DONE=0
   if [[ "$DRY_RUN" != 1 ]]; then
     for defect in "${E2E_ROOT:-$STATE_ROOT/e2e}"/issue-*/defect-followup.json; do
       [[ -s "$defect" ]] || continue
-      publish_acceptance_defect "$defect" || printf 'Final Gate 将重试缺陷建单：%s\n' "$defect" >&2
+      if publish_acceptance_defect "$defect"; then
+        if [[ ! -f "$defect" ]]; then
+          FINAL_GATE_ONCE_WORK_DONE=1
+          if (( ONCE == 1 )); then
+            exit 0
+          fi
+        fi
+      else
+        printf 'Final Gate 将重试缺陷建单：%s\n' "$defect" >&2
+      fi
     done
     poll_ready_to_merge_owner_decisions
+    if (( ONCE == 1 && FINAL_GATE_ONCE_WORK_DONE == 1 )); then
+      exit 0
+    fi
   fi
   prs_json="[]"
   poll_failed=0
@@ -1652,7 +1682,7 @@ while true; do
     wait_sec="$(calc_backoff "$consecutive_poll_errors")"
     printf '[%s] 警告：拉取待终审 PR 列表失败（连续第 %d 次），%ss 后重试...\n' \
       "$("$DATE_BIN" '+%F %T')" "$consecutive_poll_errors" "$wait_sec" >&2
-    "$SLEEP_BIN" "$wait_sec"
+    loop_finish_or_sleep "$wait_sec" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
   consecutive_poll_errors=0
@@ -1696,7 +1726,7 @@ while true; do
       printf '[%s] 空闲等待中：暂无待终审合入的 PR（每 %ss 后台轮询一次）...\n' "$("$DATE_BIN" '+%F %T')" "$POLL_INTERVAL"
       idle_announced=1
     fi
-    "$SLEEP_BIN" "$POLL_INTERVAL"
+    loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
   idle_announced=0
@@ -1751,7 +1781,7 @@ while true; do
   if [[ "$REQUIRE_CI_PASS" == "1" ]] && (( ci_pending_count > 0 )); then
     printf '[%s] PR #%s 仍有 %d 个 CI Check 运行中，%ss 后再终审...\n' \
       "$("$DATE_BIN" '+%F %T')" "$pr_num" "$ci_pending_count" "$POLL_INTERVAL"
-    "$SLEEP_BIN" "$POLL_INTERVAL"
+    loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
 
@@ -1805,7 +1835,7 @@ while true; do
   if ! final_wt="$(prepare_final_worktree "$pr_num" "$head_branch" "$head_sha")"; then
     printf '[%s] 警告：为 PR #%s 准备终审 worktree 失败，%ss 后重试...\n' \
       "$("$DATE_BIN" '+%F %T')" "$pr_num" "$POLL_INTERVAL" >&2
-    "$SLEEP_BIN" "$POLL_INTERVAL"
+    loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
 
@@ -1840,7 +1870,7 @@ while true; do
       if ! final_wt="$(prepare_final_worktree "$pr_num" "$head_branch" "$head_sha")"; then
         printf '[%s] 警告：PR #%s 冲突消解后检出新提交 %s 失败，%ss 后重试...\n' \
           "$("$DATE_BIN" '+%F %T')" "$pr_num" "${head_sha:0:10}" "$POLL_INTERVAL" >&2
-        "$SLEEP_BIN" "$POLL_INTERVAL"
+        loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
         continue
       fi
       merge_sim_json="$(inspect_git_merge_state "$base_branch" "$head_sha" 0 "$pr_num")"
@@ -1874,7 +1904,7 @@ EOF
       fi
       end_ts="$("$DATE_BIN" '+%F %T')"
       printf '[%s] [codex-final-gate] PR #%s (Issue #%s) -> conflict-blocked\n' "$end_ts" "$pr_num" "${issue_num:-?}" >> "$ACTIVITY_LOG"
-      "$SLEEP_BIN" 5
+      loop_finish_or_sleep 5 0
       continue
     else
       conflict_detail_md="- 终审冲突分诊结论：**不可直接机械合并，需开发介入处理并复验**。"$'\n'"- 分诊原因：${t_reason:-存在实质性代码冲突}"$'\n'"- 冲突文件："$'\n''```text'$'\n'"${t_cfiles:-${mt_conflict_files}${mt_conflict_detail}}"$'\n''```'
@@ -1882,7 +1912,7 @@ EOF
         "${ENGINE_NAME} 终审门禁冲突分诊：实质性冲突退回开发" \
         "$conflict_detail_md" \
         "substantive-conflict-requeued"
-      "$SLEEP_BIN" 5
+      loop_finish_or_sleep 5 0
       continue
     fi
   fi
@@ -2291,7 +2321,7 @@ EOF
       printf '[%s] 警告：%s 终审 PR #%s 执行异常或输出不符合 Schema（exit=%d，日志：%s），%ss 后重试...\n' \
         "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "$codex_rc" "$events_file" "$POLL_INTERVAL" >&2
     fi
-    "$SLEEP_BIN" "$POLL_INTERVAL"
+    loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
 
@@ -2787,5 +2817,5 @@ EOF
   printf '[%s] [codex-final-gate] PR #%s (Issue #%s, r%d) -> %s (%s, %ds)\n' \
     "$end_ts" "$pr_num" "${issue_num:-?}" "$current_round" "$verdict" "$final_action" "$total_elapsed" >> "$ACTIVITY_LOG"
 
-  "$SLEEP_BIN" 5
+  loop_finish_or_sleep 5 0
 done

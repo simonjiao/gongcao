@@ -94,10 +94,11 @@ source "${SCRIPT_DIR}/lib/codex-profile.sh"
 source "${SCRIPT_DIR}/lib/agy-runner.sh"
 # shellcheck source=lib/git-worktree.sh
 source "${SCRIPT_DIR}/lib/git-worktree.sh"
+parse_loop_common_args "e2e-loop.sh" "$@"
 if [[ "$E2E_ENGINE" == "agy" ]]; then
-  init_agy_review_profile "e2e-loop.sh" "${1:-run}"
+  init_agy_review_profile "e2e-loop.sh" "$LOOP_ACTION"
 else
-  init_codex_review_profile "e2e-loop.sh" "${1:-run}"
+  init_codex_review_profile "e2e-loop.sh" "$LOOP_ACTION"
 fi
 
 REPO="${REPO:-}"                             # 目标 GitHub 仓库 "owner/repo"
@@ -1500,11 +1501,11 @@ retry_e2e_handoff() {
   pending_kind="$("$JQ_BIN" -r 'if .meta.pr_number == null then "issue" else "pr" end' "$pending_file" 2>/dev/null || printf '%s' "${subject_kind:-pr}")"
   pending_num="$("$JQ_BIN" -r '.meta.pr_number // .meta.issue_number // empty' "$pending_file" 2>/dev/null || true)"
   if publish_e2e_handoff "$pending_file"; then
-    "$SLEEP_BIN" 5
+    loop_finish_or_sleep 5 0
   else
     printf '[%s] 警告：'"${pending_kind^^}"' #%s E2E 交接失败，%ss 后重试已保存的验收结果。\n' \
       "$("$DATE_BIN" '+%F %T')" "${pending_num:-${pr_num:-?}}" "$POLL_INTERVAL" >&2
-    "$SLEEP_BIN" "$POLL_INTERVAL"
+    loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
   fi
 }
 
@@ -1517,11 +1518,11 @@ declare -A review_cache_keys=() review_cache_times=() review_cache_checks=() rev
 if [[ "$DRY_RUN" != "1" ]]; then
   recover_stale_e2e_leases
 fi
-auto_reload_init "$SCRIPT_DIR"
+(( ONCE == 0 )) && auto_reload_init "$SCRIPT_DIR"
 
 while true; do
   global_release_all_guards
-  auto_reload_check_and_exec "e2e-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
+  (( ONCE == 0 )) && auto_reload_check_and_exec "e2e-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
 
   _e2e_profile_dir="${AGY_PROFILE_DIR:-}"
   [[ "$E2E_ENGINE" == "codex" ]] && _e2e_profile_dir="${CODEX_PROFILE_DIR:-}"
@@ -1535,7 +1536,7 @@ while true; do
       printf '[%s] 空闲等待中（共享账号配额冷却，剩余 %ss）：到期后恢复 E2E 验收...\n' "$("$DATE_BIN" '+%F %T')" "$_q_rem"
       idle_announced=1
     fi
-    "$SLEEP_BIN" "$_q_chunk"
+    loop_finish_or_sleep "$_q_chunk" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
   if [[ "$INIT_LABELS" == "1" && "$LABELS_READY" == "0" ]]; then
@@ -1570,7 +1571,7 @@ while true; do
     wait_sec="$(calc_backoff "$consecutive_poll_errors")"
     printf '[%s] 警告：拉取待 E2E 验收 PR 列表失败（连续第 %d 次），%ss 后重试...\n' \
       "$("$DATE_BIN" '+%F %T')" "$consecutive_poll_errors" "$wait_sec" >&2
-    "$SLEEP_BIN" "$wait_sec"
+    loop_finish_or_sleep "$wait_sec" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
   consecutive_poll_errors=0
@@ -1684,7 +1685,7 @@ while true; do
       printf '[%s] 空闲等待中：暂无待 %s E2E 验收的 PR（每 %ss 后台轮询一次）...\n' "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$POLL_INTERVAL"
       idle_announced=1
     fi
-    "$SLEEP_BIN" "$POLL_INTERVAL"
+    loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
   idle_announced=0
@@ -1721,7 +1722,7 @@ EOF
       "$end_ts" "$pr_num" "$mergeable" "$merge_state" "$LABEL_PREFIX"
     printf '[%s] [codex-e2e] '"${subject_kind^^}"' #%s (Issue #%s) -> conflict-requeued (%schanges-requested)\n' \
       "$end_ts" "$pr_num" "${issue_num:-?}" "$LABEL_PREFIX" >> "$ACTIVITY_LOG"
-    "$SLEEP_BIN" 5
+    loop_finish_or_sleep 5 0
     continue
   fi
 
@@ -1870,13 +1871,13 @@ EOF
     if ! e2e_wt="$(prepare_e2e_worktree "$pr_num" "$head_branch" "$head_sha")"; then
       printf '[%s] 警告：为 '"${subject_kind^^}"' #%s 准备 E2E worktree 失败，%ss 后重试...\n' \
         "$("$DATE_BIN" '+%F %T')" "$pr_num" "$POLL_INTERVAL" >&2
-      "$SLEEP_BIN" "$POLL_INTERVAL"
+      loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
       continue
     fi
     if ! run_worktree_setup_hook "e2e" "$e2e_wt" "${subject_kind}-${pr_num}" "$head_sha"; then
       printf '[%s] 警告：为 '"${subject_kind^^}"' #%s 执行 worktree-setup 钩子失败，%ss 后重试...\n' \
         "$("$DATE_BIN" '+%F %T')" "$pr_num" "$POLL_INTERVAL" >&2
-      "$SLEEP_BIN" "$POLL_INTERVAL"
+      loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
       continue
     fi
 
@@ -2272,7 +2273,7 @@ EOF
         printf '[%s] 警告：%s E2E 验收 '"${subject_kind^^}"' #%s 执行异常或输出不符合 Schema（exit=%d，异常重试 %d/%d，日志：%s），%ss 后重试...\n' \
           "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "$codex_rc" "$crash_count" "$MAX_E2E_CRASH_RETRIES" "$events_file" "$POLL_INTERVAL" >&2
       fi
-      "$SLEEP_BIN" "$POLL_INTERVAL"
+      loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
       continue
     fi
 
@@ -2317,7 +2318,7 @@ EOF
         "$end_ts" "$ENGINE_NAME" "$pr_num" "$crash_reason_desc" "$LABEL_PREFIX" "$events_file" >&2
       printf '[%s] [codex-e2e] '"${subject_kind^^}"' #%s (Issue #%s, r%d) -> crash-blocked (%sblocked, %ds) %s\n' \
         "$end_ts" "$pr_num" "${issue_num:-?}" "$current_round" "$LABEL_PREFIX" "$total_elapsed" "$events_file" >> "$ACTIVITY_LOG"
-      "$SLEEP_BIN" 5
+      loop_finish_or_sleep 5 0
       continue
     fi
   fi
