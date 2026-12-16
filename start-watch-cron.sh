@@ -220,11 +220,15 @@ E2E_HOOK_DIR="${GONGCAO_HOME}/e2e"
 HOT_RESTART_SCRIPT="${SCRIPT_DIR}/hot-restart-pane.sh"
 
 legacy_tmux_session_notice() {
-  local tmux_bin=""
+  local tmux_bin="" s="" has_pool=0 has_legacy=0
   tmux_bin="$(PATH="$SEARCH_PATH" type -P tmux 2>/dev/null || true)"
   [[ -n "$tmux_bin" ]] || return 0
-  if "$tmux_bin" has-session -t "$LEGACY_SESSION_NAME" 2>/dev/null; then
-    if "$tmux_bin" has-session -t "$POOL_SESSION_NAME" 2>/dev/null; then
+  while IFS= read -r s; do
+    [[ "$s" == "$POOL_SESSION_NAME" ]] && has_pool=1
+    [[ "$s" == "$LEGACY_SESSION_NAME" ]] && has_legacy=1
+  done < <("$tmux_bin" list-sessions -F '#{session_name}' 2>/dev/null || true)
+  if (( has_legacy == 1 )); then
+    if (( has_pool == 1 )); then
       printf '检测到历史单项目会话 %s 仍在运行（统一池会话 %s 已运行，建议执行 %s/start-gongcao.sh reload 清理）' \
         "$LEGACY_SESSION_NAME" "$POOL_SESSION_NAME" "$SCRIPT_DIR"
     else
