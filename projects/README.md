@@ -20,7 +20,7 @@
 | `hooks/e2e-preflight.sh` | E2E | 零 Token 宿主机轻量预检（`0`=通过，`10`=退 Dev，`11`=退 Review，其他=`blocked`） |
 | `hooks/e2e-prepare.sh` | E2E | 独立计时的宿主机预构建/同 SHA 制品准备钩子 |
 | `hooks/e2e-cleanup.sh` | E2E | 幂等清理临时服务/容器/目录 |
-| `hooks/release-build.sh` | Release | 自定义发布候选构建钩子（不配置时沿用仓库内置发布入口） |
+| `hooks/release-build.sh` | Release | 自定义发布候选构建钩子（不配置时沿用仓库内置发布入口）；须输出 `$OUTPUT_DIR/candidate.json`（含匹配的 `candidate_sha` 与非空 `artifacts` 实际文件列表）及 `$REPORT_FILE`（含匹配的 `candidate_sha` 与非空 `decision`） |
 | `hooks/release-acceptance.sh` | Release | 自定义发布验收执行器 |
 | `e2e-env.md` | E2E | 项目私有 E2E 环境说明（兼容旧路径 `~/.gongcao/e2e/<slug>.md`） |
 | `review-plan.md` | Review | 项目专属评审测试计划补充规则（兼容旧路径 `~/.gongcao/e2e/<slug>.review-plan.md`） |

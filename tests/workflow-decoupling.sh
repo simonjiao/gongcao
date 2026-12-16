@@ -46,6 +46,7 @@ assert_not_contains() {
 
   load_project_workflow_config "simonjiao__image_roi_edit"
   assert_eq "human-eval" "$WORKFLOW_PRESET" "image_roi_edit preset"
+  assert_eq "simonjiao" "${MERGE_APPROVERS:-}" "image_roi_edit restricts MERGE_APPROVERS to owner"
   assert_eq "dev,review,e2e,final-gate,monitor" "$WORKFLOW_STAGES" "image_roi_edit stages"
   assert_eq "1" "$REQUIRE_OWNER_MERGE_APPROVAL" "human-eval overrides script default REQUIRE_OWNER_MERGE_APPROVAL"
   assert_eq "1" "$E2E_INLINE_IMAGE_PREVIEWS" "human-eval overrides script default E2E_INLINE_IMAGE_PREVIEWS"
@@ -95,8 +96,44 @@ EOF
   assert_eq "full-delivery" "$WORKFLOW_PRESET" "airdb preset"
   assert_eq "airdb-lite" "$DEV_GATE_MODE" "airdb dev gate mode"
   assert_eq "0" "$REQUIRE_OWNER_MERGE_APPROVAL" "airdb keeps auto-merge default"
+  assert_eq "" "${MERGE_APPROVERS:-}" "airdb preserves default approver policy"
   assert_eq "0" "$E2E_INLINE_IMAGE_PREVIEWS" "airdb keeps inline images off"
   workflow_stage_enabled "release" || fail "airdb should enable release"
+)
+
+# custom 预设校验：缺失/空/非法 WORKFLOW_STAGES 必须报错，合法组合生效
+(
+  unset WORKFLOW_STAGES
+  export WORKFLOW_PRESET="custom"
+  SCRIPT_DIR="$repo_dir"
+  GONGCAO_HOME="$fixture/home-custom1"
+  source "$repo_dir/lib/workflow-config.sh"
+  ! load_project_workflow_config "acme__custom" 2>/dev/null || fail "custom preset without WORKFLOW_STAGES must fail"
+)
+(
+  export WORKFLOW_PRESET="custom" WORKFLOW_STAGES=" , "
+  SCRIPT_DIR="$repo_dir"
+  GONGCAO_HOME="$fixture/home-custom2"
+  source "$repo_dir/lib/workflow-config.sh"
+  ! load_project_workflow_config "acme__custom" 2>/dev/null || fail "custom preset with empty WORKFLOW_STAGES must fail"
+)
+(
+  export WORKFLOW_PRESET="custom" WORKFLOW_STAGES="review,unknown-stage"
+  SCRIPT_DIR="$repo_dir"
+  GONGCAO_HOME="$fixture/home-custom3"
+  source "$repo_dir/lib/workflow-config.sh"
+  ! load_project_workflow_config "acme__custom" 2>/dev/null || fail "custom preset with invalid stage must fail"
+)
+(
+  export WORKFLOW_PRESET="custom" WORKFLOW_STAGES=" review , final-gate "
+  SCRIPT_DIR="$repo_dir"
+  GONGCAO_HOME="$fixture/home-custom4"
+  source "$repo_dir/lib/workflow-config.sh"
+  load_project_workflow_config "acme__custom"
+  assert_eq "review,final-gate" "$WORKFLOW_STAGES" "custom valid stages normalized"
+  workflow_stage_enabled "review" || fail "review should be enabled"
+  workflow_stage_enabled "final-gate" || fail "final-gate should be enabled"
+  ! workflow_stage_enabled "dev" || fail "dev should be disabled"
 )
 
 # ==============================================================================
@@ -163,6 +200,7 @@ png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4
 d = pathlib.Path(sys.argv[1])
 for name in ("01_raw_input.png", "compare-before-after.png", "final-output.png"):
     (d / name).write_bytes(png)
+(d / "notes.txt").write_text("non-image artifact\n")
 PY
 jq -n '{
   verdict: "pass",
@@ -260,7 +298,16 @@ assert_contains "$e2e_comment" "visual-review.html" "PR comment should reference
 html_count="$(find "$fixture/e2e-home/state/simonjiao__image_roi_edit/e2e" -name 'visual-review.html' | wc -l | tr -d ' ')"
 [[ "$html_count" -ge 1 ]] || fail "visual-review.html should be generated in artifacts_dir"
 html_file="$(find "$fixture/e2e-home/state/simonjiao__image_roi_edit/e2e" -name 'visual-review.html' | head -n 1)"
-assert_contains "$(cat "$html_file")" "compare-before-after.png" "visual-review.html should include compare image"
+html_content="$(cat "$html_file")"
+assert_contains "$html_content" "compare-before-after.png" "visual-review.html should include compare image"
+assert_not_contains "$html_content" "notes.txt" "visual-review.html should ignore non-image files"
+# 验证 HTML 与 Markdown 两种展示均优先对比图/最终图（compare 在 raw 之前）
+html_cmp_line="$(grep -n 'compare-before-after.png' "$html_file" | head -n 1 | cut -d: -f1)"
+html_raw_line="$(grep -n '01_raw_input.png' "$html_file" | head -n 1 | cut -d: -f1)"
+(( html_cmp_line < html_raw_line )) || fail "visual-review.html must order compare image before raw image"
+md_cmp_line="$(printf '%s\n' "$e2e_comment" | grep -n 'compare-before-after.png' | head -n 1 | cut -d: -f1)"
+md_final_line="$(printf '%s\n' "$e2e_comment" | grep -n 'final-output.png' | head -n 1 | cut -d: -f1)"
+(( md_cmp_line < md_final_line )) || fail "Markdown preview must order compare image before final image"
 
 # ==============================================================================
 # 4. Final Gate human-eval 人工看图闭环：
@@ -375,6 +422,11 @@ case "$*" in
     printf '%s\n' "$*" >> "$FG_MOCK_DIR/calls"
     ;;
   'set-state issue 5 '*)
+    if [[ -f "$FG_MOCK_DIR/fail-issue-once" ]]; then
+      rm -f "$FG_MOCK_DIR/fail-issue-once"
+      printf 'FAIL:%s\n' "$*" >> "$FG_MOCK_DIR/calls"
+      exit 1
+    fi
     printf '%s\n' "$*" >> "$FG_MOCK_DIR/calls"
     ;;
   *)
@@ -385,24 +437,26 @@ esac
 EOF
 chmod +x "$fixture/fg-wf/gh-state.sh"
 
-# 阶段 4a: 仅有未授权评论者评论 /approve-merge -> 必须忽略并停在 agy:ready-to-merge
+# 阶段 4a: 未授权协作者（COLLABORATOR）放行当前 SHA、以及 Owner 放行旧 SHA -> 均必须忽略并停在 agy:ready-to-merge
 printf 'e2e-passed' > "$fixture/fg-mock/pr-state"
-jq -n --arg sha "${E2E_SHA:0:10}" '[{author:"random-user", author_association:"NONE", created_at:"2026-12-14T10:00:00Z", body:("/approve-merge " + $sha)}]' > "$fixture/fg-mock/pr-comments.json"
+jq -n --arg sha "${E2E_SHA:0:10}" '[
+  {author:"random-user", author_association:"NONE", created_at:"2026-12-14T10:00:00Z", body:("/approve-merge " + $sha)},
+  {author:"collab-bob", author_association:"COLLABORATOR", created_at:"2026-12-14T10:01:00Z", body:("/approve-merge " + $sha)},
+  {author:"simonjiao", author_association:"OWNER", created_at:"2026-12-14T10:02:00Z", body:"/approve-merge 1111111111"}
+]' > "$fixture/fg-mock/pr-comments.json"
 
-run_fg_until_state() {
-  local want_state="$1"
-  local max_wait="${2:-30}"
+run_fg_until() {
+  local cond_cmd="$1" max_wait="${2:-25}" auto_merge="${3:-1}" poll_sec="${4:-1}"
   (
     export PATH="$fixture/fg-bin:$PATH"
     export FG_MOCK_DIR="$fixture/fg-mock" E2E_MOCK_DIR="$fixture/e2e-mock" E2E_SHA="$E2E_SHA"
     export REPO="simonjiao/image_roi_edit" REPO_DIR="$fixture/e2e-repo" GONGCAO_HOME="$fixture/fg-home"
-    export TASK_BACKEND="github"
-    export FINAL_GATE_ENGINE="codex" INIT_LABELS="0" POLL_INTERVAL="1"
-    export AUTO_MERGE="1" REQUIRE_CI_PASS="0" CREATE_FOLLOWUP_ISSUES="0" AUTO_QUEUE_NEXT_ISSUES="0"
+    export TASK_BACKEND="github" FINAL_GATE_ENGINE="codex" INIT_LABELS="0" POLL_INTERVAL="$poll_sec"
+    export AUTO_MERGE="$auto_merge" REQUIRE_CI_PASS="0" CREATE_FOLLOWUP_ISSUES="0" AUTO_QUEUE_NEXT_ISSUES="0"
     timeout "$max_wait" bash "$fixture/fg-wf/final-gate-loop.sh" >>"$fixture/fg-loop.log" 2>&1 &
     pid=$!
     for _ in $(seq 1 $((max_wait * 2))); do
-      if [[ "$(cat "$fixture/fg-mock/pr-state")" == "$want_state" ]]; then
+      if [[ -n "$cond_cmd" ]] && eval "$cond_cmd"; then
         sleep 0.5
         break
       fi
@@ -412,6 +466,7 @@ run_fg_until_state() {
     wait "$pid" 2>/dev/null || true
   )
 }
+run_fg_until_state() { run_fg_until '[[ "$(cat "'"$fixture"'/fg-mock/pr-state")" == "'"$1"'" ]]' "${2:-30}"; }
 
 run_fg_until_state "ready-to-merge" 25
 assert_eq "ready-to-merge" "$(cat "$fixture/fg-mock/pr-state")" "human-eval must pause at ready-to-merge without Owner approval (comment: $(cat "$fixture/fg-mock/final-comment.md" 2>/dev/null || true); log: $(tail -n 30 "$fixture/fg-loop.log" 2>/dev/null || true))"
@@ -420,12 +475,46 @@ fg_comment="$(cat "$fixture/fg-mock/final-comment.md")"
 assert_contains "$fg_comment" "/approve-merge ${E2E_SHA}" "final comment should instruct /approve-merge"
 assert_contains "$fg_comment" "/request-changes ${E2E_SHA}" "final comment should instruct /request-changes"
 
-# 阶段 4b: Owner 看图后评论 /request-changes <sha> 边缘有发灰伪影 -> 零 Token 自动退回 PR 与 Issue 至 changes-requested
+# 验证未配置 MERGE_APPROVERS 的其他项目仍保留原有 COLLABORATOR 授权策略
+other_auth="$(JQ_BIN=jq MERGE_APPROVERS="" bash -c '
+  eval "$(sed -n "/^extract_latest_owner_merge_decision()/,/^}/p" "'"$repo_dir"'/final-gate-loop.sh")"
+  extract_latest_owner_merge_decision '\''[{"author":"collab-bob","author_association":"COLLABORATOR","created_at":"2026-12-14T10:01:00Z","body":"/approve-merge '"${E2E_SHA:0:10}"'"}]'\'' "'"$E2E_SHA"'" ""
+')"
+assert_eq "approve" "$(jq -r '.action // ""' <<<"$other_auth")" "other projects without MERGE_APPROVERS keep COLLABORATOR policy"
+
+# 阶段 4b: Owner 退回可靠交接：模拟关联 Issue 第一次更新失败 + 进程重启 -> 反馈可恢复、两端进入 changes-requested 且不重复派发
+: > "$fixture/fg-mock/calls"
+: > "$fixture/fg-mock/fail-issue-once"
 jq -n --arg sha "${E2E_SHA:0:10}" '[{author:"simonjiao", author_association:"OWNER", created_at:"2026-12-14T10:05:00Z", body:("/request-changes " + $sha + " 右上角 ROI 边缘发灰，字号偏小")}]' > "$fixture/fg-mock/pr-comments.json"
-run_fg_until_state "changes-requested" 15
-assert_eq "changes-requested" "$(cat "$fixture/fg-mock/pr-state")" "Owner /request-changes must auto-requeue PR to changes-requested"
-grep -Fxq 'set-state issue 5 changes-requested' "$fixture/fg-mock/calls" || fail "Owner /request-changes must also requeue linked Issue #5"
+fg_pr_dir="$fixture/fg-home/state/simonjiao__image_roi_edit/final-gate/pr-11"
+# 第一次运行仅跑一轮（PR 切 changes-requested 成功，Issue 首次失败后立刻退出模拟进程重启）
+run_fg_until '[[ -f "'"$fg_pr_dir"'/owner-reject-handoff.json" ]]' 12 1 60
+assert_eq "changes-requested" "$(cat "$fixture/fg-mock/pr-state")" "PR #11 transitioned to changes-requested before Issue failure"
+[[ -f "$fg_pr_dir/owner-reject-handoff.json" ]] || fail "pending owner-reject-handoff.json must be preserved on Issue failure"
+[[ -f "$fg_pr_dir/awaiting_owner.json" ]] || fail "awaiting_owner.json must NOT be deleted before Issue update succeeds"
+[[ ! -s "$fg_pr_dir/owner_rejections.txt" ]] || fail "owner_rejections.txt must NOT record dedup key before Issue update succeeds"
+grep -Fxq 'FAIL:set-state issue 5 changes-requested' "$fixture/fg-mock/calls" || fail "first Issue update should have failed as simulated"
+
+# 模拟进程重启后自动恢复：PR 已不在 ready-to-merge，但重启后能续传完成 Issue 更新且不重复派发 PR
+run_fg_until '[[ ! -f "'"$fg_pr_dir"'/owner-reject-handoff.json" ]]' 12 1 1
+[[ ! -f "$fg_pr_dir/owner-reject-handoff.json" ]] || fail "owner-reject-handoff.json should be cleaned after recovery"
+[[ ! -f "$fg_pr_dir/awaiting_owner.json" ]] || fail "awaiting_owner.json should be cleaned after recovery"
+[[ -s "$fg_pr_dir/owner_rejections.txt" ]] || fail "owner_rejections.txt should record dedup key after full handoff"
+assert_eq "1" "$(grep -Fxc 'set-state pr 11 changes-requested' "$fixture/fg-mock/calls")" "PR must not be re-dispatched on restart"
+assert_eq "1" "$(grep -Fxc 'set-state issue 5 changes-requested' "$fixture/fg-mock/calls")" "Issue must reach changes-requested exactly once"
 grep -q 'owner-rejected' "$fixture/fg-home/state/simonjiao__image_roi_edit/activity.log" || fail "activity.log should record owner-rejected"
+
+# 阶段 4b-2: AUTO_MERGE=0 手动合入去重：多次轮询同一 Owner /approve-merge 不得删除 checked_shas 或重跑终审
+printf 'ready-to-merge' > "$fixture/fg-mock/pr-state"
+printf '%s\n' "$E2E_SHA" > "$fg_pr_dir/checked_shas.txt"
+: > "$fixture/fg-mock/calls"
+jq -n --arg sha "${E2E_SHA:0:10}" '[
+  {author:"simonjiao", author_association:"OWNER", created_at:"2026-12-14T10:15:00Z", body:("/approve-merge " + $sha)}
+]' > "$fixture/fg-mock/pr-comments.json"
+run_fg_until "" 4 0 1
+assert_eq "ready-to-merge" "$(cat "$fixture/fg-mock/pr-state")" "AUTO_MERGE=0 must keep PR in ready-to-merge"
+grep -Fxq "$E2E_SHA" "$fg_pr_dir/checked_shas.txt" || fail "AUTO_MERGE=0 must NOT erase checked_shas.txt on approval comment"
+! grep -Fxq 'set-state pr 11 e2e-passed' "$fixture/fg-mock/calls" || fail "AUTO_MERGE=0 must NOT requeue PR for repeated final-gate"
 
 # 阶段 4c: 回到 ready-to-merge，Owner 看图满意后评论 /approve-merge <sha> -> 自动切回 e2e-passed 并立刻合入至 done
 printf 'ready-to-merge' > "$fixture/fg-mock/pr-state"
@@ -485,8 +574,29 @@ TMUX_LOG="$fixture/tmux-prgate.log" \
 assert_contains "$(cat "$fixture/start-pg.out")" "窗口列表 : review | e2e | final-gate | monitor" "pr-gate skips dev and release"
 assert_not_contains "$(cat "$fixture/tmux-prgate.log")" "issue-loop.sh" "pr-gate must not launch issue-loop"
 
+# 5c. custom: 未指定 WORKFLOW_STAGES 启动窗口前即报错；合法组合仅启动指定阶段
+: > "$fixture/tmux-custom-err.log"
+if (
+  unset WORKFLOW_STAGES
+  TMUX_LOG="$fixture/tmux-custom-err.log" \
+    PATH="$fixture/tmux-bin:$PATH" GONGCAO_HOME="$fixture/tmux-home" \
+    WORKFLOW_PRESET="custom" TASK_BACKEND="github" \
+    bash "$fixture/scaffold/start-gongcao.sh" acme/custom-err start >/dev/null 2>&1
+); then
+  fail "start-gongcao with custom preset and unset WORKFLOW_STAGES must fail"
+fi
+[[ ! -s "$fixture/tmux-custom-err.log" ]] || fail "custom preset error must fail before launching any tmux window"
+
+TMUX_LOG="$fixture/tmux-custom-ok.log" \
+  PATH="$fixture/tmux-bin:$PATH" GONGCAO_HOME="$fixture/tmux-home" \
+  WORKFLOW_PRESET="custom" WORKFLOW_STAGES="review,final-gate" TASK_BACKEND="github" \
+  bash "$fixture/scaffold/start-gongcao.sh" acme/custom-ok start >"$fixture/start-custom-ok.out"
+assert_contains "$(cat "$fixture/start-custom-ok.out")" "窗口列表 : review | final-gate" "custom starts only specified stages"
+assert_not_contains "$(cat "$fixture/tmux-custom-ok.log")" "issue-loop.sh" "custom review,final-gate skips dev"
+assert_not_contains "$(cat "$fixture/tmux-custom-ok.log")" "e2e-loop.sh" "custom review,final-gate skips e2e"
+
 # ==============================================================================
-# 6. fast-track preset: review-loop.sh 批准后直接路由至 e2e-skipped
+# 6. fast-track preset: Review 到 Final Gate 完整流转与禁 E2E 必验保留/阻塞路径
 # ==============================================================================
 mkdir -p "$fixture/ft-mock" "$fixture/ft-bin" "$fixture/ft-home/codex-review"
 cp -a "$fixture/e2e-wf" "$fixture/ft-wf"
@@ -501,40 +611,92 @@ while (( $# > 0 )); do
   esac
 done
 cat >/dev/null
-jq -n '{
-  verdict: "approve",
-  summary: "代码审查通过。",
-  e2e_decision: "run_e2e",
-  e2e_decision_reason: "正常代码改动",
-  e2e_reused_sha: "",
-  e2e_checks: ["常规流程检查"],
-  e2e_plan: [{id:"E1", scenario:"常规流程检查", capability_basis:"cli", entrypoint:"scripts/cli.py", preflight_hint:"python3", preserve_first_run:false}],
-  requires_human_decision: false,
-  requirements_coverage: [],
-  blocking_issues: [],
-  non_blocking_notes: []
-}' > "$out"
+case "${FT_MOCK_MODE:-review-with-checks}" in
+  review-with-checks)
+    jq -n '{
+      verdict: "approve",
+      summary: "代码审查通过，但包含运行时必验项。",
+      e2e_decision: "run_e2e",
+      e2e_decision_reason: "涉及运行时主链路",
+      e2e_reused_sha: "",
+      e2e_checks: ["常规流程检查"],
+      e2e_plan: [{id:"E1", scenario:"常规流程检查", capability_basis:"cli", entrypoint:"scripts/cli.py", preflight_hint:"python3", preserve_first_run:false}],
+      requires_human_decision: false,
+      requirements_coverage: [],
+      blocking_issues: [],
+      non_blocking_notes: []
+    }' > "$out"
+    ;;
+  review-skip)
+    jq -n '{
+      verdict: "approve",
+      summary: "轻量改动审查通过，交终审复核。",
+      e2e_decision: "skip_not_needed",
+      e2e_decision_reason: "单测已覆盖",
+      e2e_reused_sha: "",
+      e2e_checks: [],
+      e2e_plan: [],
+      requires_human_decision: false,
+      requirements_coverage: [],
+      blocking_issues: [],
+      non_blocking_notes: []
+    }' > "$out"
+    ;;
+  final-require-e2e)
+    jq -n '{
+      verdict: "require_e2e",
+      summary: "终审复核发现包含运行时行为变更，必须执行实测。",
+      pr_title: "Fast track change",
+      pr_body: "Closes #9",
+      issue_closing_note: "",
+      merge_method: "merge",
+      merge_method_reason: "保留合入记录",
+      checklist: [{item:"运行时改动核对", status:"fail", note:"需实测补验"}],
+      blocking_issues: [{severity:"P1", description:"包含运行时改动需补验", location:"README.md"}],
+      follow_up_issues: [],
+      queue_next_issues: [],
+      non_blocking_notes: []
+    }' > "$out"
+    ;;
+esac
 EOF
 chmod +x "$fixture/ft-bin/codex"
 
 cat > "$fixture/ft-wf/gh-state.sh" <<'EOF'
 #!/usr/bin/bash
 set -euo pipefail
+cur_st="$(cat "$FT_MOCK_DIR/pr-state" 2>/dev/null || printf 'in-review')"
 case "$*" in
   'list-prs open agy:in-review '*)
-    if [[ -f "$FT_MOCK_DIR/done" ]]; then
-      printf '[]\n'
-    else
+    if [[ "$cur_st" == "in-review" ]]; then
       jq -n --arg sha "$E2E_SHA" '[{
         number: 22, title: "Fast track change", body: "Closes #9",
         url: "https://github.com/acme/fast-lib/pull/22",
         headRefName: "feat/visual-fix", baseRefName: "main", headRefOid: $sha,
         labels: [{name: "agy:in-review"}]
       }]'
+    else
+      printf '[]\n'
     fi
     ;;
+  'list-prs open agy:e2e-skipped '*)
+    if [[ "$cur_st" == "e2e-skipped" ]]; then
+      jq -n --arg sha "$E2E_SHA" '[{
+        number: 22, title: "Fast track change", body: "Closes #9",
+        url: "https://github.com/acme/fast-lib/pull/22",
+        isDraft: true, headRefName: "feat/visual-fix", baseRefName: "main", headRefOid: $sha,
+        mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", statusCheckRollup: [],
+        labels: [{name: "agy:e2e-skipped"}]
+      }]'
+    else
+      printf '[]\n'
+    fi
+    ;;
+  'list-prs open agy:e2e-passed '*|'list-prs open agy:ready-to-merge '*|'list-issues open '*)
+    printf '[]\n'
+    ;;
   'get-pr 22')
-    jq -n --arg sha "$E2E_SHA" '{number:22, state:"OPEN", headRefOid:$sha, labels:[{name:"agy:in-review"}]}'
+    jq -n --arg sha "$E2E_SHA" --arg lbl "agy:${cur_st}" '{number:22, state:"OPEN", headRefOid:$sha, labels:[{name:$lbl}]}'
     ;;
   'get-issue 9')
     printf '{"title":"快速通道测试","body":"验收条件：通过单测","state":"OPEN","labels":[]}\n'
@@ -542,14 +704,23 @@ case "$*" in
   'get-pr-comments '*|'get-issue-comments '*)
     printf '[]\n'
     ;;
+  'get-comment pr 22 <!-- codex-review-comment -->')
+    cat "$FT_MOCK_DIR/review-comment.md" 2>/dev/null || true
+    ;;
   'get-comment '*|'get-pr-diff '*)
+    ;;
+  'comment pr 22 - <!-- codex-review-comment -->')
+    cat > "$FT_MOCK_DIR/review-comment.md"
+    ;;
+  'comment pr 22 - <!-- codex-final-gate-comment -->')
+    cat > "$FT_MOCK_DIR/final-comment.md"
     ;;
   'comment '*)
     cat >/dev/null
     ;;
   'set-state pr 22 '*)
+    printf '%s' "$4" > "$FT_MOCK_DIR/pr-state"
     printf '%s\n' "$*" >> "$FT_MOCK_DIR/calls"
-    : > "$FT_MOCK_DIR/done"
     ;;
   'set-state '*)
     printf '%s\n' "$*" >> "$FT_MOCK_DIR/calls"
@@ -562,21 +733,107 @@ esac
 EOF
 chmod +x "$fixture/ft-wf/gh-state.sh"
 
+# 6a. fast-track 评审列出必验场景：必须保留 e2e_checks/e2e_plan 且转 blocked（不清空、不滞留 approved）
+printf 'in-review' > "$fixture/ft-mock/pr-state"
+: > "$fixture/ft-mock/calls"
 (
   export PATH="$fixture/ft-bin:$PATH"
-  export FT_MOCK_DIR="$fixture/ft-mock" E2E_SHA="$E2E_SHA"
+  export FT_MOCK_DIR="$fixture/ft-mock" FT_MOCK_MODE="review-with-checks" E2E_SHA="$E2E_SHA"
   export REPO="acme/fast-lib" REPO_DIR="$fixture/e2e-repo" GONGCAO_HOME="$fixture/ft-home"
   export TASK_BACKEND="github"
   export REVIEW_ENGINE="codex" INIT_LABELS="0" POLL_INTERVAL="1" WORKFLOW_PRESET="fast-track"
-  timeout 25 bash "$fixture/ft-wf/review-loop.sh" >"$fixture/ft-loop.log" 2>&1 &
+  timeout 25 bash "$fixture/ft-wf/review-loop.sh" >"$fixture/ft-loop-a.log" 2>&1 &
   pid=$!
   for _ in $(seq 1 40); do
-    [[ -f "$fixture/ft-mock/done" ]] && break
+    [[ "$(cat "$fixture/ft-mock/pr-state")" != "in-review" ]] && break
     sleep 0.5
   done
+  sleep 0.5
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
 )
-grep -Fxq 'set-state pr 22 e2e-skipped' "$fixture/ft-mock/calls" || fail "fast-track review approve must route directly to e2e-skipped (calls: $(cat "$fixture/ft-mock/calls" 2>/dev/null || true); log: $(cat "$fixture/ft-loop.log"))"
+assert_eq "blocked" "$(cat "$fixture/ft-mock/pr-state")" "fast-track review with required e2e_checks must route to blocked (not approved)"
+! grep -Fxq 'set-state pr 22 approved' "$fixture/ft-mock/calls" || fail "fast-track must NEVER leave PR in unconsumed approved"
+assert_contains "$(cat "$fixture/ft-mock/review-comment.md")" "常规流程检查" "fast-track review must preserve required e2e_checks/e2e_plan"
+
+# 6b. fast-track 完整 Review -> Final Gate 流转：评审 skip_not_needed -> e2e-skipped -> 终审判定 require_e2e -> 明确阻塞（不滞留 approved）
+rm -rf "$fixture/ft-home/state"
+printf 'in-review' > "$fixture/ft-mock/pr-state"
+: > "$fixture/ft-mock/calls"
+(
+  export PATH="$fixture/ft-bin:$PATH"
+  export FT_MOCK_DIR="$fixture/ft-mock" FT_MOCK_MODE="review-skip" E2E_SHA="$E2E_SHA"
+  export REPO="acme/fast-lib" REPO_DIR="$fixture/e2e-repo" GONGCAO_HOME="$fixture/ft-home"
+  export TASK_BACKEND="github"
+  export REVIEW_ENGINE="codex" INIT_LABELS="0" POLL_INTERVAL="1" WORKFLOW_PRESET="fast-track"
+  timeout 25 bash "$fixture/ft-wf/review-loop.sh" >"$fixture/ft-loop-b1.log" 2>&1 &
+  pid=$!
+  for _ in $(seq 1 40); do
+    [[ "$(cat "$fixture/ft-mock/pr-state")" == "e2e-skipped" ]] && break
+    sleep 0.5
+  done
+  sleep 0.5
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+)
+assert_eq "e2e-skipped" "$(cat "$fixture/ft-mock/pr-state")" "fast-track review skip_not_needed must route to e2e-skipped"
+
+(
+  export PATH="$fixture/ft-bin:$PATH"
+  export FT_MOCK_DIR="$fixture/ft-mock" FT_MOCK_MODE="final-require-e2e" E2E_SHA="$E2E_SHA"
+  export REPO="acme/fast-lib" REPO_DIR="$fixture/e2e-repo" GONGCAO_HOME="$fixture/ft-home"
+  export TASK_BACKEND="github"
+  export FINAL_GATE_ENGINE="codex" INIT_LABELS="0" POLL_INTERVAL="1" WORKFLOW_PRESET="fast-track"
+  export AUTO_MERGE="1" REQUIRE_CI_PASS="0" CREATE_FOLLOWUP_ISSUES="0" AUTO_QUEUE_NEXT_ISSUES="0"
+  timeout 25 bash "$fixture/ft-wf/final-gate-loop.sh" >"$fixture/ft-loop-b2.log" 2>&1 &
+  pid=$!
+  for _ in $(seq 1 40); do
+    [[ "$(cat "$fixture/ft-mock/pr-state")" == "blocked" ]] && break
+    sleep 0.5
+  done
+  sleep 0.5
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+)
+assert_eq "blocked" "$(cat "$fixture/ft-mock/pr-state")" "fast-track final-gate require_e2e must route to blocked, not approved"
+! grep -Fxq 'set-state pr 22 approved' "$fixture/ft-mock/calls" || fail "final-gate must NEVER strand PR in approved when e2e stage is disabled"
+grep -Fxq 'set-state issue 9 blocked' "$fixture/ft-mock/calls" || fail "final-gate e2e-disabled block must also update linked issue"
+assert_contains "$(cat "$fixture/ft-mock/final-comment.md")" "未启用独立" "final-gate block comment should explain disabled e2e stage"
+
+# ==============================================================================
+# 7. projects/simonjiao__image_roi_edit/hooks/dev-gate.sh: CLI 自检如实拦截与报告
+# ==============================================================================
+dg_wt="$fixture/dev-gate-wt"
+mkdir -p "$dg_wt/tests" "$dg_wt/scripts"
+cat > "$dg_wt/tests/test_smoke.py" <<'EOF'
+import unittest
+class SmokeTest(unittest.TestCase):
+    def test_ok(self):
+        self.assertEqual(1 + 1, 2)
+EOF
+dg_summary="$fixture/dg-summary.md"
+dg_report="$fixture/dg-report.json"
+
+# 7a. CLI 入口缺失 -> 必须拦截失败，且不得输出 PASS 摘要
+if WT_DIR="$dg_wt" GATE_SUMMARY_FILE="$dg_summary" GATE_REPORT_FILE="$dg_report" \
+   bash "$repo_dir/projects/simonjiao__image_roi_edit/hooks/dev-gate.sh" >/dev/null 2>&1; then
+  fail "dev-gate.sh must fail when scripts/roi_image_edit_cli.py is missing"
+fi
+[[ ! -f "$dg_summary" ]] || fail "dev-gate.sh must NOT write PASS summary when CLI entry is missing"
+
+# 7b. CLI --help 失败 -> 必须拦截失败
+printf 'import sys; sys.exit(2)\n' > "$dg_wt/scripts/roi_image_edit_cli.py"
+if WT_DIR="$dg_wt" GATE_SUMMARY_FILE="$dg_summary" GATE_REPORT_FILE="$dg_report" \
+   bash "$repo_dir/projects/simonjiao__image_roi_edit/hooks/dev-gate.sh" >/dev/null 2>&1; then
+  fail "dev-gate.sh must fail when CLI --help exits non-zero"
+fi
+[[ ! -f "$dg_summary" ]] || fail "dev-gate.sh must NOT write PASS summary when CLI --help fails"
+
+# 7c. CLI --help 与单测均成功 -> 通过并如实记录 PASS
+printf 'import sys; print("usage: roi_image_edit_cli"); sys.exit(0)\n' > "$dg_wt/scripts/roi_image_edit_cli.py"
+WT_DIR="$dg_wt" HEAD_SHA="$E2E_SHA" ISSUE_NUM="1" GATE_SUMMARY_FILE="$dg_summary" GATE_REPORT_FILE="$dg_report" \
+  bash "$repo_dir/projects/simonjiao__image_roi_edit/hooks/dev-gate.sh" >/dev/null
+assert_contains "$(cat "$dg_summary")" 'CLI 入口自检: `scripts/roi_image_edit_cli.py --help` -> **PASS**' "dev-gate summary should record PASS after real check"
+assert_eq "passed" "$(jq -r '.cli_check' "$dg_report")" "dev-gate report should record cli_check=passed"
 
 printf 'workflow decoupling & human-eval visual review tests passed\n'

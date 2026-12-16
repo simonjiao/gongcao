@@ -42,10 +42,113 @@ report_release_progress() {
   printf '%s\n' "$2" | gh_state comment issue "$1" - '<!-- gongcao-release-progress -->'
 }
 
+# 校验自定义 RELEASE_BUILD_CMD 输出契约：
+#   - $OUTPUT_DIR/candidate.json: JSON 对象，candidate_sha == HEAD_SHA，非空 artifacts 数组（相对路径字符串或 {path, sha256?}）
+#   - artifacts 中声明的每个文件均位于 $OUTPUT_DIR 内（禁止绝对路径或 .. 穿越）、存在且非空，若有 sha256 则必须匹配
+#   - $REPORT_FILE (acceptance.json): JSON 对象，candidate_sha == HEAD_SHA，decision 非空字符串，若有 manifest_sha256 则匹配 candidate.json
+verify_custom_release_outputs() {
+  local expected_sha="$1" ci_dir="$2" report_file="$3"
+  local manifest="${ci_dir}/candidate.json"
+  if [[ ! -s "$manifest" ]]; then
+    printf '缺少必需的候选清单 %s' "$manifest"
+    return 1
+  fi
+  if ! jq -e 'type == "object"' "$manifest" >/dev/null 2>&1; then
+    printf '候选清单 %s 不是合法 JSON 对象' "$manifest"
+    return 1
+  fi
+  local got_sha=""
+  got_sha="$(jq -r '.candidate_sha // ""' "$manifest" 2>/dev/null || true)"
+  if [[ "$got_sha" != "$expected_sha" ]]; then
+    printf '候选清单 candidate_sha (%s) 与合入提交 (%s) 不匹配' "${got_sha:-空}" "$expected_sha"
+    return 1
+  fi
+
+  local artifacts_tsv=""
+  if ! artifacts_tsv="$(jq -er '
+    if (.artifacts | type == "array" and length > 0)
+       and all(.artifacts[];
+         (type == "string" and length > 0)
+         or (type == "object" and (.path | type == "string" and length > 0)
+             and ((.sha256 // "") | type == "string"))
+       ) then
+      .artifacts[] | if type == "string" then "\(.)\t" else "\(.path)\t\(.sha256 // "")" end
+    else
+      error("invalid artifacts")
+    end
+  ' "$manifest" 2>/dev/null)"; then
+    printf '候选清单 %s 缺少有效的非空 artifacts 产物声明' "$manifest"
+    return 1
+  fi
+
+  local rel_path="" want_hash="" full_path="" got_hash="" artifact_count=0
+  while IFS=$'\t' read -r rel_path want_hash; do
+    [[ -n "$rel_path" ]] || continue
+    if [[ "$rel_path" == /* || "$rel_path" == ".." || "$rel_path" == ../* || "$rel_path" == */../* || "$rel_path" == */.. ]]; then
+      printf '候选产物路径非法（禁止绝对路径或目录穿越）：%s' "$rel_path"
+      return 1
+    fi
+    full_path="${ci_dir}/${rel_path}"
+    if [[ ! -f "$full_path" || ! -s "$full_path" ]]; then
+      printf '缺少必需发布产物或文件为空：%s' "$rel_path"
+      return 1
+    fi
+    if [[ -n "$want_hash" ]]; then
+      if [[ ! "$want_hash" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        printf '发布产物 %s 的 sha256 声明格式无效：%s' "$rel_path" "$want_hash"
+        return 1
+      fi
+      got_hash="$(sha256sum "$full_path" | awk '{print $1}')"
+      if [[ "${got_hash,,}" != "${want_hash,,}" ]]; then
+        printf '发布产物 %s 的 SHA-256 校验不匹配（预期 %s，实际 %s）' "$rel_path" "$want_hash" "$got_hash"
+        return 1
+      fi
+    fi
+    artifact_count=$((artifact_count + 1))
+  done <<<"$artifacts_tsv"
+
+  if (( artifact_count < 1 )); then
+    printf '候选清单 %s 未声明任何有效发布产物' "$manifest"
+    return 1
+  fi
+
+  if [[ ! -s "$report_file" ]]; then
+    printf '缺少必需的发布报告 %s' "$report_file"
+    return 1
+  fi
+  if ! jq -e 'type == "object"' "$report_file" >/dev/null 2>&1; then
+    printf '发布报告 %s 不是合法 JSON 对象' "$report_file"
+    return 1
+  fi
+  local report_sha="" report_decision="" report_manifest_hash="" actual_manifest_hash=""
+  report_sha="$(jq -r '.candidate_sha // ""' "$report_file" 2>/dev/null || true)"
+  if [[ "$report_sha" != "$expected_sha" ]]; then
+    printf '发布报告 candidate_sha (%s) 与合入提交 (%s) 不匹配' "${report_sha:-空}" "$expected_sha"
+    return 1
+  fi
+  report_decision="$(jq -r 'if (.decision | type == "string") then .decision else "" end' "$report_file" 2>/dev/null || true)"
+  if [[ -z "$report_decision" ]]; then
+    printf '发布报告 %s 缺少有效的 decision 字段' "$report_file"
+    return 1
+  fi
+  report_manifest_hash="$(jq -r 'if (.manifest_sha256 | type == "string") then .manifest_sha256 else "" end' "$report_file" 2>/dev/null || true)"
+  if [[ -n "$report_manifest_hash" ]]; then
+    actual_manifest_hash="$(sha256sum "$manifest" | awk '{print $1}')"
+    if [[ "${actual_manifest_hash,,}" != "${report_manifest_hash,,}" ]]; then
+      printf '发布报告 manifest_sha256 与 candidate.json 实际摘要不匹配'
+      return 1
+    fi
+  fi
+  return 0
+}
+
 prepare_release() (
-  local handoff="$1" dir="${1%/*}" sha short_sha base issue pr source ci report report_tmp digest message blocked_reason
+  local handoff="$1" dir="${1%/*}" sha short_sha base issue pr source ci report report_tmp digest message blocked_reason verify_err
   local start_sec="$SECONDS" was_announced=0
   flock -n 9 || return 0
+  if [[ -f "$dir/blocked-announced" ]]; then
+    return 0
+  fi
   if [[ -f "$dir/announced" ]] \
     && [[ -z "$RELEASE_ACCEPTANCE_RUNNER" || -f "$dir/acceptance-run.log" || -f "$dir/blocked.txt" ]]; then
     return 0
@@ -76,7 +179,7 @@ prepare_release() (
   if [[ -s "$dir/blocked.txt" ]]; then
     :
   elif [[ -n "${RELEASE_BUILD_CMD:-}" ]]; then
-    if [[ ! -s "$ci/candidate.json" && ! -s "$report" ]]; then
+    if [[ ! -s "$ci/candidate.json" || ! -s "$report" ]]; then
       if [[ -e "$ci" ]]; then
         mv -- "$ci" "$(mktemp -d "$dir/ci-interrupted.XXXXXX")/container-ci" || return 1
       fi
@@ -102,6 +205,11 @@ prepare_release() (
         printf '%s\n' '项目发布构建钩子失败，保留原始记录待复核。' > "$dir/blocked.txt"
       fi
     fi
+    if [[ ! -s "$dir/blocked.txt" ]]; then
+      if ! verify_err="$(verify_custom_release_outputs "$sha" "$ci" "$report")"; then
+        printf '项目发布构建钩子输出校验失败：%s。保留原始记录待复核。\n' "$verify_err" > "$dir/blocked.txt"
+      fi
+    fi
   elif [[ ! -f "$source/qa/ci/run.sh" || ! -f "$source/docs/acceptance/release/report-template.json" \
     || ! -f "$source/scripts/release-readiness.py" ]]; then
     printf '%s\n' '合入版本缺少容器 CI、发布报告模板或候选校验入口。' > "$dir/blocked.txt"
@@ -122,7 +230,7 @@ prepare_release() (
     report_release_progress "$issue" "封版 PR #$pr 的发布候选准备受阻。$blocked_reason" || return 1
     gh_state set-state issue "$issue" blocked || return 1
     log_activity "PR #$pr (Issue #$issue) -> blocked (${LABEL_PREFIX}blocked, $((SECONDS - start_sec))s) $blocked_reason"
-    : > "$dir/announced"
+    : > "$dir/blocked-announced"
     return
   fi
 
@@ -170,7 +278,7 @@ prepare_release() (
       report_release_progress "$issue" "封版 PR #$pr（候选 \`$sha\`）的发布验收受阻：$blocked_reason" || return 1
       gh_state set-state issue "$issue" blocked || return 1
       log_activity "PR #$pr (Issue #$issue) -> acceptance-error (${LABEL_PREFIX}blocked, $((SECONDS - start_sec))s) $blocked_reason"
-      : > "$dir/announced"
+      : > "$dir/blocked-announced"
       return
     fi
   fi

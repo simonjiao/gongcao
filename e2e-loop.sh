@@ -69,6 +69,7 @@ CP_BIN="$(resolve_bin cp)"
 MV_BIN="$(resolve_bin mv)"
 RM_BIN="$(resolve_bin rm)"
 FIND_BIN="$(resolve_bin find)"
+SORT_BIN="$(resolve_bin sort)"
 FLOCK_BIN="$(resolve_bin flock)"
 TIMEOUT_BIN="$(resolve_bin timeout)"
 SHA256SUM_BIN="$(resolve_bin sha256sum)"
@@ -911,6 +912,55 @@ record_e2e_attempt() {
     }' >> "$attempts_file"
 }
 
+# 判定图片路径的展示优先级：
+#   输出 "priority"（对比图/拼图/最终图）或 "other"（普通过程图），非支持图片格式返回 1。
+classify_visual_image_path() {
+  local lower="${1,,}"
+  case "$lower" in
+    *.png|*.jpg|*.jpeg|*.webp)
+      case "$lower" in
+        *compare*|*before*after*|*sheet*|*visual*|*final*|*grid*|*diff*|*side*by*side*)
+          printf 'priority'
+          ;;
+        *)
+          printf 'other'
+          ;;
+      esac
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# 将候选文件路径列表筛选为支持的图片，并按「对比图/最终图优先、同组字典序」输出到目标数组。
+collect_prioritized_visual_images() {
+  local -n _out_ref="$1"
+  shift
+  _out_ref=()
+  local -a pri_imgs=() other_imgs=()
+  local p="" cls=""
+  for p in "$@"; do
+    [[ -n "$p" ]] || continue
+    if cls="$(classify_visual_image_path "$p")"; then
+      if [[ "$cls" == "priority" ]]; then
+        pri_imgs+=("$p")
+      else
+        other_imgs+=("$p")
+      fi
+    fi
+  done
+  if (( ${#pri_imgs[@]} > 0 )); then
+    mapfile -t pri_imgs < <(printf '%s\n' "${pri_imgs[@]}" | "${SORT_BIN:-sort}")
+    _out_ref+=("${pri_imgs[@]}")
+  fi
+  if (( ${#other_imgs[@]} > 0 )); then
+    mapfile -t other_imgs < <(printf '%s\n' "${other_imgs[@]}" | "${SORT_BIN:-sort}")
+    _out_ref+=("${other_imgs[@]}")
+  fi
+}
+
 generate_visual_review_html() {
   local artifacts_dir="$1"
   local pr_num="$2"
@@ -919,26 +969,14 @@ generate_visual_review_html() {
   local out_html="${artifacts_dir}/visual-review.html"
   [[ -f "$out_html" ]] && return 0
 
-  local -a pri_imgs=() other_imgs=()
-  local f="" rel="" lower=""
+  local -a raw_files=() ordered_imgs=()
+  local f=""
   while IFS= read -r -d '' f; do
-    rel="${f#${artifacts_dir}/}"
-    lower="${rel,,}"
-    case "$lower" in
-      *.png|*.jpg|*.jpeg|*.webp)
-        case "$lower" in
-          *compare*|*before*after*|*sheet*|*visual*|*final*|*grid*|*diff*|*side*by*side*)
-            pri_imgs+=("$rel")
-            ;;
-          *)
-            other_imgs+=("$rel")
-            ;;
-        esac
-        ;;
-    esac
+    raw_files+=("${f#${artifacts_dir}/}")
   done < <("$FIND_BIN" "$artifacts_dir" -type f -print0 2>/dev/null)
+  (( ${#raw_files[@]} > 0 )) && collect_prioritized_visual_images ordered_imgs "${raw_files[@]}"
 
-  local total=$(( ${#pri_imgs[@]} + ${#other_imgs[@]} ))
+  local total="${#ordered_imgs[@]}"
   (( total > 0 )) || return 0
 
   {
@@ -967,7 +1005,7 @@ generate_visual_review_html() {
 <div class="grid">
 EOF
     local img="" esc_img=""
-    for img in "${pri_imgs[@]}" "${other_imgs[@]}"; do
+    for img in "${ordered_imgs[@]}"; do
       esc_img="${img//&/&amp;}"
       esc_img="${esc_img//</&lt;}"
       esc_img="${esc_img//>/&gt;}"
@@ -1002,26 +1040,14 @@ build_inline_image_previews_md() {
   (( max_imgs > 0 )) || return 0
   [[ -f "$archived_list_file" ]] || return 0
 
-  local -a pri_imgs=() other_imgs=()
-  local af="" lower=""
+  local -a raw_files=() ordered_imgs=()
+  local af=""
   while IFS= read -r af; do
-    [[ -z "$af" ]] && continue
-    lower="${af,,}"
-    case "$lower" in
-      *.png|*.jpg|*.jpeg|*.webp)
-        case "$lower" in
-          *compare*|*before*after*|*sheet*|*visual*|*final*|*grid*|*diff*|*side*by*side*)
-            pri_imgs+=("$af")
-            ;;
-          *)
-            other_imgs+=("$af")
-            ;;
-        esac
-        ;;
-    esac
+    [[ -n "$af" ]] && raw_files+=("$af")
   done < "$archived_list_file"
+  (( ${#raw_files[@]} > 0 )) && collect_prioritized_visual_images ordered_imgs "${raw_files[@]}"
 
-  local total=$(( ${#pri_imgs[@]} + ${#other_imgs[@]} ))
+  local total="${#ordered_imgs[@]}"
   (( total > 0 )) || return 0
 
   local out="" count=0 img="" base="" img_url=""
@@ -1031,7 +1057,7 @@ build_inline_image_previews_md() {
   else
     out+="> 共归档 ${total} 张图片（优先展示对比图/最终图，最多内嵌 ${max_imgs} 张；点击图片可看原图）。"$'\n\n'
   fi
-  for img in "${pri_imgs[@]}" "${other_imgs[@]}"; do
+  for img in "${ordered_imgs[@]}"; do
     (( count >= max_imgs )) && break
     base="${img#artifacts/}"
     img_url="${repo_web_base}/blob/${evidence_sha}/${evidence_rel_dir}/${img}"

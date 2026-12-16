@@ -1129,7 +1129,7 @@ extract_latest_owner_merge_decision() {
       | (($t | length) >= 7) and (($s | startswith($t)) or ($p != "" and ($p | startswith($t))));
     ($sha | ascii_downcase) as $s
     | ($parent | ascii_downcase) as $p
-    | ($allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | ascii_downcase) | map(select(length > 0))) as $allowed_users
+    | ($allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | sub("^@"; "") | ascii_downcase) | map(select(length > 0))) as $allowed_users
     | [
         .[]
         | select(is_authorized($allowed_users))
@@ -1153,11 +1153,78 @@ extract_latest_owner_merge_decision() {
   ' <<<"$comments_json" 2>/dev/null || printf '{}'
 }
 
+# 可靠交接 Owner 退回（/request-changes）：
+#   先持久化 owner-reject-handoff.json，再按步骤推进 PR 评论/状态与关联 Issue 评论/状态；
+#   任一步失败（含进程重启）时均不写去重记录、不删 awaiting_owner.json，下轮或重启后幂等续传。
+publish_owner_rejection_handoff() {
+  local pending_file="$1"
+  [[ -f "$pending_file" ]] || return 0
+  local fdir="${pending_file%/*}"
+  local pnum="" issue_num="" psha="" author="" rej_key="" requeue_issue="false"
+  pnum="$("$JQ_BIN" -r '.pr_number // empty' "$pending_file")" || return 1
+  issue_num="$("$JQ_BIN" -r '.issue_number // ""' "$pending_file")" || return 1
+  psha="$("$JQ_BIN" -r '.head_sha // ""' "$pending_file")" || return 1
+  author="$("$JQ_BIN" -r '.author // ""' "$pending_file")" || return 1
+  rej_key="$("$JQ_BIN" -r '.rej_key // ""' "$pending_file")" || return 1
+  requeue_issue="$("$JQ_BIN" -r 'if .requeue_issue == true then "true" else "false" end' "$pending_file")" || return 1
+  [[ -n "$pnum" && -n "$rej_key" ]] || return 1
+
+  local rej_file="${fdir}/owner_rejections.txt"
+  "$TOUCH_BIN" "$rej_file"
+
+  if ! "$JQ_BIN" -e '.pr_comment_written // false' "$pending_file" >/dev/null 2>&1; then
+    "$JQ_BIN" -r '.comment // ""' "$pending_file" | gh_state comment pr "$pnum" - "$FINAL_GATE_COMMENT_MARKER" || return 1
+    "$JQ_BIN" '.pr_comment_written = true' "$pending_file" > "${pending_file}.tmp" || return 1
+    "$MV_BIN" "${pending_file}.tmp" "$pending_file" || return 1
+  fi
+
+  if ! "$JQ_BIN" -e '.pr_state_written // false' "$pending_file" >/dev/null 2>&1; then
+    gh_state set-state pr "$pnum" changes-requested || return 1
+    "$JQ_BIN" '.pr_state_written = true' "$pending_file" > "${pending_file}.tmp" || return 1
+    "$MV_BIN" "${pending_file}.tmp" "$pending_file" || return 1
+  fi
+
+  if [[ -n "$issue_num" && "$requeue_issue" == "true" ]]; then
+    if ! "$JQ_BIN" -e '.issue_comment_written // false' "$pending_file" >/dev/null 2>&1; then
+      "$JQ_BIN" -r '.comment // ""' "$pending_file" | gh_state comment issue "$issue_num" - "$FINAL_GATE_COMMENT_MARKER" || return 1
+      "$JQ_BIN" '.issue_comment_written = true' "$pending_file" > "${pending_file}.tmp" || return 1
+      "$MV_BIN" "${pending_file}.tmp" "$pending_file" || return 1
+    fi
+    if ! "$JQ_BIN" -e '.issue_state_written // false' "$pending_file" >/dev/null 2>&1; then
+      gh_state set-state issue "$issue_num" changes-requested || return 1
+      "$JQ_BIN" '.issue_state_written = true' "$pending_file" > "${pending_file}.tmp" || return 1
+      "$MV_BIN" "${pending_file}.tmp" "$pending_file" || return 1
+    fi
+  fi
+
+  if ! "$GREP_BIN" -Fxq -- "$rej_key" "$rej_file" 2>/dev/null; then
+    printf '%s\n' "$rej_key" >> "$rej_file" || return 1
+  fi
+  rm -f -- "${fdir}/awaiting_owner.json" "$pending_file" || true
+  printf '[%s] 检测到 @%s 对 PR #%s (%s) 发出 /request-changes，已自动退回 %schanges-requested。\n' \
+    "$("$DATE_BIN" '+%F %T')" "$author" "$pnum" "${psha:0:10}" "$LABEL_PREFIX"
+  printf '[%s] [codex-final-gate] PR #%s (Issue #%s) -> owner-rejected (%schanges-requested, by @%s)\n' \
+    "$("$DATE_BIN" '+%F %T')" "$pnum" "${issue_num:-?}" "$LABEL_PREFIX" "$author" >> "$ACTIVITY_LOG"
+}
+
+retry_pending_owner_rejections() {
+  [[ "$DRY_RUN" != "1" ]] || return 0
+  local pending_file=""
+  for pending_file in "${FINAL_ROOT}"/pr-*/owner-reject-handoff.json; do
+    [[ -f "$pending_file" ]] || continue
+    if ! publish_owner_rejection_handoff "$pending_file"; then
+      printf '[%s] 警告：Owner 退回交接未完成，保留待重试状态：%s\n' \
+        "$("$DATE_BIN" '+%F %T')" "$pending_file" >&2
+    fi
+  done
+}
+
 # 零 Token 轮询处于 agy:ready-to-merge 的 Open PR，响应 Owner 评论指令：
 #   - /approve-merge <sha>（或 OWNER_GO:<sha>） -> 自动切回 e2e-passed/e2e-skipped 由 Final Gate 立即执行合入
 #   - /request-changes <sha> [原因]（或 /reject-merge / OWNER_NOGO） -> 自动切回 changes-requested 交 Dev 返工
 poll_ready_to_merge_owner_decisions() {
   [[ "$DRY_RUN" != "1" ]] || return 0
+  retry_pending_owner_rejections
   local rtm_label="${LABEL_PREFIX}ready-to-merge"
   local rtm_prs_json=""
   if ! rtm_prs_json="$(gh_state list-prs open "$rtm_label" "$PR_LIMIT" 2>/dev/null)" \
@@ -1191,6 +1258,10 @@ poll_ready_to_merge_owner_decisions() {
     issue_num="$(extract_linked_issue "$pbody" "$pbranch")"
 
     if [[ "$action" == "approve" ]]; then
+      # AUTO_MERGE=0 仅停在 ready-to-merge 待人工合并，禁止反复消费批准评论清除 checked_shas 重跑终审
+      if [[ "$AUTO_MERGE" != "1" ]]; then
+        continue
+      fi
       # 若带有 HOLD 标签则仍硬拦截，不自动重新入队合入
       if "$JQ_BIN" -e --arg hold "$HOLD_MERGE_LABEL" 'any(.labels[]?.name; . == $hold)' <<<"$row" >/dev/null 2>&1; then
         continue
@@ -1204,13 +1275,13 @@ poll_ready_to_merge_owner_decisions() {
           requeue_state="$saved_state"
         fi
       fi
-      # 清除该 SHA 的已检记录，确保 Final Gate 立刻承接合入
-      if [[ -f "${fdir}/checked_shas.txt" ]]; then
-        local _tmp_sha="${fdir}/checked_shas.txt.tmp"
-        "$GREP_BIN" -v -F -- "$psha" "${fdir}/checked_shas.txt" > "$_tmp_sha" 2>/dev/null || : > "$_tmp_sha"
-        "$MV_BIN" "$_tmp_sha" "${fdir}/checked_shas.txt"
-      fi
       if gh_state set-state pr "$pnum" "$requeue_state"; then
+        # 切标成功后再清除该 SHA 的已检记录，确保 Final Gate 立刻承接合入
+        if [[ -f "${fdir}/checked_shas.txt" ]]; then
+          local _tmp_sha="${fdir}/checked_shas.txt.tmp"
+          "$GREP_BIN" -v -F -- "$psha" "${fdir}/checked_shas.txt" > "$_tmp_sha" 2>/dev/null || : > "$_tmp_sha"
+          "$MV_BIN" "$_tmp_sha" "${fdir}/checked_shas.txt"
+        fi
         rm -f -- "${fdir}/awaiting_owner.json" || true
         printf '[%s] 检测到 @%s 对 PR #%s (%s) 放行，已自动切回 %s%s 进入终审合入。\n' \
           "$("$DATE_BIN" '+%F %T')" "$author" "$pnum" "${psha:0:10}" "$LABEL_PREFIX" "$requeue_state"
@@ -1218,11 +1289,15 @@ poll_ready_to_merge_owner_decisions() {
           "$("$DATE_BIN" '+%F %T')" "$pnum" "${issue_num:-?}" "$LABEL_PREFIX" "$requeue_state" "$author" >> "$ACTIVITY_LOG"
       fi
     elif [[ "$action" == "reject" ]]; then
-      local rej_key="" rej_file="${fdir}/owner_rejections.txt"
+      local rej_key="" rej_file="${fdir}/owner_rejections.txt" pending_rej="${fdir}/owner-reject-handoff.json"
       rej_key="$(printf '%s\n%s\n%s\n%s' "$psha" "$author" "$created_at" "$body" | "$SHA256SUM_BIN")"
       rej_key="${rej_key%% *}"
       "$TOUCH_BIN" "$rej_file"
       if "$GREP_BIN" -Fxq -- "$rej_key" "$rej_file" 2>/dev/null; then
+        continue
+      fi
+      if [[ -f "$pending_rej" ]] && [[ "$("$JQ_BIN" -r '.rej_key // ""' "$pending_rej" 2>/dev/null || true)" == "$rej_key" ]]; then
+        # 本轮顶部 retry_pending_owner_rejections 已尝试续传并保留待重试状态
         continue
       fi
       local rej_md=""
@@ -1237,18 +1312,32 @@ poll_ready_to_merge_owner_decisions() {
 系统已自动将 PR #${pnum}${issue_num:+ 与关联 Issue #${issue_num}} 切回 \`${LABEL_PREFIX}changes-requested\`，Dev 将携带上述反馈继续返工。
 EOF
 )"
-      printf '%s\n' "$rej_md" | gh_state comment pr "$pnum" - "$FINAL_GATE_COMMENT_MARKER" || true
-      if gh_state set-state pr "$pnum" changes-requested; then
-        if [[ -n "$issue_num" && "$AUTO_REQUEUE_ISSUE" == "1" ]]; then
-          printf '%s\n' "$rej_md" | gh_state comment issue "$issue_num" - "$FINAL_GATE_COMMENT_MARKER" || true
-          gh_state set-state issue "$issue_num" changes-requested || true
-        fi
-        printf '%s\n' "$rej_key" >> "$rej_file"
-        rm -f -- "${fdir}/awaiting_owner.json" || true
-        printf '[%s] 检测到 @%s 对 PR #%s (%s) 发出 /request-changes，已自动退回 %schanges-requested。\n' \
-          "$("$DATE_BIN" '+%F %T')" "$author" "$pnum" "${psha:0:10}" "$LABEL_PREFIX"
-        printf '[%s] [codex-final-gate] PR #%s (Issue #%s) -> owner-rejected (%schanges-requested, by @%s)\n' \
-          "$("$DATE_BIN" '+%F %T')" "$pnum" "${issue_num:-?}" "$LABEL_PREFIX" "$author" >> "$ACTIVITY_LOG"
+      local requeue_issue_json="false"
+      [[ -n "$issue_num" && "$AUTO_REQUEUE_ISSUE" == "1" ]] && requeue_issue_json="true"
+      "$JQ_BIN" -n \
+        --argjson pr_number "$pnum" \
+        --arg issue_number "$issue_num" \
+        --arg head_sha "$psha" \
+        --arg author "$author" \
+        --arg rej_key "$rej_key" \
+        --arg comment "$rej_md" \
+        --argjson requeue_issue "$requeue_issue_json" \
+        '{
+          pr_number: $pr_number,
+          issue_number: $issue_number,
+          head_sha: $head_sha,
+          author: $author,
+          rej_key: $rej_key,
+          comment: $comment,
+          requeue_issue: $requeue_issue,
+          pr_comment_written: false,
+          pr_state_written: false,
+          issue_comment_written: false,
+          issue_state_written: false
+        }' > "${pending_rej}.tmp" && "$MV_BIN" "${pending_rej}.tmp" "$pending_rej" || continue
+      if ! publish_owner_rejection_handoff "$pending_rej"; then
+        printf '[%s] 警告：PR #%s Owner 退回交接未全部落盘，将在下次轮询或重启后自动重试。\n' \
+          "$("$DATE_BIN" '+%F %T')" "$pnum" >&2
       fi
     fi
   done < <("$JQ_BIN" -c --arg rtm_lbl "$rtm_label" 'sort_by(.number) | .[] | select(any(.labels[]?.name; . == $rtm_lbl))' <<<"$rtm_prs_json")
@@ -2382,7 +2471,14 @@ EOF
     fi
   elif [[ "$verdict" == "require_e2e" ]]; then
     record_checked_sha=0
-    if [[ "$review_handoff_sha" == "$head_sha" ]]; then
+    if ! workflow_stage_enabled "e2e"; then
+      final_state="blocked"
+      final_action="${LABEL_PREFIX}blocked (require-e2e-stage-disabled)"
+      extra_notice+=$'\n\n'"> ⚠️ 终审判定当前提交包含需实测的改动（\`require_e2e\`），但当前工作流未启用独立 \`e2e\` 阶段（\`WORKFLOW_STAGES=${WORKFLOW_STAGES}\`），无人消费 \`${LABEL_PREFIX}approved\`。已转为 \`${LABEL_PREFIX}blocked\` 并保留必验要求，请人工完成对应验证后处理，或启用 \`e2e\` 阶段后重新流转。"
+      if [[ -n "$required_checks_section" ]]; then
+        extra_notice+=$'\n\n'"#### 保留的必验场景"$'\n'"${required_checks_section}"
+      fi
+    elif [[ "$review_handoff_sha" == "$head_sha" ]]; then
       final_state="approved"
       final_action="${LABEL_PREFIX}approved (require-e2e)"
       extra_notice+=$'\n\n'"> 终审要求当前提交执行真实 E2E 验收，已交由 E2E 循环处理。"

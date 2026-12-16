@@ -1693,4 +1693,16 @@ assert_calls 1 'set-state issue 58 changes-requested'
 assert_calls 0 'set-state issue 58 in-review'
 [[ ! -s "$fixture/docker-surefire.log" ]] || fail '24d 非法选择器不应触发 docker maven 执行'
 
+# 25. Dev Gate Hook（TAIL_BIN 解析）：失败返工与成功无摘要均能正确提取日志摘录
+set_issue 59 "Dev Gate Hook 失败摘录" "验证失败返工日志；生产参考 2000 行"
+run_dev_loop codex 1 env DEV_GATE_MODE=hook DEV_GATE_CMD='printf "hook-fail-line-1\nhook-fail-detail\n"; exit 1'
+assert_calls 1 'set-state issue 59 changes-requested'
+assert_calls 0 'set-state issue 59 in-review'
+grep -Fq 'hook-fail-detail' "$state_dir/sessions/issue-59/dev-gate-rework.md" || fail '25a Dev Gate 失败返工反馈缺少日志尾摘录'
+
+set_issue 60 "Dev Gate Hook 成功无摘要摘录" "验证成功无摘要日志；生产参考 2000 行"
+run_dev_loop codex 1 env DEV_GATE_MODE=hook DEV_GATE_CMD='printf "hook-ok-line-1\nhook-ok-tail-detail\n"; exit 0'
+assert_calls 1 'set-state issue 60 in-review'
+grep -Fq 'hook-ok-tail-detail' "$state_dir/sessions/issue-60/pr-body.md" || fail '25b Dev Gate 成功无摘要时 PR 正文缺少日志尾摘录'
+
 printf 'issue loop tests passed\n'
