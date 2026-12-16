@@ -98,6 +98,14 @@ assert_eq "2" "$peak" "peak concurrent agents must not exceed GLOBAL_MAX_AGENTS=
 idle_summary="$(GONGCAO_HOME="$guard_home" bash -c 'source "$1/lib/global-guard.sh"; global_agent_slots_summary 2' _ "$repo_dir")"
 assert_eq "0/2" "$idle_summary" "all agent slots must be released after completion"
 
+stderr_after_slot="$(GONGCAO_HOME="$guard_home" bash -c '
+  set -euo pipefail
+  source "$1/lib/global-guard.sh"
+  global_run_with_agent_slot "stderr-check" true
+  printf "STDERR_ALIVE\n" >&2
+' _ "$repo_dir" 2>&1)"
+assert_eq "STDERR_ALIVE" "$stderr_after_slot" "global_run_with_agent_slot must not silence caller stderr"
+
 # ==============================================================================
 # 2. 账号级共享配额冷却验证（同 profile 跨项目联动，不同引擎/不同 profile 隔离）
 # ==============================================================================
@@ -247,6 +255,12 @@ case "$cmd" in
   display-message)
     printf '1\n'
     ;;
+  attach-session)
+    # args: -t <name>
+    s="$2"
+    [[ -f "${state_dir}/${s}" ]] || exit 1
+    printf 'ATTACHED:%s\n' "$s"
+    ;;
   split-window|set-option|select-layout|select-window|send-keys)
     ;;
 esac
@@ -267,11 +281,12 @@ run_start() {
     bash "$repo_dir/start-gongcao.sh" "$@"
 }
 
-# 4a. 缺少 fleet.json 时无参启动必须报错提示
+# 4a. 缺少 fleet.json 时无参启动必须报错提示，且不再引导单项目绕过
 if run_start >"$fixture/missing.out" 2>"$fixture/missing.err"; then
   fail "zero-arg start without fleet.json must fail"
 fi
 assert_contains "$(cat "$fixture/missing.err")" "fleet.example.json" "missing fleet hint"
+assert_not_contains "$(cat "$fixture/missing.err")" "<owner/repo>" "missing fleet hint must not suggest single-project bypass"
 
 # 4b. 超过 3 个 enabled 项目必须拒绝
 cat > "$fleet_home/fleet.json" <<'EOF'
@@ -324,12 +339,65 @@ run_start >"$fixture/fleet-start.out"
 [[ ! -f "$tmux_state/gongcao-acme__p4" ]] || fail "disabled p4 must not start"
 assert_contains "$(cat "$fixture/tmux.log")" "GLOBAL_MAX_AGENTS=3" "GLOBAL_MAX_AGENTS forwarded"
 assert_contains "$(cat "$fixture/tmux.log")" "E2E_RESOURCE_GROUP=gpu" "project env E2E_RESOURCE_GROUP forwarded"
+assert_contains "$(cat "$fixture/tmux.log")" "set-option -w -t gongcao-acme__p1:dev remain-on-exit on" "window remain-on-exit on preserved"
 
-# 4e. 已满 3 个在线项目时，单独启动第 4 个项目必须被拦
-if run_start acme/p4 start >"$fixture/fourth.out" 2>"$fixture/fourth.err"; then
-  fail "single-project start of 4th project when 3/3 online must be rejected"
+# REPO 环境变量不得绕过 fleet.json 触发单项目启动
+REPO="acme/p4" run_start >"$fixture/repo-env.out"
+[[ ! -f "$tmux_state/gongcao-acme__p4" ]] || fail "REPO env must not bypass fleet.json"
+
+# 4e. 禁止外部绕过配置进行单项目 start/stop；保留 attach <owner/repo> 与 status <owner/repo>
+for bad_case in \
+  "acme/p4" \
+  "acme/p4 start" \
+  "acme/p1 stop" \
+  "start acme/p4" \
+  "stop acme/p1"; do
+  read -r -a bad_args <<<"$bad_case"
+  if run_start "${bad_args[@]}" >"$fixture/bad.out" 2>"$fixture/bad.err"; then
+    fail "external single-project command must be rejected: $bad_case"
+  fi
+  assert_contains "$(cat "$fixture/bad.err")" "fleet.json" "rejected command ($bad_case) must mention fleet.json"
+  assert_contains "$(cat "$fixture/bad.err")" "reload" "rejected command ($bad_case) must hint reload"
+done
+[[ -f "$tmux_state/gongcao-acme__p1" ]] || fail "rejected stop must leave p1 running"
+[[ ! -f "$tmux_state/gongcao-acme__p4" ]] || fail "rejected start must not start p4"
+
+if run_start acme/p1 attach >"$fixture/old-att.out" 2>"$fixture/old-att.err"; then
+  fail "legacy '<owner/repo> attach' order must be rejected"
 fi
-assert_contains "$(cat "$fixture/fourth.err")" "已达上限 3" "single start cap error"
+assert_contains "$(cat "$fixture/old-att.err")" "attach acme/p1" "legacy attach hints new syntax"
+
+if run_start acme/p1 status >"$fixture/old-st.out" 2>"$fixture/old-st.err"; then
+  fail "legacy '<owner/repo> status' order must be rejected"
+fi
+assert_contains "$(cat "$fixture/old-st.err")" "status acme/p1" "legacy status hints new syntax"
+
+# attach <owner/repo> 正常接入在线项目，拒绝离线项目与缺参调用
+attach_out="$(run_start attach acme/p1)"
+assert_eq "ATTACHED:gongcao-acme__p1" "$attach_out" "attach online project should exec tmux attach-session"
+assert_contains "$(cat "$fixture/tmux.log")" "attach-session -t gongcao-acme__p1" "tmux attach-session logged"
+if run_start attach acme/p4 >"$fixture/att-off.out" 2>"$fixture/att-off.err"; then
+  fail "attach offline project must fail"
+fi
+assert_contains "$(cat "$fixture/att-off.err")" "未运行" "attach offline error message"
+if run_start attach >"$fixture/att-noarg.out" 2>"$fixture/att-noarg.err"; then
+  fail "attach without repo must fail"
+fi
+
+# status <owner/repo> 可选查看单项目窗口明细；--help 反映纯配置驱动 CLI
+p1_status="$(run_start status acme/p1)"
+assert_contains "$p1_status" "tmux 会话运行中: gongcao-acme__p1" "single project status running"
+assert_contains "$p1_status" "dev" "single project status lists windows"
+if run_start status acme/p4 >"$fixture/st-off.out" 2>"$fixture/st-off.err"; then
+  fail "status of stopped project must return non-zero"
+fi
+assert_contains "$(cat "$fixture/st-off.out")" "tmux 会话未运行: gongcao-acme__p4" "single project status stopped"
+
+help_out="$(run_start --help)"
+assert_contains "$help_out" "attach <owner/repo>" "help documents attach <owner/repo>"
+assert_contains "$help_out" "status <owner/repo>" "help documents status <owner/repo>"
+assert_contains "$help_out" "fleet.json" "help documents fleet.json"
+assert_not_contains "$help_out" "<owner/repo> [start|attach|status|stop]" "help removes legacy single-project syntax"
 
 # 4f. 无参 status 汇总展示
 status_out="$(run_start status)"
@@ -338,7 +406,7 @@ assert_contains "$status_out" "Agent槽位: 0/3" "status agent slots"
 assert_contains "$status_out" "acme/p1" "status lists p1"
 assert_contains "$status_out" "acme/p4" "status lists disabled p4"
 
-# 4g. 修改 fleet.json（关闭 p3、启用 p4），手动 reload 实现 3/3 无缝替换
+# 4g. 修改 fleet.json（关闭 p3、启用 p4）：直接 start 受 3/3 硬上限拦截，reload 先停禁用项再启新增项实现无缝替换
 cat > "$fleet_home/fleet.json" <<'EOF'
 {
   "max_online_projects": 3,
@@ -351,6 +419,12 @@ cat > "$fleet_home/fleet.json" <<'EOF'
   ]
 }
 EOF
+if run_start start >"$fixture/fourth.out" 2>"$fixture/fourth.err"; then
+  fail "start when 3/3 other sessions online must be rejected by runtime hard cap"
+fi
+assert_contains "$(cat "$fixture/fourth.err")" "已达上限 3" "runtime 3/3 hard cap error"
+[[ ! -f "$tmux_state/gongcao-acme__p4" ]] || fail "p4 must not start before reload releases slot"
+
 reload_out="$(run_start reload)"
 assert_contains "$reload_out" "已停止 tmux 会话: gongcao-acme__p3" "reload stops disabled p3"
 assert_contains "$reload_out" "保持运行: acme/p1" "reload keeps p1"
