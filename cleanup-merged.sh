@@ -7,10 +7,17 @@ set -euo pipefail
 #   2. 在 flock 锁保护下安全清理本地对应的 issue-<N> / review-pr-<P> / e2e-pr-<P> / final-pr-<P> worktree
 #      及已合并的本地语义分支 / 遗留 agy/issue-<N> 分支（绝不强删未合并分支）。
 
+AUTO_RELOAD_ORIG_ARGS=("$@")
 SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_SOURCE[0]%/*}" || printf '.')" && pwd)"
 GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
 source "$SCRIPT_DIR/lib/release-handoff.sh"
 source "$SCRIPT_DIR/lib/workflow-config.sh"
+if [[ -f "$SCRIPT_DIR/lib/auto-reload.sh" ]]; then
+  source "$SCRIPT_DIR/lib/auto-reload.sh"
+else
+  auto_reload_init() { :; }
+  auto_reload_check_and_exec() { :; }
+fi
 
 SEARCH_PATH="${PATH}:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
 resolve_bin() {
@@ -344,7 +351,10 @@ run_cleanup_pass() {
 printf '[%s] 启动 cleanup-merged (repo=%s, interval=%ss, once=%s, DRY_RUN=%s)\n' \
   "$("$DATE_BIN" '+%F %T')" "${REPO:-$REPO_SLUG}" "$POLL_INTERVAL" "$ONCE" "$DRY_RUN"
 
+(( ONCE == 0 )) && auto_reload_init "$SCRIPT_DIR"
+
 while true; do
+  (( ONCE == 0 )) && auto_reload_check_and_exec "cleanup-merged.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
   run_cleanup_pass || true
   if (( ONCE == 1 )); then
     break

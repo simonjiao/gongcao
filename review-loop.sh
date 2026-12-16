@@ -5,6 +5,7 @@ set -euo pipefail
 # 监听带 agy:in-review 标签的 PR，结合关联 Issue 要求与 PR diff 进行独立评审，
 # 并通过 gh-state.sh 写回评审报告与状态流转（approved / changes-requested / blocked）。
 
+AUTO_RELOAD_ORIG_ARGS=("$@")
 SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_SOURCE[0]%/*}" || printf '.')" && pwd)"
 GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
 source "$SCRIPT_DIR/lib/release-handoff.sh"
@@ -13,6 +14,12 @@ source "$SCRIPT_DIR/lib/dev-lite-gate.sh"
 source "$SCRIPT_DIR/lib/project-rules.sh"
 source "$SCRIPT_DIR/lib/owner-notes.sh"
 source "$SCRIPT_DIR/lib/workflow-config.sh"
+if [[ -f "$SCRIPT_DIR/lib/auto-reload.sh" ]]; then
+  source "$SCRIPT_DIR/lib/auto-reload.sh"
+else
+  auto_reload_init() { :; }
+  auto_reload_check_and_exec() { :; }
+fi
 
 # 解析所需命令的绝对路径（包含 linuxbrew 路径以定位 codex）
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
@@ -793,8 +800,10 @@ block_invalid_review() {
 consecutive_poll_errors=0
 idle_announced=0
 ACTIVITY_LOG="${STATE_ROOT}/activity.log"
+auto_reload_init "$SCRIPT_DIR"
 
 while true; do
+  auto_reload_check_and_exec "review-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
   if [[ "$INIT_LABELS" == "1" && "$LABELS_READY" == "0" ]]; then
     if gh_state init-labels; then
       LABELS_READY=1

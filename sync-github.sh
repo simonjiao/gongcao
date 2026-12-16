@@ -9,9 +9,16 @@ set -euo pipefail
 # 用法:
 #   REPO=owner/repo ./sync-github.sh [pull|push|sync] [--once]
 
+AUTO_RELOAD_ORIG_ARGS=("$@")
 SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_SOURCE[0]%/*}" || printf '.')" && pwd)"
 GH_STATE_BIN="${GH_STATE_BIN:-${SCRIPT_DIR}/gh-state.sh}"
 TASK_BIN="${TASK_BIN:-${SCRIPT_DIR}/task.sh}"
+if [[ -f "$SCRIPT_DIR/lib/auto-reload.sh" ]]; then
+  source "$SCRIPT_DIR/lib/auto-reload.sh"
+else
+  auto_reload_init() { :; }
+  auto_reload_check_and_exec() { :; }
+fi
 
 SEARCH_PATH="${PATH}:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
 resolve_bin() {
@@ -327,9 +334,12 @@ cmd_push() {
 SYNC_INTERVAL="${SYNC_INTERVAL:-45}"
 
 cmd_loop() {
+  ACTIVITY_LOG="${ACTIVITY_LOG:-${STATE_ROOT}/activity.log}"
+  auto_reload_init "$SCRIPT_DIR"
   printf '[%s] 启动 sync-github 后台同步循环 (repo=%s, interval=%ss, DRY_RUN=%s)\n' \
     "$(date '+%F %T')" "$REPO" "$SYNC_INTERVAL" "$DRY_RUN"
   while true; do
+    auto_reload_check_and_exec "sync-github.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
     if ! cmd_pull; then
       printf '[%s] 警告：sync-github pull 失败，将在 %ss 后重试。\n' "$(date '+%F %T')" "$SYNC_INTERVAL" >&2
     fi

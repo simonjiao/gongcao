@@ -2,8 +2,15 @@
 set -euo pipefail
 
 # 处理已合入的发布任务，复用仓库的容器 CI、报告模板及验收入口。
+AUTO_RELOAD_ORIG_ARGS=("$@")
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/workflow-config.sh"
+if [[ -f "$SCRIPT_DIR/lib/auto-reload.sh" ]]; then
+  source "$SCRIPT_DIR/lib/auto-reload.sh"
+else
+  auto_reload_init() { :; }
+  auto_reload_check_and_exec() { :; }
+fi
 REPO="${REPO:?需要 REPO=owner/repo}"
 GONGCAO_HOME="${GONGCAO_HOME:-$HOME/.gongcao}"
 repo_slug="${REPO//\//__}"
@@ -191,9 +198,11 @@ run_pass() {
 if [[ "${1:-}" == "--once" ]]; then
   run_pass
 else
+  auto_reload_init "$SCRIPT_DIR"
   printf '[%s] 启动 release-loop (repo=%s, interval=%ss, runner=%s)\n' \
     "$(date '+%F %T')" "$REPO" "$POLL_INTERVAL" "${RELEASE_ACCEPTANCE_RUNNER:-(none)}"
   while true; do
+    auto_reload_check_and_exec "release-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
     run_pass
     sleep "$POLL_INTERVAL"
   done

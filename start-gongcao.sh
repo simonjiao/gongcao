@@ -7,6 +7,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_SOURCE[0]%/*}" || printf '.')" && pwd)"
 source "${SCRIPT_DIR}/lib/workflow-config.sh"
+if [[ -f "${SCRIPT_DIR}/lib/auto-reload.sh" ]]; then
+  source "${SCRIPT_DIR}/lib/auto-reload.sh"
+fi
 
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
 resolve_bin() {
@@ -59,6 +62,8 @@ if [[ -z "$REPO_ARG" || "$REPO_ARG" == "-h" || "$REPO_ARG" == "--help" ]]; then
   TASK_BACKEND       任务状态后端: hybrid (默认，本地 + GitHub 同队列混跑并按任务 delivery_mode 自动分流) | github（纯 GitHub） | local（纯本地 SQLite WAL）
   SYNC_INTERVAL      hybrid 模式下 sync-github 后台同步间隔秒数，默认 45
   TASK_PROMPT_CLI    1=即使在 github 后端也向 Agent prompt 注入 task.sh 统一读写说明
+  AUTO_RELOAD_ENABLED 1=启用基于本地 Git tag 的空闲边界自动重载（默认 1；设为 0 则直接运行工作区代码且禁用自动重载）
+  AUTO_RELOAD_TAG    自动重载监听的 tag 规则，默认 v*（按版本排序取最新 tag；也可指定固定移动 tag 如 live）
   DEV_GATE_MODE      Dev 宿主机交接门禁模式: airdb-lite | hook | none（默认按项目自动检测）
   DEV_CONCURRENCY    Dev 并发 worker 数量，默认 2（设为 1 可退回单 worker；设为 2+ 在 dev 窗口自动分屏启动多个并行 worker）
   MAX_INFLIGHT_PRS   可选：下游在途 PR 背压上限（默认 0 不限；仅限流新 todo，changes-requested 返工不受限）
@@ -97,6 +102,12 @@ case "$ACTION" in
   status)
     if "$TMUX_BIN" has-session -t "$SESSION_NAME" 2>/dev/null; then
       printf 'tmux 会话运行中: %s\n' "$SESSION_NAME"
+      if declare -F auto_reload_resolve_tag >/dev/null 2>&1; then
+        _st_tag_pair="$(auto_reload_resolve_tag "${GONGCAO_SOURCE_DIR:-$SCRIPT_DIR}" "${AUTO_RELOAD_TAG:-v*}" 2>/dev/null || true)"
+        if [[ -n "$_st_tag_pair" ]]; then
+          printf '  最新 tag : %s (%s) [pattern=%s]\n' "${_st_tag_pair%%$'\t'*}" "${_st_tag_pair#*$'\t'}" "${AUTO_RELOAD_TAG:-v*}"
+        fi
+      fi
       "$TMUX_BIN" list-windows -t "$SESSION_NAME" -F '  [#{window_index}] #{window_name} (#{window_panes} pane) - #{pane_current_command}'
     else
       printf 'tmux 会话未运行: %s\n' "$SESSION_NAME"
@@ -133,7 +144,35 @@ case "$ACTION" in
     ;;
 
   start)
+    AUTO_RELOAD_ENABLED="${AUTO_RELOAD_ENABLED:-1}"
+    AUTO_RELOAD_TAG="${AUTO_RELOAD_TAG:-v*}"
+    GONGCAO_SOURCE_DIR="${GONGCAO_SOURCE_DIR:-$SCRIPT_DIR}"
+    GONGCAO_RELEASES_DIR="${GONGCAO_RELEASES_DIR:-${GONGCAO_HOME}/runtime-releases}"
+    RUNTIME_DIR="$SCRIPT_DIR"
+    GONGCAO_ACTIVE_TAG=""
+    GONGCAO_ACTIVE_SHA=""
+    AUTO_RELOAD_SKIP_FAILED=""
+    if [[ "$AUTO_RELOAD_ENABLED" == "1" ]] && declare -F auto_reload_resolve_tag >/dev/null 2>&1; then
+      if _boot_pair="$(auto_reload_resolve_tag "$GONGCAO_SOURCE_DIR" "$AUTO_RELOAD_TAG" 2>/dev/null)"; then
+        _boot_tag="${_boot_pair%%$'\t'*}"
+        _boot_sha="${_boot_pair#*$'\t'}"
+        if _boot_dir="$(auto_reload_materialize "$GONGCAO_SOURCE_DIR" "$_boot_tag" "$_boot_sha" "$GONGCAO_RELEASES_DIR")"; then
+          RUNTIME_DIR="$_boot_dir"
+          GONGCAO_ACTIVE_TAG="$_boot_tag"
+          GONGCAO_ACTIVE_SHA="$_boot_sha"
+        else
+          AUTO_RELOAD_SKIP_FAILED="${_boot_tag}:${_boot_sha}"
+          printf '[start-gongcao] 警告：最新 tag %s (%s) 校验失败，暂时回退到当前工作区 %s 启动。\n' \
+            "$_boot_tag" "${_boot_sha:0:10}" "$SCRIPT_DIR" >&2
+        fi
+      fi
+    fi
+
+    # 若以 tag 快照启动，优先使用该快照中的项目配置
+    _orig_script_dir="$SCRIPT_DIR"
+    SCRIPT_DIR="$RUNTIME_DIR"
     load_project_workflow_config "$REPO_SLUG" || exit 2
+    SCRIPT_DIR="$_orig_script_dir"
 
     agent_engine="${AGENT_ENGINE:-agy}"
     dev_engine="${DEV_ENGINE:-$agent_engine}"
@@ -216,7 +255,9 @@ case "$ACTION" in
     "$TOUCH_BIN" "$ACTIVITY_LOG"
 
     # 拼装共享环境前缀
-    env_prefix="REPO=$(printf '%q' "$REPO_ARG") GONGCAO_HOME=$(printf '%q' "$GONGCAO_HOME") DRY_RUN=$(printf '%q' "$DRY_RUN") POLL_INTERVAL=$(printf '%q' "$POLL_INTERVAL") AGENT_ENGINE=$(printf '%q' "$agent_engine") WORKFLOW_PRESET=$(printf '%q' "$WORKFLOW_PRESET") WORKFLOW_STAGES=$(printf '%q' "$WORKFLOW_STAGES")"
+    env_prefix="REPO=$(printf '%q' "$REPO_ARG") GONGCAO_HOME=$(printf '%q' "$GONGCAO_HOME") DRY_RUN=$(printf '%q' "$DRY_RUN") POLL_INTERVAL=$(printf '%q' "$POLL_INTERVAL") AGENT_ENGINE=$(printf '%q' "$agent_engine") WORKFLOW_PRESET=$(printf '%q' "$WORKFLOW_PRESET") WORKFLOW_STAGES=$(printf '%q' "$WORKFLOW_STAGES") AUTO_RELOAD_ENABLED=$(printf '%q' "$AUTO_RELOAD_ENABLED") AUTO_RELOAD_TAG=$(printf '%q' "$AUTO_RELOAD_TAG") GONGCAO_SOURCE_DIR=$(printf '%q' "$GONGCAO_SOURCE_DIR") GONGCAO_RELEASES_DIR=$(printf '%q' "$GONGCAO_RELEASES_DIR") GONGCAO_RELOAD_MANAGED=1 GONGCAO_ACTIVE_TAG=$(printf '%q' "$GONGCAO_ACTIVE_TAG") GONGCAO_ACTIVE_SHA=$(printf '%q' "$GONGCAO_ACTIVE_SHA")"
+    [[ -n "$AUTO_RELOAD_SKIP_FAILED" ]] && env_prefix+=" AUTO_RELOAD_SKIP_FAILED=$(printf '%q' "$AUTO_RELOAD_SKIP_FAILED")"
+    [[ -n "${AUTO_RELOAD_KEEP_RELEASES:-}" ]] && env_prefix+=" AUTO_RELOAD_KEEP_RELEASES=$(printf '%q' "$AUTO_RELOAD_KEEP_RELEASES")"
     [[ -n "$BASE_BRANCH" ]] && env_prefix+=" BASE_BRANCH=$(printf '%q' "$BASE_BRANCH")"
     for name in REPO_DIR REPO_SLUG CODEX_REVIEW_HOME AGY_HOME AGY_REVIEW_HOME AGY_MODEL AGY_EFFORT AGY_DEV_MODEL AGY_REVIEW_MODEL AGY_E2E_MODEL AGY_FINAL_GATE_MODEL AGY_RELEASE_MODEL AGY_EVAL_MODEL AGY_FALLBACK_MODEL AUTO_EVALUATE_ON_MERGE AUTO_EVALUATE_MODE TODO_ALIAS_LABELS DEV_GATE_MODE DEV_GATE_CMD DEV_GATE_CLEANUP_CMD WORKTREE_SETUP_CMD DEV_EXTRA_ADD_DIRS REVIEW_EXTRA_ADD_DIRS DIFF_QA_GLOBS DIFF_TEST_GLOBS DIFF_DOCS_GLOBS ALLOW_SKIP_E2E PROJECT_RULES_DIR TASK_BACKEND SYNC_INTERVAL TASK_PROMPT_CLI TASK_DB TASK_ARTIFACTS_DIR; do
       if [[ -n "${!name:-}" ]]; then
@@ -266,12 +307,12 @@ case "$ACTION" in
           fi
         done
       fi
-      _open_tmux_window "dev" "${dev_env_prefix} DEV_ENGINE=$(printf '%q' "$dev_engine") DEV_WORKER_ID=1 $(printf '%q' "${SCRIPT_DIR}/issue-loop.sh")"
+      _open_tmux_window "dev" "${dev_env_prefix} DEV_ENGINE=$(printf '%q' "$dev_engine") DEV_WORKER_ID=1 $(printf '%q' "${RUNTIME_DIR}/issue-loop.sh")"
       if (( dev_concurrency > 1 )); then
         _dw=2
         while (( _dw <= dev_concurrency )); do
           "$TMUX_BIN" split-window -v -t "${SESSION_NAME}:dev" \
-            "${dev_env_prefix} DEV_ENGINE=$(printf '%q' "$dev_engine") DEV_WORKER_ID=${_dw} $(printf '%q' "${SCRIPT_DIR}/issue-loop.sh")"
+            "${dev_env_prefix} DEV_ENGINE=$(printf '%q' "$dev_engine") DEV_WORKER_ID=${_dw} $(printf '%q' "${RUNTIME_DIR}/issue-loop.sh")"
           _dw=$((_dw + 1))
         done
         "$TMUX_BIN" select-layout -t "${SESSION_NAME}:dev" even-vertical
@@ -279,7 +320,7 @@ case "$ACTION" in
     fi
 
     if workflow_stage_enabled "review"; then
-      _open_tmux_window "review" "${env_prefix} REVIEW_ENGINE=$(printf '%q' "$review_engine") $(printf '%q' "${SCRIPT_DIR}/review-loop.sh")"
+      _open_tmux_window "review" "${env_prefix} REVIEW_ENGINE=$(printf '%q' "$review_engine") $(printf '%q' "${RUNTIME_DIR}/review-loop.sh")"
     fi
 
     if workflow_stage_enabled "e2e"; then
@@ -289,11 +330,11 @@ case "$ACTION" in
           e2e_env_prefix+=" ${name}=$(printf '%q' "${!name}")"
         fi
       done
-      _open_tmux_window "e2e" "${e2e_env_prefix} $(printf '%q' "${SCRIPT_DIR}/e2e-loop.sh")"
+      _open_tmux_window "e2e" "${e2e_env_prefix} $(printf '%q' "${RUNTIME_DIR}/e2e-loop.sh")"
     fi
 
     if workflow_stage_enabled "final-gate"; then
-      _open_tmux_window "final-gate" "${final_env_prefix} $(printf '%q' "${SCRIPT_DIR}/final-gate-loop.sh")"
+      _open_tmux_window "final-gate" "${final_env_prefix} $(printf '%q' "${RUNTIME_DIR}/final-gate-loop.sh")"
     fi
 
     if workflow_stage_enabled "release"; then
@@ -303,20 +344,20 @@ case "$ACTION" in
           release_env_prefix+=" ${name}=$(printf '%q' "${!name}")"
         fi
       done
-      _open_tmux_window "release" "${release_env_prefix} $(printf '%q' "${SCRIPT_DIR}/release-loop.sh")"
+      _open_tmux_window "release" "${release_env_prefix} $(printf '%q' "${RUNTIME_DIR}/release-loop.sh")"
     fi
 
     if workflow_stage_enabled "monitor"; then
       _open_tmux_window "monitor" "$(printf '%q' "$TAIL_BIN") -n 40 -F $(printf '%q' "$ACTIVITY_LOG")"
       "$TMUX_BIN" split-window -v -t "${SESSION_NAME}:monitor" \
-        "${env_prefix} $(printf '%q' "${SCRIPT_DIR}/cleanup-merged.sh")"
+        "${env_prefix} $(printf '%q' "${RUNTIME_DIR}/cleanup-merged.sh")"
       if [[ "${TASK_BACKEND:-github}" == "hybrid" ]]; then
         "$TMUX_BIN" split-window -v -t "${SESSION_NAME}:monitor" \
-          "${env_prefix} $(printf '%q' "${SCRIPT_DIR}/sync-github.sh") loop"
+          "${env_prefix} $(printf '%q' "${RUNTIME_DIR}/sync-github.sh") loop"
         "$TMUX_BIN" select-layout -t "${SESSION_NAME}:monitor" even-vertical
       fi
     elif [[ "${TASK_BACKEND:-github}" == "hybrid" ]]; then
-      _open_tmux_window "sync" "${env_prefix} $(printf '%q' "${SCRIPT_DIR}/sync-github.sh") loop"
+      _open_tmux_window "sync" "${env_prefix} $(printf '%q' "${RUNTIME_DIR}/sync-github.sh") loop"
     fi
 
     if (( _session_started == 0 )); then
@@ -332,7 +373,13 @@ case "$ACTION" in
 
     _win_list="$(printf '%s | ' "${_started_windows[@]}")"
     _win_list="${_win_list% | }"
+    _runtime_ver="working-tree"
+    if [[ -n "$GONGCAO_ACTIVE_TAG" ]]; then
+      _runtime_ver="${GONGCAO_ACTIVE_TAG} (${GONGCAO_ACTIVE_SHA:0:7})"
+    fi
     printf '已启动全链路 tmux 会话: %s\n' "$SESSION_NAME"
+    printf '  运行版本 : %s | auto_reload=%s (tag=%s)\n' \
+      "$_runtime_ver" "$AUTO_RELOAD_ENABLED" "$AUTO_RELOAD_TAG"
     printf '  工作流   : preset=%s | backend=%s | stages=%s | dev_gate=%s | owner_merge_approval=%s | inline_images=%s\n' \
       "$WORKFLOW_PRESET" "${TASK_BACKEND:-hybrid}" "$WORKFLOW_STAGES" "${DEV_GATE_MODE:-none}" "${REQUIRE_OWNER_MERGE_APPROVAL:-0}" "${E2E_INLINE_IMAGE_PREVIEWS:-0}"
     printf '  引擎配置 : dev=%s | review=%s | e2e=%s | final-gate=%s | release=%s\n' \

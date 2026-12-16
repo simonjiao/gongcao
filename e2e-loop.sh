@@ -10,12 +10,19 @@ set -euo pipefail
 #   - return_to_review -> agy:in-review（必验项依赖候选版本尚未支持的能力，交回 Review 核对范围与前置条件）
 #   - blocked          -> agy:blocked（外部权限、产品授权或外部环境故障时写清需要谁做什么并暂停）
 
+AUTO_RELOAD_ORIG_ARGS=("$@")
 SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_SOURCE[0]%/*}" || printf '.')" && pwd)"
 GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
 source "$SCRIPT_DIR/lib/release-handoff.sh"
 source "$SCRIPT_DIR/lib/project-rules.sh"
 source "$SCRIPT_DIR/lib/owner-notes.sh"
 source "$SCRIPT_DIR/lib/workflow-config.sh"
+if [[ -f "$SCRIPT_DIR/lib/auto-reload.sh" ]]; then
+  source "$SCRIPT_DIR/lib/auto-reload.sh"
+else
+  auto_reload_init() { :; }
+  auto_reload_check_and_exec() { :; }
+fi
 
 # 解析所需命令的绝对路径（包含 linuxbrew 路径以定位 codex）
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
@@ -1473,8 +1480,10 @@ declare -A review_cache_keys=() review_cache_times=() review_cache_checks=() rev
 if [[ "$DRY_RUN" != "1" ]]; then
   recover_stale_e2e_leases
 fi
+auto_reload_init "$SCRIPT_DIR"
 
 while true; do
+  auto_reload_check_and_exec "e2e-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
   if [[ "$INIT_LABELS" == "1" && "$LABELS_READY" == "0" ]]; then
     if gh_state init-labels; then
       LABELS_READY=1

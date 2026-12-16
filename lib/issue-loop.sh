@@ -1,6 +1,7 @@
 #!/usr/bin/bash
 set -euo pipefail
 
+AUTO_RELOAD_ORIG_ARGS=("$@")
 DEV_ENGINE="$1"
 DEV_ACTION="${2:-run}"
 SCRIPT_DIR="$(cd -- "${BASH_SOURCE[0]%/*}/.." && pwd)"
@@ -11,6 +12,12 @@ source "$SCRIPT_DIR/lib/dev-lite-gate.sh"
 source "$SCRIPT_DIR/lib/project-rules.sh"
 source "$SCRIPT_DIR/lib/owner-notes.sh"
 source "$SCRIPT_DIR/lib/workflow-config.sh"
+if [[ -f "$SCRIPT_DIR/lib/auto-reload.sh" ]]; then
+  source "$SCRIPT_DIR/lib/auto-reload.sh"
+else
+  auto_reload_init() { :; }
+  auto_reload_check_and_exec() { :; }
+fi
 GONGCAO_HOME="${GONGCAO_HOME:-${HOME}/.gongcao}"
 
 # 解析所需命令的绝对路径（一律全路径调用）
@@ -286,6 +293,15 @@ release_issue_lock() {
   fi
 }
 trap 'release_issue_lock' EXIT
+
+release_dev_locks_for_reload() {
+  release_issue_lock
+  if [[ -n "${dev_lock_fd:-}" ]]; then
+    exec {dev_lock_fd}>&- 2>/dev/null || true
+    dev_lock_fd=""
+  fi
+}
+AUTO_RELOAD_PRE_EXEC_FN="release_dev_locks_for_reload"
 
 # 判断是否完全以 GitHub 状态标签作为队列真相源（人工把标签改回 agy:todo 或 ready-for-agent 时可自动续接）
 is_todo_queue_filter() {
@@ -2156,9 +2172,11 @@ quota_wait_announced=0
 backpressure_announced=0
 ACTIVITY_LOG="${STATE_ROOT}/activity.log"
 QUOTA_COOLDOWN_FILE="${STATE_ROOT}/quota_reset_until.${DEV_ENGINE}"
+auto_reload_init "$SCRIPT_DIR"
 
 while true; do
   release_issue_lock
+  auto_reload_check_and_exec "lib/issue-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
 
   # 若启动时初始化标签失败，在网络恢复后补初始化一次
   if [[ "$GH_SYNC_ENABLED" == "1" && "$INIT_LABELS" == "1" && "$LABELS_READY" == "0" ]]; then
