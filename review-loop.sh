@@ -88,10 +88,11 @@ source "${SCRIPT_DIR}/lib/codex-profile.sh"
 source "${SCRIPT_DIR}/lib/agy-runner.sh"
 # shellcheck source=lib/git-worktree.sh
 source "${SCRIPT_DIR}/lib/git-worktree.sh"
+parse_loop_common_args "review-loop.sh" "$@"
 if [[ "$REVIEW_ENGINE" == "agy" ]]; then
-  init_agy_review_profile "review-loop.sh" "${1:-run}"
+  init_agy_review_profile "review-loop.sh" "$LOOP_ACTION"
 else
-  init_codex_review_profile "review-loop.sh" "${1:-run}"
+  init_codex_review_profile "review-loop.sh" "$LOOP_ACTION"
 fi
 
 REPO="${REPO:-}"                         # 目标 GitHub 仓库 "owner/repo"
@@ -781,11 +782,11 @@ retry_review_handoff() {
   local pending_pr=""
   pending_pr="$("$JQ_BIN" -r '.meta.pr_number // empty' "$pending_file" 2>/dev/null || true)"
   if publish_review "$pending_file"; then
-    "$SLEEP_BIN" 5
+    loop_finish_or_sleep 5 0
   else
     printf '[%s] 警告：PR #%s 评审交接失败，%ss 后重试已保存的报告。\n' \
       "$("$DATE_BIN" '+%F %T')" "${pending_pr:-${pr_num:-?}}" "$POLL_INTERVAL" >&2
-    "$SLEEP_BIN" "$POLL_INTERVAL"
+    loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
   fi
 }
 
@@ -808,10 +809,10 @@ block_invalid_review() {
 consecutive_poll_errors=0
 idle_announced=0
 ACTIVITY_LOG="${STATE_ROOT}/activity.log"
-auto_reload_init "$SCRIPT_DIR"
+(( ONCE == 0 )) && auto_reload_init "$SCRIPT_DIR"
 
 while true; do
-  auto_reload_check_and_exec "review-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
+  (( ONCE == 0 )) && auto_reload_check_and_exec "review-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
 
   _review_profile_dir="${AGY_PROFILE_DIR:-}"
   [[ "$REVIEW_ENGINE" == "codex" ]] && _review_profile_dir="${CODEX_PROFILE_DIR:-}"
@@ -825,7 +826,7 @@ while true; do
       printf '[%s] 空闲等待中（共享账号配额冷却，剩余 %ss）：到期后恢复评审...\n' "$("$DATE_BIN" '+%F %T')" "$_q_rem"
       idle_announced=1
     fi
-    "$SLEEP_BIN" "$_q_chunk"
+    loop_finish_or_sleep "$_q_chunk" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
   if [[ "$INIT_LABELS" == "1" && "$LABELS_READY" == "0" ]]; then
@@ -858,7 +859,7 @@ while true; do
     wait_sec="$(calc_backoff "$consecutive_poll_errors")"
     printf '[%s] 警告：拉取待评审 PR 列表失败（连续第 %d 次），%ss 后重试...\n' \
       "$("$DATE_BIN" '+%F %T')" "$consecutive_poll_errors" "$wait_sec" >&2
-    "$SLEEP_BIN" "$wait_sec"
+    loop_finish_or_sleep "$wait_sec" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
   consecutive_poll_errors=0
@@ -905,7 +906,7 @@ while true; do
       printf '[%s] 空闲等待中：暂无待 %s 评审的 PR（每 %ss 后台轮询一次）...\n' "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$POLL_INTERVAL"
       idle_announced=1
     fi
-    "$SLEEP_BIN" "$POLL_INTERVAL"
+    loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
   idle_announced=0
@@ -942,7 +943,7 @@ EOF
       "$end_ts" "$pr_num" "$mergeable" "$merge_state" "$LABEL_PREFIX"
     printf '[%s] [codex-review] PR #%s (Issue #%s) -> conflict-requeued (%schanges-requested)\n' \
       "$end_ts" "$pr_num" "${issue_num:-?}" "$LABEL_PREFIX" >> "$ACTIVITY_LOG"
-    "$SLEEP_BIN" 5
+    loop_finish_or_sleep 5 0
     continue
   fi
 
@@ -1062,8 +1063,12 @@ EOF
     invalid_count="$("$JQ_BIN" -r .count "$invalid_state")"
     invalid_reason="$("$JQ_BIN" -r .reason "$invalid_state")"
     if (( invalid_count >= 2 )); then
-      block_invalid_review || printf '评审阻塞交接待重试。\n' >&2
-      "$SLEEP_BIN" "$POLL_INTERVAL"
+      if block_invalid_review; then
+        loop_finish_or_sleep "$POLL_INTERVAL" 0
+      else
+        printf '评审阻塞交接待重试。\n' >&2
+        loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
+      fi
       continue
     fi
   fi
@@ -1074,7 +1079,7 @@ EOF
   if ! review_wt="$(prepare_review_worktree "$pr_num" "$head_branch" "$head_sha")"; then
     printf '[%s] 警告：为 PR #%s 准备只读 worktree 失败，%ss 后重试...\n' \
       "$("$DATE_BIN" '+%F %T')" "$pr_num" "$POLL_INTERVAL" >&2
-    "$SLEEP_BIN" "$POLL_INTERVAL"
+    loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
   if [[ -n "${WORKTREE_SETUP_CMD:-}" ]]; then
@@ -1179,7 +1184,7 @@ EOF
       "$end_ts" "$pr_num" "$LABEL_PREFIX" "$review_budget_error" >&2
     printf '[%s] [codex-review] PR #%s (Issue #%s) -> budget-blocked (%sblocked)\n' \
       "$end_ts" "$pr_num" "${issue_num:-?}" "$LABEL_PREFIX" >> "$ACTIVITY_LOG"
-    "$SLEEP_BIN" 5
+    loop_finish_or_sleep 5 0
     continue
   fi
   if [[ -s "$acceptance_dir/repair.json" ]]; then
@@ -1610,19 +1615,26 @@ EOF
       "$JQ_BIN" -n --arg key "$review_key" --arg reason "$invalid_reason" --arg report "$verdict_file" \
         --argjson count "$invalid_count" '{key:$key, count:$count, reason:$reason, report:$report}' > "$invalid_state.tmp"
       "$MV_BIN" -- "$invalid_state.tmp" "$invalid_state"
+      _invalid_blocked_ok=0
       if (( invalid_count == 2 )); then
-        block_invalid_review || printf '评审阻塞交接待重试。\n' >&2
+        if block_invalid_review; then
+          _invalid_blocked_ok=1
+        else
+          printf '评审阻塞交接待重试。\n' >&2
+        fi
       else
         printf '[%s] PR #%s 报告被拒收，下一次仅修正报告：%s。\n' "$("$DATE_BIN" '+%F %T')" "$pr_num" "$invalid_reason" >&2
       fi
     elif (( codex_rc == 124 )); then
+      _invalid_blocked_ok=0
       printf '[%s] 警告：%s 评审 PR #%s 超时（上限 %s，日志：%s），%ss 后重试...\n' \
         "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "$CODEX_TIMEOUT" "$events_file" "$POLL_INTERVAL" >&2
     else
+      _invalid_blocked_ok=0
       printf '[%s] 警告：%s 评审 PR #%s 失败或输出不符合 Schema（exit=%d，未记录该 SHA，日志：%s），%ss 后重试...\n' \
         "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "$codex_rc" "$events_file" "$POLL_INTERVAL" >&2
     fi
-    "$SLEEP_BIN" "$POLL_INTERVAL"
+    loop_finish_or_sleep "$POLL_INTERVAL" "$(( _invalid_blocked_ok ? 0 : ONCE_IDLE_EXIT_CODE ))"
     continue
   fi
 
@@ -1690,7 +1702,7 @@ EOF
            ' "$verdict_file" >/dev/null; then
           printf '[%s] 警告：PR #%s 的实测条款引用了锁定基线之外的场景，保留复审并重试。\n' \
             "$("$DATE_BIN" '+%F %T')" "$pr_num" >&2
-          "$SLEEP_BIN" "$POLL_INTERVAL"
+          loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
           continue
         fi
         extra_notice+=$'\n\n'"> 🔒 宿主机 \`e2e_checks\` 防漂移保护（含 \`e2e_plan\`）：关联 Issue 正文未更新且非 E2E \`return_to_review\` 交接，已忽略本轮复审对必验项或计划编号的改写/扩写并继续沿用既往批准基线。"

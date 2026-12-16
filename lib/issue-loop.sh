@@ -2,8 +2,8 @@
 set -euo pipefail
 
 AUTO_RELOAD_ORIG_ARGS=("$@")
-DEV_ENGINE="$1"
-DEV_ACTION="${2:-run}"
+DEV_ENGINE="${1:-}"
+shift || true
 SCRIPT_DIR="$(cd -- "${BASH_SOURCE[0]%/*}/.." && pwd)"
 GH_STATE_BIN="${SCRIPT_DIR}/gh-state.sh"
 source "$SCRIPT_DIR/lib/release-handoff.sh"
@@ -75,6 +75,8 @@ case "$DEV_ENGINE" in
 esac
 
 MKDIR_BIN="$(resolve_bin mkdir)"
+parse_loop_common_args "${DEV_ENGINE}-issue-loop.sh" "$@"
+DEV_ACTION="$LOOP_ACTION"
 profile_dir="${GONGCAO_HOME}/${DEV_ENGINE}"
 case "$DEV_ACTION" in
   login)
@@ -88,7 +90,7 @@ case "$DEV_ACTION" in
     fi
     ;;
   *)
-    printf '用法：%s-issue-loop.sh [login]\n' "$DEV_ENGINE" >&2
+    printf '用法：%s-issue-loop.sh [login|--once]\n' "$DEV_ENGINE" >&2
     exit 2
     ;;
 esac
@@ -298,20 +300,19 @@ fi
 issue_lock_fd=""
 release_issue_lock() {
   if [[ -n "${issue_lock_fd:-}" ]]; then
-    exec {issue_lock_fd}>&- 2>/dev/null || true
+    { exec {issue_lock_fd}>&-; } 2>/dev/null || true
     issue_lock_fd=""
   fi
 }
-trap 'release_issue_lock; global_release_all_guards' EXIT
-
 release_dev_locks_for_reload() {
   release_issue_lock
   global_release_all_guards
   if [[ -n "${dev_lock_fd:-}" ]]; then
-    exec {dev_lock_fd}>&- 2>/dev/null || true
+    { exec {dev_lock_fd}>&-; } 2>/dev/null || true
     dev_lock_fd=""
   fi
 }
+trap 'release_dev_locks_for_reload' EXIT
 AUTO_RELOAD_PRE_EXEC_FN="release_dev_locks_for_reload"
 
 # 判断是否完全以 GitHub 状态标签作为队列真相源（人工把标签改回 agy:todo 或 ready-for-agent 时可自动续接）
@@ -2186,11 +2187,11 @@ quota_wait_announced=0
 backpressure_announced=0
 ACTIVITY_LOG="${STATE_ROOT}/activity.log"
 QUOTA_COOLDOWN_FILE="${STATE_ROOT}/quota_reset_until.${DEV_ENGINE}"
-auto_reload_init "$SCRIPT_DIR"
+(( ONCE == 0 )) && auto_reload_init "$SCRIPT_DIR"
 
 while true; do
   release_issue_lock
-  auto_reload_check_and_exec "lib/issue-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
+  (( ONCE == 0 )) && auto_reload_check_and_exec "lib/issue-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
 
   # 若启动时初始化标签失败，在网络恢复后补初始化一次
   if [[ "$GH_SYNC_ENABLED" == "1" && "$INIT_LABELS" == "1" && "$LABELS_READY" == "0" ]]; then
@@ -2216,7 +2217,7 @@ while true; do
     idle_announced=0
     chunk=$(( remain < POLL_INTERVAL ? remain : POLL_INTERVAL ))
     (( chunk < 1 )) && chunk=1
-    "$SLEEP_BIN" "$chunk"
+    loop_finish_or_sleep "$chunk" "$ONCE_IDLE_EXIT_CODE"
     continue
   elif (( _had_quota_file == 1 || quota_wait_announced == 1 )); then
     global_quota_clear "$DEV_ENGINE" "$profile_dir" "$QUOTA_COOLDOWN_FILE"
@@ -2317,7 +2318,7 @@ while true; do
     wait_sec="$(calc_backoff "$consecutive_poll_errors")"
     printf '[%s] 警告：拉取 issue 列表失败（连续第 %d 次），%ss 后重试...\n' \
       "$("$DATE_BIN" '+%F %T')" "$consecutive_poll_errors" "$wait_sec" >&2
-    "$SLEEP_BIN" "$wait_sec"
+    loop_finish_or_sleep "$wait_sec" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
   consecutive_poll_errors=0
@@ -2338,7 +2339,7 @@ while true; do
         idle_announced=1
       fi
     fi
-    "$SLEEP_BIN" "$POLL_INTERVAL"
+    loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
   idle_announced=0
@@ -2491,13 +2492,13 @@ while true; do
         "$("$DATE_BIN" '+%F %T')" "$DEV_ENGINE" "$number" "$LABEL_PREFIX" "$((SECONDS - task_start_sec))" "${existing_pr_url:-$branch}" >> "$ACTIVITY_LOG"
       "$RM_BIN" -f -- "$wt_prep_fail_file" 2>/dev/null || true
       release_issue_lock
-      "$SLEEP_BIN" 5
+      loop_finish_or_sleep 5 0
       continue
     fi
     release_issue_lock
     printf '[%s] 警告：为 Issue #%s 准备 worktree 失败（第 %d/%d 次），%ss 后重试...\n' \
       "$("$DATE_BIN" '+%F %T')" "$number" "$wt_fail_cnt" "$max_wt_retries" "$POLL_INTERVAL" >&2
-    "$SLEEP_BIN" "$POLL_INTERVAL"
+    loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
   "$RM_BIN" -f -- "$wt_prep_fail_file" "$wt_prep_err_file" 2>/dev/null || true
@@ -2557,7 +2558,7 @@ while true; do
     printf '[%s] [%s-dev] Issue #%s -> %sblocked (%ds) %s\n' \
       "$("$DATE_BIN" '+%F %T')" "$DEV_ENGINE" "$number" "$LABEL_PREFIX" "$((SECONDS - task_start_sec))" "${existing_pr_url:-$branch}" >> "$ACTIVITY_LOG"
     release_issue_lock
-    "$SLEEP_BIN" 5
+    loop_finish_or_sleep 5 0
     continue
   fi
 
@@ -2569,7 +2570,7 @@ while true; do
     release_issue_lock
     printf '[%s] 警告：为 Issue #%s 同步主干 %s 失败，%ss 后重试...\n' \
       "$("$DATE_BIN" '+%F %T')" "$number" "$base_ref" "$POLL_INTERVAL" >&2
-    "$SLEEP_BIN" "$POLL_INTERVAL"
+    loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
     continue
   fi
   acceptance_base_sha="$("$GIT_BIN" -C "$wt_dir" rev-parse HEAD 2>/dev/null || true)"
@@ -2641,7 +2642,7 @@ while true; do
       release_issue_lock
       printf '[%s] 警告：认领 Issue #%s（切换 in-progress）失败，%ss 后重试...\n' \
         "$("$DATE_BIN" '+%F %T')" "$number" "$POLL_INTERVAL" >&2
-      "$SLEEP_BIN" "$POLL_INTERVAL"
+      loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
       continue
     fi
     post_status_comment issue "$number" "in-progress" "$branch" "$existing_session_id" "" \
@@ -3492,5 +3493,5 @@ EOF
     "$end_ts" "$DEV_ENGINE" "$number" "$LABEL_PREFIX" "$final_status" "$total_elapsed" "${pr_url:-$branch}" >> "$ACTIVITY_LOG"
 
   release_issue_lock
-  "$SLEEP_BIN" 5
+  loop_finish_or_sleep 5 0
 done
