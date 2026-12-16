@@ -95,6 +95,7 @@ render_issue_json() {
         title: $t.title,
         body: ($t.description // ""),
         state: (if $closed then "CLOSED" else "OPEN" end),
+        priority: (($t.priority // 0) | tonumber),
         labels: (
           [{name: ($prefix + $t.state)}]
           + [($t.labels // [])[] | {name: .}]
@@ -159,6 +160,7 @@ render_pr_json() {
         title: (if $pr_title != "" then $pr_title else $t.title end),
         body: $pr_body,
         state: $pr_state,
+        priority: (($t.priority // 0) | tonumber),
         isDraft: (if $pr_ready == "true" or $t.state == "done" then false else true end),
         headRefName: $t.branch,
         baseRefName: $base_branch,

@@ -1575,7 +1575,7 @@ while true; do
   fi
   consecutive_poll_errors=0
 
-  # 按编号顺序选取尚未实测的提交与必验场景（或有待续完交接的 PR）。
+  # 按优先级降序、编号升序选取尚未实测的提交与必验场景（或有待续完交接的 PR）。
   next_pr_json=""
   required_plan="[]"
   while IFS= read -r row; do
@@ -1634,7 +1634,7 @@ while true; do
     fi
     next_pr_json="$row"
     break
-  done < <("$JQ_BIN" -c 'sort_by(.number) | .[]' <<<"$prs_json")
+  done < <("$JQ_BIN" -c 'sort_by(-(.priority // 0), .number) | .[]' <<<"$prs_json")
 
   acceptance_snapshot_json="null"
   acceptance_body_sha=""
@@ -1676,7 +1676,7 @@ while true; do
         next_pr_json="$("$JQ_BIN" -c --slurpfile a "$acceptance_file" '. + {headRefOid:$a[0].sha,headRefName:$a[0].branch,baseRefName:$a[0].branch}' <<<"$row")"
         subject_kind=issue
         break
-      done < <("$JQ_BIN" -c 'sort_by(.number)[]' <<<"$issue_rows")
+      done < <("$JQ_BIN" -c 'sort_by(-(.priority // 0), .number) | .[]' <<<"$issue_rows")
     fi
   fi
   if [[ -z "$next_pr_json" ]]; then

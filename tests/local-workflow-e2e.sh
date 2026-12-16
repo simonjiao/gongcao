@@ -475,4 +475,69 @@ hyb_fu_out="$(hyb_env "$repo_dir/local-state.sh" create-issue "Hybrid follow-up"
 assert_contains "$hyb_fu_out" "https://github.com/acme/hybrid-demo/issues/199" "hybrid create-issue must delegate to remote GitHub"
 grep -q '^create-issue Hybrid follow-up ' "$fixture/hyb-mock/remote-calls" || fail "hybrid create-issue should invoke remote gh-state"
 
-printf 'local workflow E2E + sync-github + hybrid mixed-queue tests passed\n'
+# ==============================================================================
+# PART 4: SQLite priority 透出（render_issue_json / render_pr_json）与认领排序回归验证
+# ==============================================================================
+PRIO_STATE="$fixture/home/state/priority-demo"
+prio_env() {
+  GONGCAO_HOME="$fixture/home" \
+  REPO_DIR="$fixture/local-repo" \
+  REPO_SLUG="priority-demo" \
+  STATE_ROOT="$PRIO_STATE" \
+  TASK_BACKEND="local" \
+    "$@"
+}
+
+prio_low_id="$(jq -r '.id' <<<"$(prio_env "$repo_dir/task.sh" create --title "低优先级小编号任务" --priority 0)")"
+prio_high_id="$(jq -r '.id' <<<"$(prio_env "$repo_dir/task.sh" create --title "高优先级插队任务" --priority 100)")"
+prio_tie_id="$(jq -r '.id' <<<"$(prio_env "$repo_dir/task.sh" create --title "同优先级大编号任务")")"
+(( prio_low_id < prio_high_id && prio_high_id < prio_tie_id )) || fail "expected ascending task ids for priority test"
+
+# 4.1 local-state.sh list-issues / get-issue 透出整型 priority 并按 priority DESC, id ASC 排序
+prio_issues_json="$(prio_env "$repo_dir/local-state.sh" list-issues open "agy:todo" 20)"
+assert_eq "${prio_high_id},${prio_low_id},${prio_tie_id}" \
+  "$(jq -r 'map(.number) | join(",")' <<<"$prio_issues_json")" \
+  "list-issues must place higher priority larger id before lower priority smaller id"
+assert_eq "100,0,0" \
+  "$(jq -r 'map(.priority) | join(",")' <<<"$prio_issues_json")" \
+  "list-issues must expose integer priority values"
+jq -e 'all(.[]; (.priority | type) == "number")' >/dev/null <<<"$prio_issues_json" \
+  || fail "list-issues priority field must be JSON number"
+assert_eq "100" "$(jq -r '.priority' <<<"$(prio_env "$repo_dir/local-state.sh" get-issue "$prio_high_id")")" "get-issue exposes priority=100"
+assert_eq "0" "$(jq -r '.priority' <<<"$(prio_env "$repo_dir/local-state.sh" get-issue "$prio_low_id")")" "get-issue exposes default priority=0"
+
+# 4.2 sort_by(-(.priority // 0), .number) 在乱序输入下优先选中高优先级大编号，并对纯 GitHub JSON 回退为按编号升序
+assert_eq "$prio_high_id" \
+  "$(jq -r 'reverse | sort_by(-(.priority // 0), .number) | .[0].number' <<<"$prio_issues_json")" \
+  "sort_by(-(.priority // 0), .number) must pick high priority larger id first"
+assert_eq "7,9" \
+  "$(jq -r 'sort_by(-(.priority // 0), .number) | map(.number) | join(",")' <<<'[{"number":9,"title":"gh-9"},{"number":7,"title":"gh-7"}]')" \
+  "pure GitHub JSON without priority must fall back to ascending number order"
+
+# 4.3 local-state.sh list-prs / get-pr 同样透出整型 priority 并被 sort_by(-(.priority // 0), .number) 优先选中
+prio_env "$repo_dir/local-state.sh" ensure-pr "$prio_low_id" "feat/fix-roi-edge" "main" "PR low" "$pr_body_tmp" >/dev/null
+prio_env "$repo_dir/local-state.sh" ensure-pr "$prio_high_id" "feat/fix-roi-edge" "main" "PR high" "$pr_body_tmp" >/dev/null
+prio_prs_json="$(prio_env "$repo_dir/local-state.sh" list-prs open "agy:in-review" 20)"
+assert_eq "${prio_high_id},${prio_low_id}" \
+  "$(jq -r 'map(.number) | join(",")' <<<"$prio_prs_json")" \
+  "list-prs must place higher priority PR before lower priority smaller id"
+assert_eq "100,0" \
+  "$(jq -r 'map(.priority) | join(",")' <<<"$prio_prs_json")" \
+  "list-prs must expose integer priority values"
+jq -e 'all(.[]; (.priority | type) == "number")' >/dev/null <<<"$prio_prs_json" \
+  || fail "list-prs priority field must be JSON number"
+assert_eq "$prio_high_id" \
+  "$(jq -r 'reverse | sort_by(-(.priority // 0), .number) | .[0].number' <<<"$prio_prs_json")" \
+  "PR claim sort_by must pick high priority larger id first"
+assert_eq "100" "$(jq -r '.priority' <<<"$(prio_env "$repo_dir/local-state.sh" get-pr "$prio_high_id")")" "get-pr exposes priority=100"
+assert_eq "0" "$(jq -r '.priority' <<<"$(prio_env "$repo_dir/local-state.sh" get-pr "$prio_low_id")")" "get-pr exposes default priority=0"
+
+# 4.4 守卫：Dev 与下游循环认领排序均采用 sort_by(-(.priority // 0), .number)，不再硬编码 sort_by(.number)
+for loop_script in "$repo_dir/lib/issue-loop.sh" "$repo_dir/review-loop.sh" "$repo_dir/e2e-loop.sh" "$repo_dir/final-gate-loop.sh"; do
+  grep -Fq 'sort_by(-(.priority // 0), .number)' "$loop_script" \
+    || fail "${loop_script##*/} must sort claim queue by -(.priority // 0), .number"
+  ! grep -Fq 'sort_by(.number)' "$loop_script" \
+    || fail "${loop_script##*/} must not hardcode sort_by(.number)"
+done
+
+printf 'local workflow E2E + sync-github + hybrid mixed-queue + priority scheduling tests passed\n'
