@@ -249,6 +249,12 @@ load_project_workflow_config() {
     _gongcao_set_if_unlocked GIT_FETCH "0"
     _gongcao_set_if_unlocked AUTO_CLONE "0"
   fi
+  if [[ -n "${ONCE+x}" ]]; then
+    [[ "$ONCE" == "1" ]] || ONCE=0
+  fi
+  if [[ -n "${ONCE_IDLE_EXIT_CODE+x}" ]]; then
+    [[ "$ONCE_IDLE_EXIT_CODE" =~ ^[0-9]+$ ]] || ONCE_IDLE_EXIT_CODE=0
+  fi
   export TASK_BACKEND
 }
 
@@ -296,6 +302,47 @@ resolve_state_backend() {
   export GH_STATE_BIN
 }
 
+# 解析核心 Agent 循环公共参数（login / run / --once / -h|--help）与 ONCE / ONCE_IDLE_EXIT_CODE 环境变量。
+parse_loop_common_args() {
+  local usage_cmd="$1"
+  shift || true
+  LOOP_ACTION="run"
+  ONCE="${ONCE:-0}"
+  ONCE_IDLE_EXIT_CODE="${ONCE_IDLE_EXIT_CODE:-0}"
+  local _arg=""
+  for _arg in "$@"; do
+    case "$_arg" in
+      login) LOOP_ACTION="login" ;;
+      run) LOOP_ACTION="run" ;;
+      --once)
+        ONCE=1
+        _GONGCAO_LOCKED_KEYS["ONCE"]=1
+        ;;
+      -h|--help)
+        printf '用法：%s [login|--once]\n' "$usage_cmd"
+        exit 0
+        ;;
+      *)
+        printf '用法：%s [login|--once]\n' "$usage_cmd" >&2
+        exit 2
+        ;;
+    esac
+  done
+  [[ "$ONCE" == "1" ]] || ONCE=0
+  [[ "$ONCE_IDLE_EXIT_CODE" =~ ^[0-9]+$ ]] || ONCE_IDLE_EXIT_CODE=0
+}
+
+# 单次模式（ONCE=1）下跳过休眠直接干净退出（触发 EXIT trap 释放全部锁与守卫）；常驻模式按原样休眠。
+loop_finish_or_sleep() {
+  local sleep_sec="$1"
+  local once_rc="${2:-0}"
+  if [[ "${ONCE:-0}" == "1" ]]; then
+    [[ "$once_rc" =~ ^[0-9]+$ ]] || once_rc=0
+    exit "$once_rc"
+  fi
+  "${SLEEP_BIN:-sleep}" "$sleep_sec"
+}
+
 render_agent_task_cli_prompt() {
   local stage="$1"
   local task_id="$2"
@@ -335,45 +382,4 @@ run_worktree_setup_hook() {
   SUBJECT_ID="$subject_id" \
   HEAD_SHA="$head_sha" \
     bash -lc "$WORKTREE_SETUP_CMD"
-}
-
-# 解析核心 Agent 循环公共参数（login / run / --once / -h|--help）与 ONCE / ONCE_IDLE_EXIT_CODE 环境变量。
-parse_loop_common_args() {
-  local usage_cmd="$1"
-  shift || true
-  LOOP_ACTION="run"
-  ONCE="${ONCE:-0}"
-  ONCE_IDLE_EXIT_CODE="${ONCE_IDLE_EXIT_CODE:-0}"
-  local _arg=""
-  for _arg in "$@"; do
-    case "$_arg" in
-      login) LOOP_ACTION="login" ;;
-      run) LOOP_ACTION="run" ;;
-      --once)
-        ONCE=1
-        _GONGCAO_LOCKED_KEYS["ONCE"]=1
-        ;;
-      -h|--help)
-        printf '用法：%s [login|--once]\n' "$usage_cmd"
-        exit 0
-        ;;
-      *)
-        printf '用法：%s [login|--once]\n' "$usage_cmd" >&2
-        exit 2
-        ;;
-    esac
-  done
-  [[ "$ONCE" == "1" ]] || ONCE=0
-  [[ "$ONCE_IDLE_EXIT_CODE" =~ ^[0-9]+$ ]] || ONCE_IDLE_EXIT_CODE=0
-}
-
-# 单次模式（ONCE=1）下跳过休眠直接干净退出（触发 EXIT trap 释放全部锁与守卫）；常驻模式按原样休眠。
-loop_finish_or_sleep() {
-  local sleep_sec="$1"
-  local once_rc="${2:-0}"
-  if (( ${ONCE:-0} == 1 )); then
-    [[ "$once_rc" =~ ^[0-9]+$ ]] || once_rc=0
-    exit "$once_rc"
-  fi
-  "${SLEEP_BIN:-sleep}" "$sleep_sec"
 }
