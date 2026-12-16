@@ -237,7 +237,7 @@ global_agent_slot_acquire() {
         fi
         return 0
       fi
-      exec {fd}>&- || true
+      { exec {fd}>&-; } 2>/dev/null || true
       slot=$((slot + 1))
     done
 
@@ -258,7 +258,7 @@ global_agent_slot_release() {
     _GLOBAL_AGENT_SLOT_OWNER_FILE=""
   fi
   if [[ -n "${_GLOBAL_AGENT_SLOT_FD:-}" ]]; then
-    exec {_GLOBAL_AGENT_SLOT_FD}>&- || true
+    { exec {_GLOBAL_AGENT_SLOT_FD}>&-; } 2>/dev/null || true
     _GLOBAL_AGENT_SLOT_FD=""
     _GLOBAL_AGENT_SLOT_NUM=""
   fi
@@ -287,9 +287,9 @@ global_agent_slots_summary() {
     if [[ -f "$lock_path" ]]; then
       exec {fd}>>"$lock_path"
       if "$flock_bin" -n "$fd"; then
-        exec {fd}>&- || true
+        { exec {fd}>&-; } 2>/dev/null || true
       else
-        exec {fd}>&- || true
+        { exec {fd}>&-; } 2>/dev/null || true
         used=$((used + 1))
         owner_file="${locks_dir}/agent-slot-${slot}.owner"
         owner_info=""
@@ -358,7 +358,7 @@ global_resource_lock_release() {
     _GLOBAL_RESOURCE_OWNER_FILE=""
   fi
   if [[ -n "${_GLOBAL_RESOURCE_FD:-}" ]]; then
-    exec {_GLOBAL_RESOURCE_FD}>&- || true
+    { exec {_GLOBAL_RESOURCE_FD}>&-; } 2>/dev/null || true
     _GLOBAL_RESOURCE_FD=""
   fi
 }
