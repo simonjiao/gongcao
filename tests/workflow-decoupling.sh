@@ -1,5 +1,6 @@
 #!/usr/bin/bash
 set -euo pipefail
+unset WORKFLOW_PRESET WORKFLOW_STAGES REPO_SLUG
 
 repo_dir="$(cd -- "${BASH_SOURCE[0]%/*}/.." && pwd)"
 fixture="$(mktemp -d)"
@@ -672,6 +673,12 @@ case "${FT_MOCK_MODE:-review-with-checks}" in
       non_blocking_notes: []
     }' > "$out"
     ;;
+  review-run-empty-checks)
+    jq -n '{verdict:"approve", summary:"保守建议跑 E2E，但未列出具体必验场景。", e2e_decision:"run_e2e", e2e_decision_reason:"保守建议实测", e2e_reused_sha:"", e2e_checks:[], e2e_plan:[], requires_human_decision:false, requirements_coverage:[], blocking_issues:[], non_blocking_notes:[]}' > "$out"
+    ;;
+  final-merge)
+    jq -n '{verdict:"merge", summary:"无必验项且代码与单测完备，准予合入。", pr_title:"Fast track change", pr_body:"Closes #9", issue_closing_note:"快速通道已合入。", merge_method:"merge", merge_method_reason:"保留合入记录", checklist:[{item:"单测与改动核对", status:"pass", note:"验证通过"}], blocking_issues:[], follow_up_issues:[], queue_next_issues:[], non_blocking_notes:[]}' > "$out"
+    ;;
   final-require-e2e)
     jq -n '{
       verdict: "require_e2e",
@@ -737,7 +744,13 @@ case "$*" in
   'get-comment pr 22 <!-- codex-review-comment -->')
     cat "$FT_MOCK_DIR/review-comment.md" 2>/dev/null || true
     ;;
+  'get-comment pr 22 <!-- codex-final-gate-comment -->')
+    cat "$FT_MOCK_DIR/final-comment.md" 2>/dev/null || true
+    ;;
   'get-comment '*|'get-pr-diff '*)
+    ;;
+  'update-pr '*|'mark-pr-ready 22'|'merge-pr 22 '*)
+    printf '%s\n' "$*" >> "$FT_MOCK_DIR/calls"
     ;;
   'comment pr 22 - <!-- codex-review-comment -->')
     cat > "$FT_MOCK_DIR/review-comment.md"
@@ -829,6 +842,48 @@ assert_eq "blocked" "$(cat "$fixture/ft-mock/pr-state")" "fast-track final-gate 
 ! grep -Fxq 'set-state pr 22 approved' "$fixture/ft-mock/calls" || fail "final-gate must NEVER strand PR in approved when e2e stage is disabled"
 grep -Fxq 'set-state issue 9 blocked' "$fixture/ft-mock/calls" || fail "final-gate e2e-disabled block must also update linked issue"
 assert_contains "$(cat "$fixture/ft-mock/final-comment.md")" "未启用独立" "final-gate block comment should explain disabled e2e stage"
+
+# 6c. fast-track 下 run_e2e（含 ALLOW_SKIP_E2E=0）但无必验场景 -> 路由到 e2e-skipped 交 Final Gate，不转 blocked、不滞留 approved
+run_ft_review() {
+  local mode="$1" allow_skip="${2:-1}" log_file="$3"
+  rm -rf "$fixture/ft-home/state" "$fixture/ft-mock/review-comment.md"
+  printf 'in-review' > "$fixture/ft-mock/pr-state"; : > "$fixture/ft-mock/calls"
+  (
+    export PATH="$fixture/ft-bin:$PATH" FT_MOCK_DIR="$fixture/ft-mock" FT_MOCK_MODE="$mode" E2E_SHA="$E2E_SHA"
+    export REPO="acme/fast-lib" REPO_DIR="$fixture/e2e-repo" GONGCAO_HOME="$fixture/ft-home" TASK_BACKEND="github"
+    export REVIEW_ENGINE="codex" ALLOW_SKIP_E2E="$allow_skip" INIT_LABELS="0" POLL_INTERVAL="1" WORKFLOW_PRESET="fast-track"
+    timeout 25 bash "$fixture/ft-wf/review-loop.sh" >"$log_file" 2>&1 &
+    pid=$!
+    for _ in $(seq 1 40); do [[ "$(cat "$fixture/ft-mock/pr-state")" != "in-review" ]] && break; sleep 0.5; done
+    sleep 0.5; kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+  )
+}
+rm -f "$fixture/ft-mock/final-comment.md"
+run_ft_review "review-run-empty-checks" "1" "$fixture/ft-loop-c1.log"
+assert_eq "e2e-skipped" "$(cat "$fixture/ft-mock/pr-state")" "fast-track conservative run_e2e with empty e2e_checks must route to e2e-skipped"
+! grep -Fxq 'set-state pr 22 approved' "$fixture/ft-mock/calls" || fail "fast-track run_e2e with empty e2e_checks must not strand in approved"
+assert_contains "$(cat "$fixture/ft-mock/review-comment.md")" '"e2e_decision":"skip_not_needed"' "fast-track e2e-skipped handoff must record skip_not_needed"
+(
+  export PATH="$fixture/ft-bin:$PATH" FT_MOCK_DIR="$fixture/ft-mock" FT_MOCK_MODE="final-merge" E2E_SHA="$E2E_SHA"
+  export REPO="acme/fast-lib" REPO_DIR="$fixture/e2e-repo" GONGCAO_HOME="$fixture/ft-home" TASK_BACKEND="github"
+  export FINAL_GATE_ENGINE="codex" INIT_LABELS="0" POLL_INTERVAL="1" WORKFLOW_PRESET="fast-track" AUTO_MERGE="1" REQUIRE_CI_PASS="0" CREATE_FOLLOWUP_ISSUES="0" AUTO_QUEUE_NEXT_ISSUES="0"
+  timeout 25 bash "$fixture/ft-wf/final-gate-loop.sh" >"$fixture/ft-loop-c2.log" 2>&1 &
+  pid=$!
+  for _ in $(seq 1 40); do [[ "$(cat "$fixture/ft-mock/pr-state")" == "done" ]] && break; sleep 0.5; done
+  sleep 0.5; kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+)
+assert_eq "done" "$(cat "$fixture/ft-mock/pr-state")" "Final Gate must accept fast-track e2e-skipped handoff and merge"
+grep -q '^merge-pr 22 ' "$fixture/ft-mock/calls" || fail "Final Gate should merge PR #22 after e2e-skipped handoff"
+
+rm -f "$fixture/ft-mock/final-comment.md"
+run_ft_review "review-skip" "0" "$fixture/ft-loop-c3.log"
+assert_eq "e2e-skipped" "$(cat "$fixture/ft-mock/pr-state")" "fast-track ALLOW_SKIP_E2E=0 with empty e2e_checks must route to e2e-skipped"
+
+# 6d. fast-track 下终审标记 final_gate_requires_e2e=1 时，即便 e2e_checks 为空仍必须转 blocked
+printf '<!-- codex-final-gate-require-e2e:%s -->\n' "$E2E_SHA" > "$fixture/ft-mock/final-comment.md"
+run_ft_review "review-run-empty-checks" "1" "$fixture/ft-loop-d.log"
+assert_eq "blocked" "$(cat "$fixture/ft-mock/pr-state")" "fast-track review with final_gate_requires_e2e=1 must still route to blocked"
+! grep -Fxq 'set-state pr 22 approved' "$fixture/ft-mock/calls" || fail "fast-track final_gate_requires_e2e=1 must never strand in approved"
 
 # ==============================================================================
 # 7. projects/simonjiao__image_roi_edit/hooks/dev-gate.sh: CLI 自检如实拦截与报告
