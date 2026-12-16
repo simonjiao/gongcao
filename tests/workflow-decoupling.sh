@@ -557,40 +557,53 @@ esac
 EOF
 chmod +x "$fixture/tmux-bin/tmux"
 
+write_fleet_json() {
+  local path="$1" repo="$2"
+  printf '{"max_online_projects":3,"global_max_agents":3,"projects":[{"repo":"%s","enabled":true}]}\n' "$repo" > "$path"
+}
+
 # 5a. human-eval (simonjiao/image_roi_edit): 5 窗口，不含 release
+write_fleet_json "$fixture/fleet-he.json" "simonjiao/image_roi_edit"
 TMUX_LOG="$fixture/tmux-human-eval.log" \
   PATH="$fixture/tmux-bin:$PATH" GONGCAO_HOME="$fixture/tmux-home" \
-  bash "$fixture/scaffold/start-gongcao.sh" simonjiao/image_roi_edit start >"$fixture/start-he.out"
+  FLEET_CONFIG="$fixture/fleet-he.json" \
+  bash "$fixture/scaffold/start-gongcao.sh" start >"$fixture/start-he.out"
 assert_contains "$(cat "$fixture/start-he.out")" "preset=human-eval" "start summary shows human-eval"
 assert_contains "$(cat "$fixture/start-he.out")" "窗口列表 : dev | review | e2e | final-gate | monitor" "human-eval skips release window"
 assert_not_contains "$(cat "$fixture/tmux-human-eval.log")" "release-loop.sh" "human-eval must not launch release-loop"
 
 # 5b. pr-gate: 无 dev 窗口，且无需 dev 登录目录检查（这里只准备 agy-review 目录）
 mkdir -p "$fixture/tmux-home-prgate/agy-review"
+write_fleet_json "$fixture/fleet-pg.json" "acme/pr-only"
 TMUX_LOG="$fixture/tmux-prgate.log" \
   PATH="$fixture/tmux-bin:$PATH" GONGCAO_HOME="$fixture/tmux-home-prgate" \
+  FLEET_CONFIG="$fixture/fleet-pg.json" \
   WORKFLOW_PRESET="pr-gate" \
-  bash "$fixture/scaffold/start-gongcao.sh" acme/pr-only start >"$fixture/start-pg.out"
+  bash "$fixture/scaffold/start-gongcao.sh" start >"$fixture/start-pg.out"
 assert_contains "$(cat "$fixture/start-pg.out")" "窗口列表 : review | e2e | final-gate | monitor" "pr-gate skips dev and release"
 assert_not_contains "$(cat "$fixture/tmux-prgate.log")" "issue-loop.sh" "pr-gate must not launch issue-loop"
 
 # 5c. custom: 未指定 WORKFLOW_STAGES 启动窗口前即报错；合法组合仅启动指定阶段
 : > "$fixture/tmux-custom-err.log"
+write_fleet_json "$fixture/fleet-custom-err.json" "acme/custom-err"
 if (
   unset WORKFLOW_STAGES
   TMUX_LOG="$fixture/tmux-custom-err.log" \
     PATH="$fixture/tmux-bin:$PATH" GONGCAO_HOME="$fixture/tmux-home" \
+    FLEET_CONFIG="$fixture/fleet-custom-err.json" \
     WORKFLOW_PRESET="custom" TASK_BACKEND="github" \
-    bash "$fixture/scaffold/start-gongcao.sh" acme/custom-err start >/dev/null 2>&1
+    bash "$fixture/scaffold/start-gongcao.sh" start >/dev/null 2>&1
 ); then
   fail "start-gongcao with custom preset and unset WORKFLOW_STAGES must fail"
 fi
 [[ ! -s "$fixture/tmux-custom-err.log" ]] || fail "custom preset error must fail before launching any tmux window"
 
+write_fleet_json "$fixture/fleet-custom-ok.json" "acme/custom-ok"
 TMUX_LOG="$fixture/tmux-custom-ok.log" \
   PATH="$fixture/tmux-bin:$PATH" GONGCAO_HOME="$fixture/tmux-home" \
+  FLEET_CONFIG="$fixture/fleet-custom-ok.json" \
   WORKFLOW_PRESET="custom" WORKFLOW_STAGES="review,final-gate" TASK_BACKEND="github" \
-  bash "$fixture/scaffold/start-gongcao.sh" acme/custom-ok start >"$fixture/start-custom-ok.out"
+  bash "$fixture/scaffold/start-gongcao.sh" start >"$fixture/start-custom-ok.out"
 assert_contains "$(cat "$fixture/start-custom-ok.out")" "窗口列表 : review | final-gate" "custom starts only specified stages"
 assert_not_contains "$(cat "$fixture/tmux-custom-ok.log")" "issue-loop.sh" "custom review,final-gate skips dev"
 assert_not_contains "$(cat "$fixture/tmux-custom-ok.log")" "e2e-loop.sh" "custom review,final-gate skips e2e"

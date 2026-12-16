@@ -259,29 +259,36 @@ esac
 EOF
 chmod +x "$fixture/tmux-bin/tmux"
 
+cat > "$fixture/fleet-demo.json" <<'EOF'
+{
+  "max_online_projects": 3,
+  "global_max_agents": 3,
+  "projects": [
+    { "repo": "acme/demo", "enabled": true }
+  ]
+}
+EOF
+
 TMUX_LOG="$fixture/tmux-tag.log" \
   PATH="$fixture/tmux-bin:$PATH" \
   GONGCAO_HOME="$fixture/gc-home" \
+  FLEET_CONFIG="$fixture/fleet-demo.json" \
   WORKFLOW_PRESET="standard" \
-  bash "$src_repo/start-gongcao.sh" acme/demo start >"$fixture/start-tag.out"
+  bash "$src_repo/start-gongcao.sh" start >"$fixture/start-tag.out"
 
 assert_contains "$(cat "$fixture/start-tag.out")" "运行版本 : v0.1.0 (${sha_010:0:7}) | auto_reload=1 (tag=v*)" "start summary should show active tag"
 assert_contains "$(cat "$fixture/tmux-tag.log")" "${fixture}/gc-home/runtime-releases/v0.1.0-${sha_010:0:12}/issue-loop.sh" "panes should launch from materialized tag snapshot"
 assert_contains "$(cat "$fixture/tmux-tag.log")" "GONGCAO_RELOAD_MANAGED=1" "panes should carry GONGCAO_RELOAD_MANAGED=1"
 assert_contains "$(cat "$fixture/tmux-tag.log")" "GONGCAO_ACTIVE_TAG=v0.1.0" "panes should carry GONGCAO_ACTIVE_TAG"
 
+mkdir -p "$fixture/gc-home-off/agy"
 TMUX_LOG="$fixture/tmux-off.log" \
   PATH="$fixture/tmux-bin:$PATH" \
   GONGCAO_HOME="$fixture/gc-home-off" \
+  FLEET_CONFIG="$fixture/fleet-demo.json" \
   AUTO_RELOAD_ENABLED=0 \
   WORKFLOW_PRESET="standard" \
-  mkdir -p "$fixture/gc-home-off/agy"
-TMUX_LOG="$fixture/tmux-off.log" \
-  PATH="$fixture/tmux-bin:$PATH" \
-  GONGCAO_HOME="$fixture/gc-home-off" \
-  AUTO_RELOAD_ENABLED=0 \
-  WORKFLOW_PRESET="standard" \
-  bash "$src_repo/start-gongcao.sh" acme/demo start >"$fixture/start-off.out"
+  bash "$src_repo/start-gongcao.sh" start >"$fixture/start-off.out"
 
 assert_contains "$(cat "$fixture/start-off.out")" "运行版本 : working-tree | auto_reload=0" "disabled mode should run working-tree"
 assert_contains "$(cat "$fixture/tmux-off.log")" "${src_repo}/issue-loop.sh" "disabled mode should launch directly from source repo"

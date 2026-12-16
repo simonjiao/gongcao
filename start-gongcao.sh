@@ -1,10 +1,11 @@
 #!/usr/bin/bash
 set -euo pipefail
 
-# 一键启动 / 管理 gongcao 全链路 tmux 流水线（支持单项目与最多 3 个项目 Fleet 编排）。
+# 一键启动 / 管理 gongcao 全链路 tmux 流水线（纯 ~/.gongcao/fleet.json 配置驱动，最多 3 个项目同时在线）。
 # 用法:
-#   ./start-gongcao.sh [start|status|reload|stop]                 # 按 ~/.gongcao/fleet.json 管理多项目（最多 3 个同时在线）
-#   ./start-gongcao.sh <owner/repo> [start|attach|status|stop]    # 单项目定向操作
+#   ./start-gongcao.sh [start|reload|reconcile|status|stop]   # 按 ~/.gongcao/fleet.json 管理全部项目
+#   ./start-gongcao.sh status <owner/repo>                    # 查看单个项目的会话与窗口明细
+#   ./start-gongcao.sh attach <owner/repo>                    # 接入指定项目的 tmux 看板
 
 SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_SOURCE[0]%/*}" || printf '.')" && pwd)"
 source "${SCRIPT_DIR}/lib/workflow-config.sh"
@@ -37,20 +38,24 @@ FLEET_CONFIG="${FLEET_CONFIG:-${GONGCAO_HOME}/fleet.json}"
 HARD_MAX_ONLINE_PROJECTS=3
 
 usage() {
-  cat >&2 <<'EOF'
+  cat <<'EOF'
 用法:
-  start-gongcao.sh [start|status|reload|stop]                 # Fleet 多项目模式（读取 ~/.gongcao/fleet.json，最多 3 个同时在线）
-  start-gongcao.sh <owner/repo> [start|attach|status|stop]    # 单项目定向模式
+  start-gongcao.sh [start|reload|reconcile|status|stop]   # 配置驱动模式（读取 ~/.gongcao/fleet.json，最多 3 个项目同时在线）
+  start-gongcao.sh status <owner/repo>                    # 查看单个项目的 tmux 会话与窗口明细
+  start-gongcao.sh attach <owner/repo>                    # 接入指定项目的 tmux 看板（只读/接入，不启停）
+
+说明:
+  本机 ~/.gongcao/fleet.json 是项目启停的唯一真相源（模板见 fleet.example.json）。
+  已移除外部单项目 start/stop；增删项目或切换 enabled 请编辑 ~/.gongcao/fleet.json 后执行 reload。
 
 示例:
-  ./start-gongcao.sh                           # 按 ~/.gongcao/fleet.json 启动所有已启用项目
-  ./start-gongcao.sh status                    # 查看全部在线项目、Agent 槽位占用与共享配额冷却状态
-  ./start-gongcao.sh reload                    # 修改 fleet.json 后手动对齐（先停禁用项，再启新增项）
-  ./start-gongcao.sh stop                      # 优雅停止全部在线项目
-  ./start-gongcao.sh simonjiao/airdb           # 启动单个项目的 tmux 流水线
-  ./start-gongcao.sh simonjiao/airdb attach    # 进入指定项目的 tmux 面板查看
-  ./start-gongcao.sh simonjiao/airdb status    # 查看单个项目的会话与窗口状态
-  ./start-gongcao.sh simonjiao/airdb stop      # 停止单个项目的 tmux 会话
+  ./start-gongcao.sh                              # 按 ~/.gongcao/fleet.json 启动所有已启用项目（等价 start）
+  ./start-gongcao.sh start                        # 启动 ~/.gongcao/fleet.json 中全部已启用项目
+  ./start-gongcao.sh reload                       # 修改 fleet.json 后对齐在线项目（先停禁用项，再启新增项）
+  ./start-gongcao.sh status                       # 查看全部在线项目、Agent 槽位占用与共享配额冷却状态
+  ./start-gongcao.sh status simonjiao/airdb       # 查看单个项目的会话与窗口状态
+  ./start-gongcao.sh attach simonjiao/airdb       # 进入指定项目的 tmux 面板查看
+  ./start-gongcao.sh stop                         # 优雅停止全部在线项目
 
 可选透传环境变量:
   GONGCAO_HOME       默认 ~/.gongcao
@@ -97,9 +102,8 @@ usage() {
   REVIEW_ENGINE=codex ./review-loop.sh login  # 评审/E2E/终审使用 Codex 时（~/.gongcao/codex-review）
 
 切换全链路执行器:
-  AGENT_ENGINE=codex ./start-gongcao.sh simonjiao/airdb
+  AGENT_ENGINE=codex ./start-gongcao.sh start     # 或在 fleet.json 对应项目的 env 中设置 AGENT_ENGINE
 EOF
-  exit 2
 }
 
 normalize_repo_slug() {
@@ -154,7 +158,7 @@ validate_fleet_config() {
   local require_nonempty="${1:-1}"
   if [[ ! -f "$FLEET_CONFIG" ]]; then
     printf '错误：未找到 Fleet 配置文件 %s。\n' "$FLEET_CONFIG" >&2
-    printf '请参考 %s/fleet.example.json 创建配置，或显式指定单项目：%s <owner/repo>\n' \
+    printf '请参考 %s/fleet.example.json 创建配置后再执行 %s start。\n' \
       "$SCRIPT_DIR" "$0" >&2
     return 2
   fi
@@ -218,14 +222,20 @@ launch_fleet_project() {
     export GLOBAL_MAX_AGENTS="$FLEET_GLOBAL_MAX_AGENTS"
     export MAX_ONLINE_PROJECTS="$FLEET_MAX_PROJECTS"
     export FLEET_CONFIG
+    _GONGCAO_LOCKED_KEYS["GLOBAL_MAX_AGENTS"]=1
+    _GONGCAO_LOCKED_KEYS["MAX_ONLINE_PROJECTS"]=1
+    _GONGCAO_LOCKED_KEYS["FLEET_CONFIG"]=1
 
-    local conv_val=""
-    conv_val="$("$JQ_BIN" -r '.repo_dir // empty' <<<"$item_json")"
-    [[ -n "$conv_val" ]] && export REPO_DIR="$conv_val"
-    conv_val="$("$JQ_BIN" -r '.base_branch // empty' <<<"$item_json")"
-    [[ -n "$conv_val" ]] && export BASE_BRANCH="$conv_val"
-    conv_val="$("$JQ_BIN" -r '.resource_group // empty' <<<"$item_json")"
-    [[ -n "$conv_val" ]] && export E2E_RESOURCE_GROUP="$conv_val"
+    local conv_pair="" conv_field="" conv_var="" conv_val=""
+    for conv_pair in "repo_dir:REPO_DIR" "base_branch:BASE_BRANCH" "resource_group:E2E_RESOURCE_GROUP"; do
+      conv_field="${conv_pair%%:*}"
+      conv_var="${conv_pair#*:}"
+      conv_val="$("$JQ_BIN" -r --arg f "$conv_field" '.[$f] // empty' <<<"$item_json")"
+      if [[ -n "$conv_val" ]]; then
+        export "${conv_var}=${conv_val}"
+        _GONGCAO_LOCKED_KEYS["$conv_var"]=1
+      fi
+    done
 
     local k="" v=""
     while IFS=$'\t' read -r k v; do
@@ -235,9 +245,10 @@ launch_fleet_project() {
         exit 2
       fi
       export "${k}=${v}"
+      _GONGCAO_LOCKED_KEYS["$k"]=1
     done < <("$JQ_BIN" -r '(.env // {}) | to_entries[] | [.key, (.value | tostring)] | @tsv' <<<"$item_json")
 
-    exec /usr/bin/bash "$0" "$repo" start
+    start_project_session "$repo"
   )
 }
 
@@ -407,65 +418,58 @@ run_fleet_action() {
   esac
 }
 
-ARG1="${1:-}"
-if [[ "$ARG1" == "-h" || "$ARG1" == "--help" ]]; then
-  usage
-fi
-
-if [[ -z "$ARG1" && -z "${REPO:-}" ]]; then
-  run_fleet_action "start"
-  exit 0
-fi
-
-case "$ARG1" in
-  start|status|stop|reload|reconcile)
-    run_fleet_action "$ARG1"
-    exit 0
-    ;;
-esac
-
-REPO_ARG="${ARG1:-${REPO:-}}"
-ACTION="${2:-start}"
-
-DRY_RUN="${DRY_RUN:-0}"
-POLL_INTERVAL="${POLL_INTERVAL:-60}"
-BASE_BRANCH="${BASE_BRANCH:-}"
-
-REPO_SLUG="$(normalize_repo_slug "$REPO_ARG")"
-SESSION_NAME="gongcao-${REPO_SLUG}"
-STATE_ROOT="${GONGCAO_HOME}/state/${REPO_SLUG}"
-ACTIVITY_LOG="${STATE_ROOT}/activity.log"
-
-case "$ACTION" in
-  status)
-    if "$TMUX_BIN" has-session -t "$SESSION_NAME" 2>/dev/null; then
-      printf 'tmux 会话运行中: %s\n' "$SESSION_NAME"
-      if declare -F auto_reload_resolve_tag >/dev/null 2>&1; then
-        _st_tag_pair="$(auto_reload_resolve_tag "${GONGCAO_SOURCE_DIR:-$SCRIPT_DIR}" "${AUTO_RELOAD_TAG:-v*}" 2>/dev/null || true)"
-        if [[ -n "$_st_tag_pair" ]]; then
-          printf '  最新 tag : %s (%s) [pattern=%s]\n' "${_st_tag_pair%%$'\t'*}" "${_st_tag_pair#*$'\t'}" "${AUTO_RELOAD_TAG:-v*}"
-        fi
+show_project_status() {
+  local repo_arg="$1"
+  local repo_slug="" sname=""
+  repo_slug="$(normalize_repo_slug "$repo_arg")"
+  sname="gongcao-${repo_slug}"
+  if "$TMUX_BIN" has-session -t "$sname" 2>/dev/null; then
+    printf 'tmux 会话运行中: %s\n' "$sname"
+    if declare -F auto_reload_resolve_tag >/dev/null 2>&1; then
+      local _st_tag_pair=""
+      _st_tag_pair="$(auto_reload_resolve_tag "${GONGCAO_SOURCE_DIR:-$SCRIPT_DIR}" "${AUTO_RELOAD_TAG:-v*}" 2>/dev/null || true)"
+      if [[ -n "$_st_tag_pair" ]]; then
+        printf '  最新 tag : %s (%s) [pattern=%s]\n' "${_st_tag_pair%%$'\t'*}" "${_st_tag_pair#*$'\t'}" "${AUTO_RELOAD_TAG:-v*}"
       fi
-      "$TMUX_BIN" list-windows -t "$SESSION_NAME" -F '  [#{window_index}] #{window_name} (#{window_panes} pane) - #{pane_current_command}'
-    else
-      printf 'tmux 会话未运行: %s\n' "$SESSION_NAME"
-      exit 1
     fi
-    ;;
+    "$TMUX_BIN" list-windows -t "$sname" -F '  [#{window_index}] #{window_name} (#{window_panes} pane) - #{pane_current_command}'
+  else
+    printf 'tmux 会话未运行: %s\n' "$sname"
+    return 1
+  fi
+}
 
-  stop)
-    stop_session_by_name "$SESSION_NAME"
-    ;;
+attach_project_session() {
+  local repo_arg="$1"
+  local repo_slug="" sname=""
+  repo_slug="$(normalize_repo_slug "$repo_arg")"
+  sname="gongcao-${repo_slug}"
+  if ! "$TMUX_BIN" has-session -t "$sname" 2>/dev/null; then
+    printf '错误：tmux 会话 %s 未运行，请确认 %s 已在 %s 中启用并执行 %s start（或 reload）。\n' \
+      "$sname" "$repo_arg" "$FLEET_CONFIG" "$0" >&2
+    exit 1
+  fi
+  exec "$TMUX_BIN" attach-session -t "$sname"
+}
 
-  attach)
-    if ! "$TMUX_BIN" has-session -t "$SESSION_NAME" 2>/dev/null; then
-      printf '错误：tmux 会话 %s 未运行，请先执行 start\n' "$SESSION_NAME" >&2
-      exit 1
-    fi
-    exec "$TMUX_BIN" attach-session -t "$SESSION_NAME"
-    ;;
+reject_external_single_project_lifecycle() {
+  local attempted="$1"
+  printf '错误：已禁止绕过配置的外部单项目启停（%s）。\n' "$attempted" >&2
+  printf '请统一编辑 ~/.gongcao/fleet.json（当前配置：%s），再执行：\n' "$FLEET_CONFIG" >&2
+  printf '  %s reload   # 对齐在线项目（先停禁用项，再启新增项）\n' "$0" >&2
+  printf '  %s start    # 启动全部已启用项目\n' "$0" >&2
+  printf '  %s stop     # 优雅停止全部在线项目\n' "$0" >&2
+  exit 2
+}
 
-  start)
+# 内部函数：仅由 launch_fleet_project 在隔离 subshell 中调用，不对外暴露单项目启停 CLI
+start_project_session() {
+    REPO_ARG="$1"
+    REPO_SLUG="$(normalize_repo_slug "$REPO_ARG")"
+    SESSION_NAME="gongcao-${REPO_SLUG}"
+    STATE_ROOT="${GONGCAO_HOME}/state/${REPO_SLUG}"
+    ACTIVITY_LOG="${STATE_ROOT}/activity.log"
+
     AUTO_RELOAD_ENABLED="${AUTO_RELOAD_ENABLED:-1}"
     AUTO_RELOAD_TAG="${AUTO_RELOAD_TAG:-v*}"
     GONGCAO_SOURCE_DIR="${GONGCAO_SOURCE_DIR:-$SCRIPT_DIR}"
@@ -493,8 +497,12 @@ case "$ACTION" in
     # 若以 tag 快照启动，优先使用该快照中的项目配置
     _orig_script_dir="$SCRIPT_DIR"
     SCRIPT_DIR="$RUNTIME_DIR"
-    load_project_workflow_config "$REPO_SLUG" || exit 2
+    load_project_workflow_config "$REPO_SLUG" || return 2
     SCRIPT_DIR="$_orig_script_dir"
+
+    DRY_RUN="${DRY_RUN:-0}"
+    POLL_INTERVAL="${POLL_INTERVAL:-60}"
+    BASE_BRANCH="${BASE_BRANCH:-}"
 
     agent_engine="${AGENT_ENGINE:-agy}"
     dev_engine="${DEV_ENGINE:-$agent_engine}"
@@ -516,33 +524,33 @@ case "$ACTION" in
         agy|codex) ;;
         *)
           printf '错误：%s=%q 无效，支持 agy 和 codex。\n' "$_eng_name" "$_eng_val" >&2
-          exit 2
+          return 2
           ;;
       esac
     done
 
     if "$TMUX_BIN" has-session -t "$SESSION_NAME" 2>/dev/null; then
       printf 'tmux 会话 %s 已在运行！使用下面命令进入查看：\n' "$SESSION_NAME"
-      printf '  %s attach-session -t %s\n' "$TMUX_BIN" "$SESSION_NAME"
-      exit 0
+      printf '  %s attach %s\n' "$0" "$REPO_ARG"
+      return 0
     fi
 
-    _max_online="$(resolve_effective_max_online_projects)" || exit 2
+    _max_online="$(resolve_effective_max_online_projects)" || return 2
     _running_others=()
     _rs=""
     while IFS= read -r _rs; do
       [[ -n "$_rs" && "$_rs" != "$SESSION_NAME" ]] && _running_others+=("$_rs")
     done < <(list_running_gongcao_sessions)
     if (( ${#_running_others[@]} >= _max_online )); then
-      printf '错误：当前已有 %d 个在线项目会话，已达上限 %d（运行中：%s）。请先停止不需要的项目再启动 %s。\n' \
-        "${#_running_others[@]}" "$_max_online" "${_running_others[*]}" "$REPO_ARG" >&2
-      exit 2
+      printf '错误：当前已有 %d 个在线项目会话，已达上限 %d（运行中：%s）。请修改 %s 后执行 %s reload（或 stop）再启动 %s。\n' \
+        "${#_running_others[@]}" "$_max_online" "${_running_others[*]}" "$FLEET_CONFIG" "$0" "$REPO_ARG" >&2
+      return 2
     fi
 
     if workflow_stage_enabled "dev" && [[ ! -d "${GONGCAO_HOME}/${dev_engine}" ]]; then
       printf '错误：请先运行 DEV_ENGINE=%s %q login 初始化 %s/%s。\n' \
         "$dev_engine" "${SCRIPT_DIR}/issue-loop.sh" "$GONGCAO_HOME" "$dev_engine" >&2
-      exit 1
+      return 1
     fi
 
     _needs_codex_review=0
@@ -565,7 +573,7 @@ case "$ACTION" in
       if [[ ! -d "$codex_review_home" ]]; then
         printf '错误：请先运行 REVIEW_ENGINE=codex %q login 初始化评审/E2E/终审专用 Codex 目录 %s（避免使用个人默认 ~/.codex）。\n' \
           "${SCRIPT_DIR}/review-loop.sh" "$codex_review_home" >&2
-        exit 1
+        return 1
       fi
     fi
 
@@ -581,7 +589,7 @@ case "$ACTION" in
       if [[ ! -d "$agy_review_home" ]]; then
         printf '错误：请先运行 %q login 初始化 agy 目录 %s。\n' \
           "${SCRIPT_DIR}/issue-loop.sh" "$agy_review_home" >&2
-        exit 1
+        return 1
       fi
     fi
 
@@ -625,7 +633,7 @@ case "$ACTION" in
       dev_concurrency="${DEV_CONCURRENCY:-2}"
       if ! [[ "$dev_concurrency" =~ ^[0-9]+$ ]] || (( dev_concurrency < 1 )); then
         printf '错误：DEV_CONCURRENCY=%q 无效，须为正整数。\n' "$dev_concurrency" >&2
-        exit 2
+        return 2
       fi
       dev_env_prefix="$env_prefix DEV_CONCURRENCY=$(printf '%q' "$dev_concurrency")"
       [[ -n "${MAX_INFLIGHT_PRS:-}" ]] && dev_env_prefix+=" MAX_INFLIGHT_PRS=$(printf '%q' "$MAX_INFLIGHT_PRS")"
@@ -697,7 +705,7 @@ case "$ACTION" in
 
     if (( _session_started == 0 )); then
       printf '错误：WORKFLOW_STAGES=%q 未启用任何有效阶段。\n' "$WORKFLOW_STAGES" >&2
-      exit 2
+      return 2
     fi
 
     if workflow_stage_enabled "monitor"; then
@@ -720,13 +728,80 @@ case "$ACTION" in
     printf '  引擎配置 : dev=%s | review=%s | e2e=%s | final-gate=%s | release=%s\n' \
       "$dev_engine" "$review_engine" "$e2e_engine" "$final_gate_engine" "$release_engine"
     printf '  窗口列表 : %s\n' "$_win_list"
-    printf '  进入看板 : %s attach-session -t %s\n' "$TMUX_BIN" "$SESSION_NAME"
+    printf '  进入看板 : %s attach %s\n' "$0" "$REPO_ARG"
     printf '  切换窗口 : Ctrl+b 然后按 w 列表选择\n'
-    printf '  停止全部 : %s %s stop\n' "$0" "$REPO_ARG"
-    ;;
+    printf '  调整启停 : 编辑 %s 后执行 %s reload（停止全部：%s stop）\n' "$FLEET_CONFIG" "$0" "$0"
+}
 
+ARG1="${1:-}"
+ARG2="${2:-}"
+
+case "$ARG1" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  "")
+    run_fleet_action "start"
+    exit 0
+    ;;
+  start|stop)
+    if (( $# > 1 )); then
+      reject_external_single_project_lifecycle "$*"
+    fi
+    run_fleet_action "$ARG1"
+    exit 0
+    ;;
+  reload|reconcile)
+    if (( $# > 1 )); then
+      printf '错误：%s 不接受额外参数（收到：%s）。请修改 %s 后直接执行 %s %s。\n' \
+        "$ARG1" "$*" "$FLEET_CONFIG" "$0" "$ARG1" >&2
+      exit 2
+    fi
+    run_fleet_action "$ARG1"
+    exit 0
+    ;;
+  status)
+    if (( $# == 1 )); then
+      run_fleet_action "status"
+      exit 0
+    elif (( $# == 2 )); then
+      if [[ "$ARG2" != */* || "$ARG2" == /* || "$ARG2" == */ ]]; then
+        printf '错误：status 单项目参数须为 <owner/repo>（收到：%q）。\n' "$ARG2" >&2
+        exit 2
+      fi
+      show_project_status "$ARG2"
+      exit $?
+    else
+      printf '错误：status 最多接受一个 <owner/repo> 参数（收到：%s）。\n' "$*" >&2
+      exit 2
+    fi
+    ;;
+  attach)
+    if (( $# != 2 )) || [[ "$ARG2" != */* || "$ARG2" == /* || "$ARG2" == */ ]]; then
+      printf '错误：attach 需要指定单个 <owner/repo>，例如：%s attach simonjiao/airdb\n' "$0" >&2
+      exit 2
+    fi
+    attach_project_session "$ARG2"
+    ;;
+  */*)
+    case "$ARG2" in
+      attach)
+        printf '错误：单项目位置参数入口已移除，请改用：%s attach %s\n' "$0" "$ARG1" >&2
+        exit 2
+        ;;
+      status)
+        printf '错误：单项目位置参数入口已移除，请改用：%s status %s\n' "$0" "$ARG1" >&2
+        exit 2
+        ;;
+      *)
+        reject_external_single_project_lifecycle "$*"
+        ;;
+    esac
+    ;;
   *)
-    printf '错误：未知操作 %q（支持 start|attach|status|stop）\n' "$ACTION" >&2
+    printf '错误：未知子命令 %q（仅支持 start|reload|reconcile|status|stop|attach）。\n' "$ARG1" >&2
+    usage >&2
     exit 2
     ;;
 esac

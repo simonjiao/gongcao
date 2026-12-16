@@ -447,11 +447,21 @@ case "${1:-}" in
 esac
 EOF
 chmod +x "$fixture/hyb-tmux-bin/tmux"
+cat > "$fixture/hyb-fleet.json" <<'EOF'
+{
+  "max_online_projects": 3,
+  "global_max_agents": 3,
+  "projects": [
+    { "repo": "acme/hybrid-demo", "enabled": true }
+  ]
+}
+EOF
 env -u TASK_BACKEND \
   TMUX_LOG="$fixture/hyb-tmux.log" \
   PATH="$fixture/hyb-tmux-bin:$PATH" GONGCAO_HOME="$fixture/hyb-home" \
+  FLEET_CONFIG="$fixture/hyb-fleet.json" \
   WORKFLOW_PRESET="standard" \
-  bash "$repo_dir/start-gongcao.sh" acme/hybrid-demo start >"$fixture/hyb-start.out"
+  bash "$repo_dir/start-gongcao.sh" start >"$fixture/hyb-start.out"
 assert_contains "$(cat "$fixture/hyb-start.out")" "backend=hybrid" "default TASK_BACKEND must be hybrid without explicit env"
 assert_contains "$(cat "$fixture/hyb-tmux.log")" "sync-github.sh loop" "default hybrid mode auto-launches sync-github.sh loop pane"
 
