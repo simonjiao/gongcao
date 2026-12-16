@@ -40,7 +40,11 @@ GONGCAO_HOME="${GONGCAO_HOME:-${HOME}/.gongcao}"
 REPOS_ROOT="${REPOS_ROOT:-${GONGCAO_HOME}/repos}"
 REPO_SLUG="${REPO_SLUG:-${REPO//\//__}}"
 REPO_SLUG="${REPO_SLUG//[^a-zA-Z0-9._-]/_}"
-REPO_DIR="${REPO_DIR:-${REPOS_ROOT}/${REPO_SLUG}}"
+load_project_workflow_config "$REPO_SLUG" || exit 2
+if [[ -z "${REPO_DIR:-}" ]]; then
+  _short="${REPO##*/}"; _short="${_short//[^a-zA-Z0-9._-]/_}"
+  [[ -e "${REPOS_ROOT}/${REPO_SLUG}/.git" || ! -e "${REPOS_ROOT}/${_short}/.git" ]] && REPO_DIR="${REPOS_ROOT}/${REPO_SLUG}" || REPO_DIR="${REPOS_ROOT}/${_short}"
+fi
 STATE_ROOT="${STATE_ROOT:-${STATE_BASE:-${GONGCAO_HOME}/state}/${REPO_SLUG}}"
 LABEL_PREFIX="${LABEL_PREFIX:-agy:}"
 TODO_ALIAS_LABELS="${TODO_ALIAS_LABELS:-ready-for-agent}"

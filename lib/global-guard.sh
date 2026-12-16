@@ -191,56 +191,53 @@ global_quota_status_summary() {
 # 2. 全局 Agent 并发槽位池（flock 信号量）
 # ==============================================================================
 
-global_agent_slot_acquire() {
-  local stage_label="${1:-agent}"
-  local max_slots="${GLOBAL_MAX_AGENTS:-3}"
+global_agent_slot_try_acquire() {
+  local stage_label="${1:-agent}" max_slots="${2:-${GLOBAL_MAX_AGENTS:-3}}" repo_label="${3:-${REPO_SLUG:-${REPO:-unknown}}}"
   [[ "$max_slots" =~ ^[0-9]+$ ]] || max_slots=3
   if (( max_slots <= 0 )); then
-    _GLOBAL_AGENT_SLOT_FD=""
-    _GLOBAL_AGENT_SLOT_NUM=""
-    _GLOBAL_AGENT_SLOT_OWNER_FILE=""
-    return 0
+    _GLOBAL_AGENT_SLOT_FD=""; _GLOBAL_AGENT_SLOT_NUM=""; _GLOBAL_AGENT_SLOT_OWNER_FILE=""; return 0
   fi
+  [[ "${GONGCAO_SLOT_PREACQUIRED:-0}" == "1" || -n "${_GLOBAL_AGENT_SLOT_FD:-}" ]] && return 0
 
-  # 若当前进程已持有槽位（防重入泄漏），先复用
-  if [[ -n "${_GLOBAL_AGENT_SLOT_FD:-}" ]]; then
-    return 0
-  fi
-
-  local flock_bin="" mkdir_bin="" sleep_bin="" date_bin=""
+  local flock_bin="" mkdir_bin="" date_bin="" locks_dir="" slot=1 lock_path="" fd="" now_ts=""
   flock_bin="$(_global_guard_resolve_bin flock || true)"
   mkdir_bin="$(_global_guard_resolve_bin mkdir || true)"
-  sleep_bin="$(_global_guard_resolve_bin sleep || true)"
   date_bin="$(_global_guard_resolve_bin date || true)"
   [[ -n "$flock_bin" && -n "$mkdir_bin" ]] || return 0
-
-  local locks_dir="" poll_sec="${GLOBAL_SLOT_POLL_SEC:-3}"
   locks_dir="$(_global_guard_locks_dir)"
   "$mkdir_bin" -p "$locks_dir"
+  while (( slot <= max_slots )); do
+    lock_path="${locks_dir}/agent-slot-${slot}.lock"
+    exec {fd}>>"$lock_path"
+    if "$flock_bin" -n "$fd"; then
+      _GLOBAL_AGENT_SLOT_FD="$fd"
+      _GLOBAL_AGENT_SLOT_NUM="$slot"
+      _GLOBAL_AGENT_SLOT_OWNER_FILE="${locks_dir}/agent-slot-${slot}.owner"
+      now_ts="$("${date_bin:-date}" '+%F %T' 2>/dev/null || printf 'now')"
+      printf 'pid=%s repo=%s stage=%s since=%s\n' "$$" "$repo_label" "$stage_label" "$now_ts" > "$_GLOBAL_AGENT_SLOT_OWNER_FILE" 2>/dev/null || true
+      return 0
+    fi
+    { exec {fd}>&-; } 2>/dev/null || true
+    slot=$((slot + 1))
+  done
+  return 1
+}
 
-  local announced=0 wait_ticks=0 slot=1 lock_path="" fd="" now_ts=""
+global_agent_slot_acquire() {
+  local stage_label="${1:-agent}" max_slots="${GLOBAL_MAX_AGENTS:-3}"
+  [[ "$max_slots" =~ ^[0-9]+$ ]] || max_slots=3
+  local sleep_bin="" date_bin="" poll_sec="${GLOBAL_SLOT_POLL_SEC:-3}" announced=0 wait_ticks=0 now_ts=""
+  sleep_bin="$(_global_guard_resolve_bin sleep || true)"
+  date_bin="$(_global_guard_resolve_bin date || true)"
   while true; do
-    slot=1
-    while (( slot <= max_slots )); do
-      lock_path="${locks_dir}/agent-slot-${slot}.lock"
-      exec {fd}>>"$lock_path"
-      if "$flock_bin" -n "$fd"; then
-        _GLOBAL_AGENT_SLOT_FD="$fd"
-        _GLOBAL_AGENT_SLOT_NUM="$slot"
-        _GLOBAL_AGENT_SLOT_OWNER_FILE="${locks_dir}/agent-slot-${slot}.owner"
+    if global_agent_slot_try_acquire "$stage_label" "$max_slots"; then
+      if (( announced == 1 )); then
         now_ts="$("${date_bin:-date}" '+%F %T' 2>/dev/null || printf 'now')"
-        printf 'pid=%s repo=%s stage=%s since=%s\n' \
-          "$$" "${REPO_SLUG:-${REPO:-unknown}}" "$stage_label" "$now_ts" > "$_GLOBAL_AGENT_SLOT_OWNER_FILE" 2>/dev/null || true
-        if (( announced == 1 )); then
-          printf '[%s] [global-guard] 已获取全局 Agent 槽位 %d/%d (%s)，继续执行。\n' \
-            "$now_ts" "$slot" "$max_slots" "$stage_label" >&2
-        fi
-        return 0
+        printf '[%s] [global-guard] 已获取全局 Agent 槽位 %d/%d (%s)，继续执行。\n' \
+          "$now_ts" "${_GLOBAL_AGENT_SLOT_NUM:-1}" "$max_slots" "$stage_label" >&2
       fi
-      { exec {fd}>&-; } 2>/dev/null || true
-      slot=$((slot + 1))
-    done
-
+      return 0
+    fi
     if (( announced == 0 || wait_ticks % 20 == 0 )); then
       now_ts="$("${date_bin:-date}" '+%F %T' 2>/dev/null || printf 'now')"
       printf '[%s] [global-guard] 全局 Agent 槽位已满 (%d/%d)，等待空闲槽位 (%s)...\n' \
@@ -262,6 +259,21 @@ global_agent_slot_release() {
     _GLOBAL_AGENT_SLOT_FD=""
     _GLOBAL_AGENT_SLOT_NUM=""
   fi
+}
+
+global_agent_slots_free_count() {
+  local max_slots="${1:-${GLOBAL_MAX_AGENTS:-3}}" summary="" ratio="" used=0 free=0
+  [[ "$max_slots" =~ ^[0-9]+$ ]] || max_slots=3
+  (( max_slots <= 0 )) && { printf '999\n'; return 0; }
+  summary="$(global_agent_slots_summary "$max_slots")"
+  ratio="${summary%% *}"; used="${ratio%%/*}"
+  [[ "$used" =~ ^[0-9]+$ ]] || used=0
+  free=$((max_slots - used)); (( free < 0 )) && free=0
+  printf '%d\n' "$free"
+}
+
+global_agent_slot_has_stage() {
+  [[ -n "${1:-}" && "$(global_agent_slots_summary "${2:-${GLOBAL_MAX_AGENTS:-3}}")" == *" stage=${1}"* ]]
 }
 
 # 非阻塞探测当前槽位占用情况，输出 "<used>/<max> [details...]"
@@ -350,6 +362,19 @@ global_resource_lock_acquire() {
   now_ts="$("${date_bin:-date}" '+%F %T' 2>/dev/null || printf 'now')"
   printf 'pid=%s repo=%s stage=%s group=%s since=%s\n' \
     "$$" "${REPO_SLUG:-${REPO:-unknown}}" "$stage_label" "$group" "$now_ts" > "$_GLOBAL_RESOURCE_OWNER_FILE" 2>/dev/null || true
+}
+
+# 非阻塞探测宿主机排他资源组是否正被占用（0=busy，1=free）。
+global_resource_lock_is_busy() {
+  local group="${1:-${E2E_RESOURCE_GROUP:-}}" flock_bin="" lock_path="" fd=""
+  [[ -n "$group" && "$group" != "none" ]] || return 1
+  flock_bin="$(_global_guard_resolve_bin flock || true)"
+  lock_path="$(_global_guard_locks_dir)/resource-${group//[^a-zA-Z0-9._-]/_}.lock"
+  [[ -n "$flock_bin" && -f "$lock_path" ]] || return 1
+  exec {fd}>>"$lock_path"
+  if "$flock_bin" -n "$fd"; then { exec {fd}>&-; } 2>/dev/null || true; return 1; fi
+  { exec {fd}>&-; } 2>/dev/null || true
+  return 0
 }
 
 global_resource_lock_release() {

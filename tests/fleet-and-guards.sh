@@ -323,7 +323,7 @@ if run_start >"$fixture/hardcap.out" 2>"$fixture/hardcap.err"; then
 fi
 assert_contains "$(cat "$fixture/hardcap.err")" "最多支持 3 个项目同时在线" "hard cap error"
 
-# 4d. 正常 3 个启用项目无参启动（带专属 env 隔离）
+# 4d. 正常 3 个启用项目无参启动（单 gongcao 统一池会话 + 5 窗口 + 隔离环境）
 cat > "$fleet_home/fleet.json" <<'EOF'
 {
   "max_online_projects": 3,
@@ -339,21 +339,21 @@ EOF
 : > "$fixture/tmux.log"
 : > "$fixture/tmux-env.log"
 run_start >"$fixture/fleet-start.out"
-[[ -f "$tmux_state/gongcao-acme__p1" ]] || fail "p1 session not started"
-[[ -f "$tmux_state/gongcao-acme__p2" ]] || fail "p2 session not started"
-[[ -f "$tmux_state/gongcao-acme__p3" ]] || fail "p3 session not started"
-[[ ! -f "$tmux_state/gongcao-acme__p4" ]] || fail "disabled p4 must not start"
-assert_contains "$(cat "$fixture/tmux.log")" "GLOBAL_MAX_AGENTS=3" "GLOBAL_MAX_AGENTS forwarded"
-assert_contains "$(cat "$fixture/tmux.log")" "E2E_RESOURCE_GROUP=gpu" "project env E2E_RESOURCE_GROUP forwarded"
+[[ -f "$tmux_state/gongcao" ]] || fail "unified gongcao session not started"
+[[ ! -f "$tmux_state/gongcao-acme__p1" && ! -f "$tmux_state/gongcao-acme__p4" ]] || fail "must not create legacy per-project sessions"
+assert_contains "$(cat "$tmux_state/gongcao")" $'dev\nreview\ne2e\nfinal-gate\nmonitor' "unified session must have 5 fixed windows"
+assert_contains "$(cat "$fixture/tmux.log")" "pool-worker.sh dev" "dev window launches pool-worker"
+assert_contains "$(cat "$fixture/tmux.log")" "pool-worker.sh monitor" "monitor window launches pool-worker monitor"
+assert_contains "$(cat "$fixture/tmux.log")" "pool-worker.sh maintenance" "monitor window launches pool-worker maintenance"
 assert_contains "$(cat "$fixture/tmux.log")" "-u E2E_RESOURCE_GROUP" "pane cmd clears leaked E2E_RESOURCE_GROUP"
-assert_contains "$(cat "$fixture/tmux-env.log")" "session=gongcao-acme__p2 E2E_RESOURCE_GROUP=<UNSET> DIFF_QA_GLOBS=<UNSET>" "tmux new-session must not leak project env into tmux server"
-assert_contains "$(cat "$fixture/tmux.log")" "set-option -w -t gongcao-acme__p1:dev remain-on-exit on" "window remain-on-exit on preserved"
+assert_contains "$(cat "$fixture/tmux-env.log")" "session=gongcao E2E_RESOURCE_GROUP=<UNSET> DIFF_QA_GLOBS=<UNSET>" "tmux new-session must not leak project env into tmux server"
+assert_contains "$(cat "$fixture/tmux.log")" "set-option -w -t gongcao:dev remain-on-exit on" "window remain-on-exit on preserved"
 
 # REPO 环境变量不得绕过 fleet.json 触发单项目启动
 REPO="acme/p4" run_start >"$fixture/repo-env.out"
 [[ ! -f "$tmux_state/gongcao-acme__p4" ]] || fail "REPO env must not bypass fleet.json"
 
-# 4e. 禁止外部绕过配置进行单项目 start/stop；保留 attach <owner/repo> 与 status <owner/repo>
+# 4e. 禁止外部绕过配置进行单项目 start/stop；保留 attach [owner/repo] 与 status [owner/repo]
 for bad_case in \
   "acme/p4" \
   "acme/p4 start" \
@@ -367,8 +367,7 @@ for bad_case in \
   assert_contains "$(cat "$fixture/bad.err")" "fleet.json" "rejected command ($bad_case) must mention fleet.json"
   assert_contains "$(cat "$fixture/bad.err")" "reload" "rejected command ($bad_case) must hint reload"
 done
-[[ -f "$tmux_state/gongcao-acme__p1" ]] || fail "rejected stop must leave p1 running"
-[[ ! -f "$tmux_state/gongcao-acme__p4" ]] || fail "rejected start must not start p4"
+[[ -f "$tmux_state/gongcao" ]] || fail "rejected stop must leave unified gongcao session running"
 
 if run_start acme/p1 attach >"$fixture/old-att.out" 2>"$fixture/old-att.err"; then
   fail "legacy '<owner/repo> attach' order must be rejected"
@@ -380,41 +379,40 @@ if run_start acme/p1 status >"$fixture/old-st.out" 2>"$fixture/old-st.err"; then
 fi
 assert_contains "$(cat "$fixture/old-st.err")" "status acme/p1" "legacy status hints new syntax"
 
-# attach <owner/repo> 正常接入在线项目，拒绝离线项目与缺参调用
+# attach 支持无参及 <owner/repo> 接入统一会话，拒绝离线项目
+assert_eq "ATTACHED:gongcao" "$(run_start attach)" "zero-arg attach should exec tmux attach-session -t gongcao"
 attach_out="$(run_start attach acme/p1)"
-assert_eq "ATTACHED:gongcao-acme__p1" "$attach_out" "attach online project should exec tmux attach-session"
-assert_contains "$(cat "$fixture/tmux.log")" "attach-session -t gongcao-acme__p1" "tmux attach-session logged"
+assert_eq "ATTACHED:gongcao" "$attach_out" "attach enabled project should exec tmux attach-session -t gongcao"
+assert_contains "$(cat "$fixture/tmux.log")" "attach-session -t gongcao" "tmux attach-session logged"
 if run_start attach acme/p4 >"$fixture/att-off.out" 2>"$fixture/att-off.err"; then
-  fail "attach offline project must fail"
+  fail "attach disabled project must fail"
 fi
-assert_contains "$(cat "$fixture/att-off.err")" "未运行" "attach offline error message"
-if run_start attach >"$fixture/att-noarg.out" 2>"$fixture/att-noarg.err"; then
-  fail "attach without repo must fail"
-fi
+assert_contains "$(cat "$fixture/att-off.err")" "未在" "attach disabled error message"
 
-# status <owner/repo> 可选查看单项目窗口明细；--help 反映纯配置驱动 CLI
+# status <owner/repo> 可选查看单项目状态；--help 反映纯配置驱动统一池 CLI
 p1_status="$(run_start status acme/p1)"
-assert_contains "$p1_status" "tmux 会话运行中: gongcao-acme__p1" "single project status running"
+assert_contains "$p1_status" "tmux 会话运行中: gongcao" "single project status running"
 assert_contains "$p1_status" "dev" "single project status lists windows"
 if run_start status acme/p4 >"$fixture/st-off.out" 2>"$fixture/st-off.err"; then
-  fail "status of stopped project must return non-zero"
+  fail "status of disabled project must return non-zero"
 fi
-assert_contains "$(cat "$fixture/st-off.out")" "tmux 会话未运行: gongcao-acme__p4" "single project status stopped"
+assert_contains "$(cat "$fixture/st-off.out")" "enabled=false" "single project status disabled"
 
 help_out="$(run_start --help)"
-assert_contains "$help_out" "attach <owner/repo>" "help documents attach <owner/repo>"
-assert_contains "$help_out" "status <owner/repo>" "help documents status <owner/repo>"
+assert_contains "$help_out" "attach [owner/repo]" "help documents attach [owner/repo]"
+assert_contains "$help_out" "status [owner/repo]" "help documents status [owner/repo]"
 assert_contains "$help_out" "fleet.json" "help documents fleet.json"
 assert_not_contains "$help_out" "<owner/repo> [start|attach|status|stop]" "help removes legacy single-project syntax"
 
 # 4f. 无参 status 汇总展示
 status_out="$(run_start status)"
+assert_contains "$status_out" "统一会话 : gongcao (RUNNING" "status shows unified session running"
 assert_contains "$status_out" "在线项目 : 3/3" "status online count"
 assert_contains "$status_out" "Agent槽位: 0/3" "status agent slots"
 assert_contains "$status_out" "acme/p1" "status lists p1"
 assert_contains "$status_out" "acme/p4" "status lists disabled p4"
 
-# 4g. 修改 fleet.json（关闭 p3、启用 p4）：直接 start 受 3/3 硬上限拦截，reload 先停禁用项再启新增项实现无缝替换
+# 4g. 修改 fleet.json（关闭 p3、启用 p4）：reload 保持统一会话并热生效
 cat > "$fleet_home/fleet.json" <<'EOF'
 {
   "max_online_projects": 3,
@@ -427,24 +425,14 @@ cat > "$fleet_home/fleet.json" <<'EOF'
   ]
 }
 EOF
-if run_start start >"$fixture/fourth.out" 2>"$fixture/fourth.err"; then
-  fail "start when 3/3 other sessions online must be rejected by runtime hard cap"
-fi
-assert_contains "$(cat "$fixture/fourth.err")" "已达上限 3" "runtime 3/3 hard cap error"
-[[ ! -f "$tmux_state/gongcao-acme__p4" ]] || fail "p4 must not start before reload releases slot"
-
 reload_out="$(run_start reload)"
-assert_contains "$reload_out" "已停止 tmux 会话: gongcao-acme__p3" "reload stops disabled p3"
-assert_contains "$reload_out" "保持运行: acme/p1" "reload keeps p1"
-assert_contains "$reload_out" "保持运行: acme/p2" "reload keeps p2"
-[[ ! -f "$tmux_state/gongcao-acme__p3" ]] || fail "p3 should be stopped after reload"
-[[ -f "$tmux_state/gongcao-acme__p4" ]] || fail "p4 should be started after reload"
+assert_contains "$reload_out" "保持运行: 统一池会话 gongcao" "reload keeps unified session running"
+assert_contains "$reload_out" "acme/p4" "reload validates newly enabled p4"
+[[ -f "$tmux_state/gongcao" ]] || fail "unified session should remain running after reload"
 
-# 4h. 无参 stop 停止全部在线项目
+# 4h. 无参 stop 停止统一 gongcao 会话
 stop_out="$(run_start stop)"
-assert_contains "$stop_out" "已停止 tmux 会话: gongcao-acme__p1" "fleet stop stops p1"
-assert_contains "$stop_out" "已停止 tmux 会话: gongcao-acme__p2" "fleet stop stops p2"
-assert_contains "$stop_out" "已停止 tmux 会话: gongcao-acme__p4" "fleet stop stops p4"
+assert_contains "$stop_out" "已停止 tmux 会话: gongcao" "fleet stop stops unified gongcao session"
 [[ -z "$(ls -A "$tmux_state")" ]] || fail "all sessions must be stopped"
 
 # ==============================================================================

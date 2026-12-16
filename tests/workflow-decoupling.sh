@@ -551,7 +551,7 @@ grep -q 'owner-approved-requeued' "$fixture/fg-home/state/simonjiao__image_roi_e
 # 5. init-project.sh 脚手架与 start-gongcao.sh 动态阶段编排
 # ==============================================================================
 mkdir -p "$fixture/scaffold/lib" "$fixture/scaffold/projects"
-cp "$repo_dir/init-project.sh" "$repo_dir/start-gongcao.sh" "$fixture/scaffold/"
+cp "$repo_dir/init-project.sh" "$repo_dir/start-gongcao.sh" "$repo_dir/pool-worker.sh" "$fixture/scaffold/"
 cp "$repo_dir/lib/workflow-config.sh" "$fixture/scaffold/lib/"
 cp -a "$repo_dir/projects/simonjiao__image_roi_edit" "$fixture/scaffold/projects/"
 
@@ -590,7 +590,7 @@ assert_contains "$(cat "$fixture/start-he.out")" "preset=human-eval" "start summ
 assert_contains "$(cat "$fixture/start-he.out")" "窗口列表 : dev | review | e2e | final-gate | monitor" "human-eval skips release window"
 assert_not_contains "$(cat "$fixture/tmux-human-eval.log")" "release-loop.sh" "human-eval must not launch release-loop"
 
-# 5b. pr-gate: 无 dev 窗口，且无需 dev 登录目录检查（这里只准备 agy-review 目录）
+# 5b. pr-gate: 无 dev 阶段时无需 dev 登录目录检查（这里只准备 agy-review 目录），统一池仍启动 5 窗口
 mkdir -p "$fixture/tmux-home-prgate/agy-review"
 write_fleet_json "$fixture/fleet-pg.json" "acme/pr-only"
 TMUX_LOG="$fixture/tmux-prgate.log" \
@@ -598,8 +598,8 @@ TMUX_LOG="$fixture/tmux-prgate.log" \
   FLEET_CONFIG="$fixture/fleet-pg.json" \
   WORKFLOW_PRESET="pr-gate" \
   bash "$fixture/scaffold/start-gongcao.sh" start >"$fixture/start-pg.out"
-assert_contains "$(cat "$fixture/start-pg.out")" "窗口列表 : review | e2e | final-gate | monitor" "pr-gate skips dev and release"
-assert_not_contains "$(cat "$fixture/tmux-prgate.log")" "issue-loop.sh" "pr-gate must not launch issue-loop"
+assert_contains "$(cat "$fixture/start-pg.out")" "stages=review,e2e,final-gate,monitor" "pr-gate project stages exclude dev and release"
+assert_contains "$(cat "$fixture/start-pg.out")" "窗口列表 : dev | review | e2e | final-gate | monitor" "unified pool creates 5 fixed windows"
 
 # 5c. custom: 未指定 WORKFLOW_STAGES 启动窗口前即报错；合法组合仅启动指定阶段
 : > "$fixture/tmux-custom-err.log"
@@ -622,9 +622,8 @@ TMUX_LOG="$fixture/tmux-custom-ok.log" \
   FLEET_CONFIG="$fixture/fleet-custom-ok.json" \
   WORKFLOW_PRESET="custom" WORKFLOW_STAGES="review,final-gate" TASK_BACKEND="github" \
   bash "$fixture/scaffold/start-gongcao.sh" start >"$fixture/start-custom-ok.out"
-assert_contains "$(cat "$fixture/start-custom-ok.out")" "窗口列表 : review | final-gate" "custom starts only specified stages"
-assert_not_contains "$(cat "$fixture/tmux-custom-ok.log")" "issue-loop.sh" "custom review,final-gate skips dev"
-assert_not_contains "$(cat "$fixture/tmux-custom-ok.log")" "e2e-loop.sh" "custom review,final-gate skips e2e"
+assert_contains "$(cat "$fixture/start-custom-ok.out")" "stages=review,final-gate" "custom records specified stages"
+assert_contains "$(cat "$fixture/tmux-custom-ok.log")" "pool-worker.sh" "custom launches unified pool workers"
 
 # ==============================================================================
 # 6. fast-track preset: Review 到 Final Gate 完整流转与禁 E2E 必验保留/阻塞路径
