@@ -101,6 +101,7 @@ SLEEP_BIN="$(resolve_bin sleep)"
 TEE_BIN="$(resolve_bin tee)"
 CAT_BIN="$(resolve_bin cat)"
 HEAD_BIN="$(resolve_bin head)"
+TAIL_BIN="$(resolve_bin tail)"
 FLOCK_BIN="$(resolve_bin flock)"
 RM_BIN="$(resolve_bin rm)"
 MV_BIN="$(resolve_bin mv)"
@@ -1163,7 +1164,10 @@ check_dev_handoff() {
     else
       local ok_tail=""
       ok_tail="$("$TAIL_BIN" -n 15 "$gate_log" 2>/dev/null || true)"
-      dev_lite_note="宿主机 Dev Gate 通过，候选 \`${sha}\`（日志：\`${gate_log}\`）。${ok_tail:+$'\n```text\n'"${ok_tail:0:1200}"$'\n```'}"
+      dev_lite_note="宿主机 Dev Gate 通过，候选 \`${sha}\`（日志：\`${gate_log}\`）。"
+      if [[ -n "$ok_tail" ]]; then
+        dev_lite_note+=$'\n```text\n'"${ok_tail:0:1200}"$'\n```'
+      fi
       printf '%s\n' "$dev_lite_note" > "$gate_summary"
     fi
     return 0

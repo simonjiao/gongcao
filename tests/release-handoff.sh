@@ -158,6 +158,63 @@ bash "$fixture/workflow/release-loop.sh" --once
 grep -Fxq 'set-state issue 68 blocked' "$fixture/calls"
 [[ "$(grep -Fc "[release] PR #9 (Issue #68) -> blocked (agy:blocked," "$STATE_ROOT/activity.log")" == "1" ]]
 
+# 自定义 RELEASE_BUILD_CMD 输出契约校验：空输出、部分输出、SHA 不匹配不得宣布成功，有效构建才宣布 candidate-ready
+commit_custom_case() {
+  local msg="$1"
+  git -C "$REPO_DIR" -c user.name=Test -c user.email=test@example.invalid commit --allow-empty -qm "$msg"
+  git -C "$REPO_DIR" rev-parse HEAD
+}
+
+# 1) 空输出（RELEASE_BUILD_CMD=true）
+empty_sha="$(commit_custom_case custom-empty)"
+DRY_RUN=0 MKDIR_BIN=mkdir JQ_BIN=jq queue_release_handoff 71 11 "$empty_sha" main
+RELEASE_BUILD_CMD="true" bash "$fixture/workflow/release-loop.sh" --once
+RELEASE_BUILD_CMD="true" bash "$fixture/workflow/release-loop.sh" --once
+empty_dir="$STATE_ROOT/releases/issue-71/$empty_sha"
+[[ -s "$empty_dir/blocked.txt" && ! -f "$empty_dir/announced" ]]
+grep -Fxq 'set-state issue 71 blocked' "$fixture/calls"
+! grep -Fq "[release] PR #11 (Issue #71) -> candidate-ready" "$STATE_ROOT/activity.log"
+[[ "$(grep -Fc "[release] PR #11 (Issue #71) -> blocked (agy:blocked," "$STATE_ROOT/activity.log")" == "1" ]]
+
+# 2) 部分输出：a) 有 candidate.json 与产物但缺 acceptance.json；b) 声明的产物文件缺失
+partial_sha="$(commit_custom_case custom-partial-report)"
+DRY_RUN=0 MKDIR_BIN=mkdir JQ_BIN=jq queue_release_handoff 72 12 "$partial_sha" main
+RELEASE_BUILD_CMD='mkdir -p "$OUTPUT_DIR/dist"; printf "bin" > "$OUTPUT_DIR/dist/app.tgz"; jq -n --arg sha "$HEAD_SHA" '\''{candidate_sha:$sha, artifacts:["dist/app.tgz"]}'\'' > "$OUTPUT_DIR/candidate.json"' \
+  bash "$fixture/workflow/release-loop.sh" --once
+partial_dir="$STATE_ROOT/releases/issue-72/$partial_sha"
+[[ -s "$partial_dir/blocked.txt" && ! -f "$partial_dir/announced" ]]
+grep -Fxq 'set-state issue 72 blocked' "$fixture/calls"
+! grep -Fq "[release] PR #12 (Issue #72) -> candidate-ready" "$STATE_ROOT/activity.log"
+
+missing_art_sha="$(commit_custom_case custom-missing-artifact)"
+DRY_RUN=0 MKDIR_BIN=mkdir JQ_BIN=jq queue_release_handoff 73 13 "$missing_art_sha" main
+RELEASE_BUILD_CMD='jq -n --arg sha "$HEAD_SHA" '\''{candidate_sha:$sha, artifacts:["dist/missing.tgz"]}'\'' > "$OUTPUT_DIR/candidate.json"; jq -n --arg sha "$HEAD_SHA" '\''{candidate_sha:$sha, decision:"NO-GO"}'\'' > "$REPORT_FILE"' \
+  bash "$fixture/workflow/release-loop.sh" --once
+missing_art_dir="$STATE_ROOT/releases/issue-73/$missing_art_sha"
+[[ -s "$missing_art_dir/blocked.txt" && ! -f "$missing_art_dir/announced" ]]
+grep -Fxq 'set-state issue 73 blocked' "$fixture/calls"
+! grep -Fq "[release] PR #13 (Issue #73) -> candidate-ready" "$STATE_ROOT/activity.log"
+
+# 3) SHA 不匹配
+bad_sha="$(commit_custom_case custom-sha-mismatch)"
+DRY_RUN=0 MKDIR_BIN=mkdir JQ_BIN=jq queue_release_handoff 74 14 "$bad_sha" main
+RELEASE_BUILD_CMD='mkdir -p "$OUTPUT_DIR/dist"; printf "bin" > "$OUTPUT_DIR/dist/app.tgz"; jq -n '\''{candidate_sha:"0000000000000000000000000000000000000000", artifacts:["dist/app.tgz"]}'\'' > "$OUTPUT_DIR/candidate.json"; jq -n --arg sha "$HEAD_SHA" '\''{candidate_sha:$sha, decision:"NO-GO"}'\'' > "$REPORT_FILE"' \
+  bash "$fixture/workflow/release-loop.sh" --once
+bad_dir="$STATE_ROOT/releases/issue-74/$bad_sha"
+[[ -s "$bad_dir/blocked.txt" && ! -f "$bad_dir/announced" ]]
+grep -Fxq 'set-state issue 74 blocked' "$fixture/calls"
+! grep -Fq "[release] PR #14 (Issue #74) -> candidate-ready" "$STATE_ROOT/activity.log"
+
+# 4) 有效构建：完整产物 + 匹配 candidate.json + 匹配 acceptance.json -> 宣布 candidate-ready 并写 announced
+valid_sha="$(commit_custom_case custom-valid)"
+DRY_RUN=0 MKDIR_BIN=mkdir JQ_BIN=jq queue_release_handoff 75 15 "$valid_sha" main
+RELEASE_BUILD_CMD='mkdir -p "$OUTPUT_DIR/dist"; printf "release-binary" > "$OUTPUT_DIR/dist/app.tgz"; art_sha="$(sha256sum "$OUTPUT_DIR/dist/app.tgz" | awk '\''{print $1}'\'')"; jq -n --arg sha "$HEAD_SHA" --arg h "$art_sha" '\''{candidate_sha:$sha, artifacts:[{path:"dist/app.tgz", sha256:$h}]}'\'' > "$OUTPUT_DIR/candidate.json"; m_sha="$(sha256sum "$OUTPUT_DIR/candidate.json" | awk '\''{print $1}'\'')"; jq -n --arg sha "$HEAD_SHA" --arg mh "$m_sha" '\''{candidate_sha:$sha, manifest_sha256:$mh, decision:"NO-GO"}'\'' > "$REPORT_FILE"' \
+  bash "$fixture/workflow/release-loop.sh" --once
+valid_dir="$STATE_ROOT/releases/issue-75/$valid_sha"
+[[ ! -e "$valid_dir/blocked.txt" && -f "$valid_dir/announced" ]]
+! grep -Fxq 'set-state issue 75 blocked' "$fixture/calls"
+grep -Fq "[release] PR #15 (Issue #75) -> candidate-ready (agy:release-pending," "$STATE_ROOT/activity.log"
+
 # 确认新增 [release]/[cleanup] 日志行与 eval-metrics.jq 解析兼容
 jq -Rs -L "$repo_dir/lib" '
   include "eval-metrics";

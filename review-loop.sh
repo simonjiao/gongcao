@@ -1669,12 +1669,6 @@ EOF
     if (( final_gate_requires_e2e == 1 )); then
       effective_e2e_decision="run_e2e"
       e2e_downgrade_note="（终审要求当前提交实测）"
-    elif ! workflow_stage_enabled "e2e"; then
-      effective_e2e_decision="skip_not_needed"
-      e2e_downgrade_note="（当前项目工作流未启用独立 E2E 阶段，直通终审）"
-      "$JQ_BIN" '.e2e_checks = [] | .e2e_plan = []' "$verdict_file" > "${verdict_file}.tmp" \
-        && "$MV_BIN" "${verdict_file}.tmp" "$verdict_file"
-      update_e2e_baseline=0
     elif "$JQ_BIN" -e '.e2e_checks | length > 0' "$verdict_file" >/dev/null; then
       effective_e2e_decision="run_e2e"
       e2e_downgrade_note="（本轮评审列出必验场景）"
@@ -1697,6 +1691,10 @@ EOF
     fi
     if [[ "$effective_e2e_decision" == "skip_not_needed" || "$effective_e2e_decision" == "skip_already_passed" ]]; then
       final_pr_state="e2e-skipped"
+    elif ! workflow_stage_enabled "e2e"; then
+      final_pr_state="blocked"
+      e2e_downgrade_note="${e2e_downgrade_note}（当前工作流未启用独立 E2E 阶段，已保留必验清单并转为阻塞待人工验证或启用 E2E）"
+      extra_notice+=$'\n\n'"> ⚠️ 当前项目工作流未启用独立 \`e2e\` 阶段（\`WORKFLOW_STAGES=${WORKFLOW_STAGES}\`），但本轮评审要求执行必验实测。宿主机已完整保留 \`e2e_checks\` / \`e2e_plan\` 且未将 PR 滞留在无人消费的 \`${LABEL_PREFIX}approved\`，已转为 \`${LABEL_PREFIX}blocked\` 等待人工完成验证后处理，或启用 \`e2e\` 阶段后重新流转。"
     else
       final_pr_state="approved"
     fi

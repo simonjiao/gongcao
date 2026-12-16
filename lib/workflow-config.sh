@@ -120,7 +120,7 @@ resolve_project_file() {
 
 workflow_stage_enabled() {
   local target="$1"
-  local stages="${WORKFLOW_STAGES:-dev,review,e2e,final-gate,release,monitor}"
+  local stages="${WORKFLOW_STAGES-dev,review,e2e,final-gate,release,monitor}"
   local item=""
   local -a list=()
   IFS=',' read -r -a list <<<"$stages"
@@ -130,6 +130,37 @@ workflow_stage_enabled() {
     [[ "$item" == "$target" ]] && return 0
   done
   return 1
+}
+
+_gongcao_validate_workflow_stages() {
+  local raw="${WORKFLOW_STAGES:-}"
+  local item=""
+  local -a list=() valid=()
+  IFS=',' read -r -a list <<<"$raw"
+  for item in "${list[@]}"; do
+    item="${item#"${item%%[![:space:]]*}"}"
+    item="${item%"${item##*[![:space:]]}"}"
+    [[ -n "$item" ]] || continue
+    case "$item" in
+      dev|review|e2e|final-gate|release|monitor)
+        valid+=("$item")
+        ;;
+      *)
+        printf '错误：WORKFLOW_STAGES 包含未知阶段 %q（支持 dev|review|e2e|final-gate|release|monitor）。\n' "$item" >&2
+        return 2
+        ;;
+    esac
+  done
+  if (( ${#valid[@]} == 0 )); then
+    if [[ "${WORKFLOW_PRESET:-}" == "custom" ]]; then
+      printf '错误：WORKFLOW_PRESET=custom 必须通过 WORKFLOW_STAGES 显式指定非空阶段列表（支持 dev|review|e2e|final-gate|release|monitor）。\n' >&2
+    else
+      printf '错误：WORKFLOW_STAGES=%q 未启用任何有效阶段。\n' "$raw" >&2
+    fi
+    return 2
+  fi
+  local IFS=','
+  WORKFLOW_STAGES="${valid[*]}"
 }
 
 load_project_workflow_config() {
@@ -165,13 +196,14 @@ load_project_workflow_config() {
       _gongcao_set_if_unlocked WORKFLOW_STAGES "review,e2e,final-gate,monitor"
       ;;
     custom)
-      _gongcao_set_if_unlocked WORKFLOW_STAGES "dev,review,e2e,final-gate,monitor"
+      # custom 预设不填充默认阶段，必须由 WORKFLOW_STAGES 显式指定并通过校验
       ;;
     *)
       printf '错误：WORKFLOW_PRESET=%q 无效（支持 full-delivery|standard|human-eval|fast-track|pr-gate|custom）。\n' "$WORKFLOW_PRESET" >&2
       return 2
       ;;
   esac
+  _gongcao_validate_workflow_stages || return 2
 
   # 自动解析通用钩子路径（调用方显式指定优先）
   if [[ -n "$slug" ]]; then
