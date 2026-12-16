@@ -1,5 +1,6 @@
 #!/usr/bin/bash
 set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib/clean-env.sh"
 
 repo_dir="$(cd -- "${BASH_SOURCE[0]%/*}/.." && pwd)"
 fixture="$(mktemp -d)"
@@ -835,5 +836,21 @@ WT_DIR="$dg_wt" HEAD_SHA="$E2E_SHA" ISSUE_NUM="1" GATE_SUMMARY_FILE="$dg_summary
   bash "$repo_dir/projects/simonjiao__image_roi_edit/hooks/dev-gate.sh" >/dev/null
 assert_contains "$(cat "$dg_summary")" 'CLI 入口自检: `scripts/roi_image_edit_cli.py --help` -> **PASS**' "dev-gate summary should record PASS after real check"
 assert_eq "passed" "$(jq -r '.cli_check' "$dg_report")" "dev-gate report should record cli_check=passed"
+
+# ==============================================================================
+# 11. tests/lib/clean-env.sh 宿主机环境与 bashrc 污染隔离回归
+# ==============================================================================
+(
+  export WORKFLOW_PRESET=full-delivery WORKFLOW_STAGES=dev REPO=x/y REPO_SLUG=simonjiao__gongcao \
+    GONGCAO_HOME=/nonexistent TASK_BACKEND=local DEV_GATE_MODE=hook DEV_WORKER_ID=1 \
+    RELEASE_BUILD_CMD=false BASH_ENV=/etc/bash.bashrc LC_ALL=C LANG=C
+  source "$repo_dir/tests/lib/clean-env.sh"
+  for _v in WORKFLOW_PRESET WORKFLOW_STAGES REPO REPO_SLUG GONGCAO_HOME TASK_BACKEND \
+    DEV_GATE_MODE DEV_WORKER_ID RELEASE_BUILD_CMD BASH_ENV LC_ALL; do
+    [[ -z "${!_v+x}" ]] || fail "clean-env.sh must unset ${_v}"
+  done
+  assert_eq "C.UTF-8" "${LANG:-}" "clean-env.sh must pin LANG=C.UTF-8"
+  bash -euo pipefail -c 'true' || fail "child bash -euo pipefail must not fail on BASH_ENV/PS1"
+)
 
 printf 'workflow decoupling & human-eval visual review tests passed\n'

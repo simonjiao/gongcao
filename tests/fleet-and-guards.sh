@@ -1,5 +1,6 @@
 #!/usr/bin/bash
 set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib/clean-env.sh"
 
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 fixture="$(mktemp -d)"

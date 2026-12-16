@@ -1,5 +1,6 @@
 #!/usr/bin/bash
 set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib/clean-env.sh"
 
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 fixture="$(mktemp -d)"
@@ -79,7 +80,7 @@ fi
 
 release_slot_lock() {
   if [[ -n "${slot_fd:-}" ]]; then
-    exec {slot_fd}>&- 2>/dev/null || true
+    exec {slot_fd}>&- || true
     slot_fd=""
   fi
 }
@@ -211,7 +212,7 @@ wait_for_pattern() {
     sleep 0.1
     tries=$((tries - 1))
   done
-  printf '--- trace.log ---\n%s\n--- loop.out ---\n%s\n' "$(cat "$trace_log")" "$(cat "$fixture/loop.out")" >&2
+  printf -- '--- trace.log ---\n%s\n--- loop.out ---\n%s\n' "$(cat "$trace_log")" "$(cat "$fixture/loop.out")" >&2
   fail "timeout waiting for pattern: $pat in $file"
 }
 
