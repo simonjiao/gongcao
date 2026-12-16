@@ -111,12 +111,30 @@ EOF
 
 GH_MAX_RETRIES="${GH_MAX_RETRIES:-3}"
 
+_require_gh_context() {
+  if [[ ! -d "$REPO_DIR" && -z "$REPO" ]]; then
+    printf '错误：REPO_DIR 不存在 (%s)，且未设置 REPO 环境变量\n' "$REPO_DIR" >&2
+    return 1
+  fi
+}
+
+_exec_gh() {
+  if [[ -d "$REPO_DIR" ]]; then
+    (cd -- "$REPO_DIR" && "$GH_BIN" "$@")
+  elif [[ -n "$REPO" ]]; then
+    "$GH_BIN" "$@"
+  else
+    _require_gh_context
+  fi
+}
+
 run_gh() {
   local attempt=1
   local rc=0
   local wait_sec=2
+  _require_gh_context || return 1
   while true; do
-    if (cd -- "$REPO_DIR" && "$GH_BIN" "$@"); then
+    if _exec_gh "$@"; then
       return 0
     else
       rc=$?
@@ -138,8 +156,9 @@ run_gh_stdin() {
   local attempt=1
   local rc=0
   local wait_sec=2
+  _require_gh_context || return 1
   while true; do
-    if (cd -- "$REPO_DIR" && printf '%s\n' "$stdin_data" | "$GH_BIN" "$@"); then
+    if printf '%s\n' "$stdin_data" | _exec_gh "$@"; then
       return 0
     else
       rc=$?

@@ -475,4 +475,45 @@ hyb_fu_out="$(hyb_env "$repo_dir/local-state.sh" create-issue "Hybrid follow-up"
 assert_contains "$hyb_fu_out" "https://github.com/acme/hybrid-demo/issues/199" "hybrid create-issue must delegate to remote GitHub"
 grep -q '^create-issue Hybrid follow-up ' "$fixture/hyb-mock/remote-calls" || fail "hybrid create-issue should invoke remote gh-state"
 
+# 验证 gh-state.sh 的 run_gh / run_gh_stdin 仅在 REPO_DIR 存在时 cd，并保留缺省保护
+mkdir -p "$fixture/gh-optcd-bin"
+cat > "$fixture/gh-optcd-bin/gh" <<'EOF'
+#!/usr/bin/bash
+set -euo pipefail
+printf '%s\n' "$PWD" >> "$GH_OPTCD_PWD_LOG"
+case "${1:-}" in
+  issue) printf '[{"number":7,"title":"cold-start"}]\n' ;;
+  api) [[ "$*" == *"-X PUT"* ]] && { cat > "$GH_OPTCD_PUT_FILE"; printf '{}\n'; } || printf '[{"name":"agy:todo"}]\n' ;;
+  *) printf '{}\n' ;;
+esac
+EOF
+chmod +x "$fixture/gh-optcd-bin/gh"
+
+missing_repo_dir="$fixture/not-yet-cloned-repo"
+optcd_pwd_log="$fixture/gh-optcd-pwd.log"
+optcd_put_file="$fixture/gh-optcd-put.json"
+optcd_err="$fixture/gh-optcd.err"
+run_gh_optcd() { PATH="$fixture/gh-optcd-bin:$PATH" GH_OPTCD_PWD_LOG="$optcd_pwd_log" GH_OPTCD_PUT_FILE="$optcd_put_file" "$@"; }
+
+# 1) REPO=owner/repo 且 REPO_DIR 不存在：run_gh 与 run_gh_stdin 直接成功且无 cd 报错或重试告警
+cold_list="$(run_gh_optcd env REPO="acme/cold-demo" REPO_DIR="$missing_repo_dir" bash "$repo_dir/gh-state.sh" list-issues open "" 5 2>"$optcd_err")"
+assert_eq "7" "$(jq -r '.[0].number' <<<"$cold_list")" "gh-state list-issues succeeds without REPO_DIR when REPO is set"
+! grep -Eqi 'No such file or directory|重试|警告：gh' "$optcd_err" || fail "gh-state run_gh cold-start stderr unexpected: $(cat "$optcd_err")"
+
+run_gh_optcd env REPO="acme/cold-demo" REPO_DIR="$missing_repo_dir" bash "$repo_dir/gh-state.sh" set-state issue 7 in-progress >/dev/null 2>"$optcd_err"
+jq -e '.labels | index("agy:in-progress") != null' "$optcd_put_file" >/dev/null || fail "gh-state run_gh_stdin failed without REPO_DIR"
+! grep -Eqi 'No such file or directory|重试|警告：gh' "$optcd_err" || fail "gh-state run_gh_stdin cold-start stderr unexpected: $(cat "$optcd_err")"
+
+# 2) REPO_DIR 存在时应正常 cd 到 REPO_DIR 执行 gh
+: > "$optcd_pwd_log"
+run_gh_optcd env REPO="acme/cold-demo" REPO_DIR="$fixture/local-repo" bash "$repo_dir/gh-state.sh" list-issues open "" 5 >/dev/null 2>"$optcd_err"
+assert_eq "$(cd -- "$fixture/local-repo" && pwd)" "$(tail -n 1 "$optcd_pwd_log")" "gh-state should cd into existing REPO_DIR"
+
+# 3) 缺省保护：REPO_DIR 不存在且未指定 REPO 时仍必须报错，且不得在当前目录误调 gh
+: > "$optcd_pwd_log"
+missing_rc=0
+run_gh_optcd env REPO="" REPO_DIR="$missing_repo_dir" GH_MAX_RETRIES=1 bash "$repo_dir/gh-state.sh" list-issues open "" 5 >/dev/null 2>"$optcd_err" || missing_rc=$?
+(( missing_rc != 0 )) || fail "gh-state must fail when REPO_DIR is missing and REPO is unset"
+[[ ! -s "$optcd_pwd_log" ]] || fail "gh-state must not invoke gh in cwd when REPO_DIR is missing and REPO is unset"
+
 printf 'local workflow E2E + sync-github + hybrid mixed-queue tests passed\n'
