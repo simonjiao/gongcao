@@ -235,6 +235,10 @@ case "$cmd" in
         *) shift ;;
       esac
     done
+    if [[ -n "${MOCK_TMUX_ENV_LOG:-}" ]]; then
+      printf 'session=%s E2E_RESOURCE_GROUP=%s DIFF_QA_GLOBS=%s\n' \
+        "$s" "${E2E_RESOURCE_GROUP-<UNSET>}" "${DIFF_QA_GLOBS-<UNSET>}" >> "$MOCK_TMUX_ENV_LOG"
+    fi
     printf '%s\n' "$w" > "${state_dir}/${s}"
     ;;
   new-window)
@@ -273,7 +277,7 @@ run_start() {
     -u FLEET_CONFIG -u MAX_ONLINE_PROJECTS -u GLOBAL_MAX_AGENTS -u E2E_RESOURCE_GROUP \
     -u AGENT_ENGINE -u DEV_ENGINE -u REVIEW_ENGINE -u E2E_ENGINE -u FINAL_GATE_ENGINE -u RELEASE_ENGINE \
     -u AGY_HOME -u AGY_REVIEW_HOME -u CODEX_REVIEW_HOME -u WORKFLOW_STAGES \
-    MOCK_TMUX_STATE="$tmux_state" MOCK_TMUX_LOG="$fixture/tmux.log" \
+    MOCK_TMUX_STATE="$tmux_state" MOCK_TMUX_LOG="$fixture/tmux.log" MOCK_TMUX_ENV_LOG="$fixture/tmux-env.log" \
     PATH="$fixture/tmux-bin:$PATH" \
     GONGCAO_HOME="$fleet_home" \
     AUTO_RELOAD_ENABLED=0 \
@@ -325,13 +329,14 @@ cat > "$fleet_home/fleet.json" <<'EOF'
   "global_max_agents": 3,
   "projects": [
     { "repo": "acme/p1", "enabled": true },
-    { "repo": "acme/p2", "enabled": true, "env": { "E2E_RESOURCE_GROUP": "gpu", "DEV_CONCURRENCY": "1" } },
+    { "repo": "acme/p2", "enabled": true, "env": { "E2E_RESOURCE_GROUP": "gpu", "DEV_CONCURRENCY": "1", "DIFF_QA_GLOBS": "qa/*" } },
     { "repo": "acme/p3", "enabled": true },
     { "repo": "acme/p4", "enabled": false }
   ]
 }
 EOF
 : > "$fixture/tmux.log"
+: > "$fixture/tmux-env.log"
 run_start >"$fixture/fleet-start.out"
 [[ -f "$tmux_state/gongcao-acme__p1" ]] || fail "p1 session not started"
 [[ -f "$tmux_state/gongcao-acme__p2" ]] || fail "p2 session not started"
@@ -339,6 +344,8 @@ run_start >"$fixture/fleet-start.out"
 [[ ! -f "$tmux_state/gongcao-acme__p4" ]] || fail "disabled p4 must not start"
 assert_contains "$(cat "$fixture/tmux.log")" "GLOBAL_MAX_AGENTS=3" "GLOBAL_MAX_AGENTS forwarded"
 assert_contains "$(cat "$fixture/tmux.log")" "E2E_RESOURCE_GROUP=gpu" "project env E2E_RESOURCE_GROUP forwarded"
+assert_contains "$(cat "$fixture/tmux.log")" "-u E2E_RESOURCE_GROUP" "pane cmd clears leaked E2E_RESOURCE_GROUP"
+assert_contains "$(cat "$fixture/tmux-env.log")" "session=gongcao-acme__p2 E2E_RESOURCE_GROUP=<UNSET> DIFF_QA_GLOBS=<UNSET>" "tmux new-session must not leak project env into tmux server"
 assert_contains "$(cat "$fixture/tmux.log")" "set-option -w -t gongcao-acme__p1:dev remain-on-exit on" "window remain-on-exit on preserved"
 
 # REPO 环境变量不得绕过 fleet.json 触发单项目启动

@@ -29,6 +29,7 @@ resolve_bin() {
 
 TMUX_BIN="$(resolve_bin tmux)"
 JQ_BIN="$(resolve_bin jq)"
+ENV_BIN="$(resolve_bin env)"
 MKDIR_BIN="$(resolve_bin mkdir)"
 TOUCH_BIN="$(resolve_bin touch)"
 TAIL_BIN="$(resolve_bin tail)"
@@ -219,6 +220,7 @@ launch_fleet_project() {
   local repo=""
   repo="$("$JQ_BIN" -r '.repo' <<<"$item_json")"
   (
+    local -a _FLEET_PROJECT_ENV_KEYS=()
     export GLOBAL_MAX_AGENTS="$FLEET_GLOBAL_MAX_AGENTS"
     export MAX_ONLINE_PROJECTS="$FLEET_MAX_PROJECTS"
     export FLEET_CONFIG
@@ -234,6 +236,7 @@ launch_fleet_project() {
       if [[ -n "$conv_val" ]]; then
         export "${conv_var}=${conv_val}"
         _GONGCAO_LOCKED_KEYS["$conv_var"]=1
+        _FLEET_PROJECT_ENV_KEYS+=("$conv_var")
       fi
     done
 
@@ -246,6 +249,7 @@ launch_fleet_project() {
       fi
       export "${k}=${v}"
       _GONGCAO_LOCKED_KEYS["$k"]=1
+      _FLEET_PROJECT_ENV_KEYS+=("$k")
     done < <("$JQ_BIN" -r '(.env // {}) | to_entries[] | [.key, (.value | tostring)] | @tsv' <<<"$item_json")
 
     start_project_session "$repo"
@@ -596,8 +600,22 @@ start_project_session() {
     "$MKDIR_BIN" -p "$STATE_ROOT"
     "$TOUCH_BIN" "$ACTIVITY_LOG"
 
-    # 拼装共享环境前缀
-    env_prefix="REPO=$(printf '%q' "$REPO_ARG") GONGCAO_HOME=$(printf '%q' "$GONGCAO_HOME") DRY_RUN=$(printf '%q' "$DRY_RUN") POLL_INTERVAL=$(printf '%q' "$POLL_INTERVAL") AGENT_ENGINE=$(printf '%q' "$agent_engine") WORKFLOW_PRESET=$(printf '%q' "$WORKFLOW_PRESET") WORKFLOW_STAGES=$(printf '%q' "$WORKFLOW_STAGES") AUTO_RELOAD_ENABLED=$(printf '%q' "$AUTO_RELOAD_ENABLED") AUTO_RELOAD_TAG=$(printf '%q' "$AUTO_RELOAD_TAG") GONGCAO_SOURCE_DIR=$(printf '%q' "$GONGCAO_SOURCE_DIR") GONGCAO_RELEASES_DIR=$(printf '%q' "$GONGCAO_RELEASES_DIR") GONGCAO_RELOAD_MANAGED=1 GONGCAO_ACTIVE_TAG=$(printf '%q' "$GONGCAO_ACTIVE_TAG") GONGCAO_ACTIVE_SHA=$(printf '%q' "$GONGCAO_ACTIVE_SHA")"
+    # 拼装共享环境前缀（显式 -u 清理项目级变量，防止从已有 tmux server 全局环境误继承其他项目的配置）
+    local -a _pane_unset_keys=(
+      E2E_RESOURCE_GROUP E2E_ENV_FILE E2E_PREFLIGHT_CMD E2E_PREPARE_CMD E2E_CLEANUP_CMD E2E_ON_CRASH_CLEANUP_CMD E2E_TIMEOUT
+      E2E_INLINE_IMAGE_PREVIEWS E2E_MAX_INLINE_IMAGES
+      DEV_GATE_MODE DEV_GATE_CMD DEV_GATE_CLEANUP_CMD WORKTREE_SETUP_CMD RELEASE_BUILD_CMD RELEASE_ACCEPTANCE_RUNNER
+      DIFF_QA_GLOBS DIFF_TEST_GLOBS DIFF_DOCS_GLOBS ALLOW_SKIP_E2E
+      REQUIRE_OWNER_MERGE_APPROVAL AUTO_MERGE HOLD_MERGE_LABEL MERGE_APPROVERS
+      REPO_DIR BASE_BRANCH DEV_CONCURRENCY MAX_INFLIGHT_PRS
+      DEV_EXTRA_ADD_DIRS REVIEW_EXTRA_ADD_DIRS
+    )
+    local _uk=""
+    env_prefix="$(printf '%q' "$ENV_BIN")"
+    for _uk in "${_pane_unset_keys[@]}"; do
+      env_prefix+=" -u ${_uk}"
+    done
+    env_prefix+=" REPO=$(printf '%q' "$REPO_ARG") GONGCAO_HOME=$(printf '%q' "$GONGCAO_HOME") DRY_RUN=$(printf '%q' "$DRY_RUN") POLL_INTERVAL=$(printf '%q' "$POLL_INTERVAL") AGENT_ENGINE=$(printf '%q' "$agent_engine") WORKFLOW_PRESET=$(printf '%q' "$WORKFLOW_PRESET") WORKFLOW_STAGES=$(printf '%q' "$WORKFLOW_STAGES") AUTO_RELOAD_ENABLED=$(printf '%q' "$AUTO_RELOAD_ENABLED") AUTO_RELOAD_TAG=$(printf '%q' "$AUTO_RELOAD_TAG") GONGCAO_SOURCE_DIR=$(printf '%q' "$GONGCAO_SOURCE_DIR") GONGCAO_RELEASES_DIR=$(printf '%q' "$GONGCAO_RELEASES_DIR") GONGCAO_RELOAD_MANAGED=1 GONGCAO_ACTIVE_TAG=$(printf '%q' "$GONGCAO_ACTIVE_TAG") GONGCAO_ACTIVE_SHA=$(printf '%q' "$GONGCAO_ACTIVE_SHA")"
     [[ -n "$AUTO_RELOAD_SKIP_FAILED" ]] && env_prefix+=" AUTO_RELOAD_SKIP_FAILED=$(printf '%q' "$AUTO_RELOAD_SKIP_FAILED")"
     [[ -n "${AUTO_RELOAD_KEEP_RELEASES:-}" ]] && env_prefix+=" AUTO_RELOAD_KEEP_RELEASES=$(printf '%q' "$AUTO_RELOAD_KEEP_RELEASES")"
     [[ -n "$BASE_BRANCH" ]] && env_prefix+=" BASE_BRANCH=$(printf '%q' "$BASE_BRANCH")"
@@ -613,13 +631,26 @@ start_project_session() {
       fi
     done
 
+    # 首次 new-session 若触发冷启动 tmux server，须剥离本项目专属环境变量，防止污染后续项目的全局环境
+    local -A _tmux_unset_seen=()
+    local -a _tmux_clean_env_args=()
+    for _uk in \
+      "${_pane_unset_keys[@]}" \
+      ${_FLEET_PROJECT_ENV_KEYS[@]+"${_FLEET_PROJECT_ENV_KEYS[@]}"} \
+      ${_GONGCAO_DERIVED_KEYS[@]+"${_GONGCAO_DERIVED_KEYS[@]}"} \
+      REPO REPO_SLUG WORKFLOW_PRESET WORKFLOW_STAGES TASK_BACKEND; do
+      [[ -n "$_uk" && -z "${_tmux_unset_seen[$_uk]:-}" ]] || continue
+      _tmux_unset_seen["$_uk"]=1
+      _tmux_clean_env_args+=(-u "$_uk")
+    done
+
     _session_started=0
     _started_windows=()
     _open_tmux_window() {
       local wname="$1"
       local wcmd="$2"
       if (( _session_started == 0 )); then
-        "$TMUX_BIN" new-session -d -s "$SESSION_NAME" -n "$wname" "$wcmd"
+        "$ENV_BIN" "${_tmux_clean_env_args[@]}" "$TMUX_BIN" new-session -d -s "$SESSION_NAME" -n "$wname" "$wcmd"
         "$TMUX_BIN" set-option -t "$SESSION_NAME" remain-on-exit on
         _session_started=1
       else
