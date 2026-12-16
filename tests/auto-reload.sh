@@ -49,7 +49,7 @@ src_repo="$fixture/src-gongcao"
 mkdir -p "$src_repo/lib" "$src_repo/projects/acme__demo"
 cp "$repo_dir/lib/auto-reload.sh" "$src_repo/lib/"
 cp "$repo_dir/lib/workflow-config.sh" "$src_repo/lib/"
-cp "$repo_dir/start-gongcao.sh" "$src_repo/"
+cp "$repo_dir/start-gongcao.sh" "$repo_dir/pool-worker.sh" "$src_repo/"
 
 cat > "$src_repo/lib/sample.py" <<'EOF'
 def version():
@@ -99,7 +99,7 @@ while true; do
   sleep 0.2
 done
 EOF
-chmod +x "$src_repo/demo-loop.sh" "$src_repo/start-gongcao.sh"
+chmod +x "$src_repo/demo-loop.sh" "$src_repo/start-gongcao.sh" "$src_repo/pool-worker.sh"
 
 git -C "$src_repo" init -q
 git -C "$src_repo" config user.email "test@example.com"
@@ -278,7 +278,7 @@ TMUX_LOG="$fixture/tmux-tag.log" \
   bash "$src_repo/start-gongcao.sh" start >"$fixture/start-tag.out"
 
 assert_contains "$(cat "$fixture/start-tag.out")" "运行版本 : v0.1.0 (${sha_010:0:7}) | auto_reload=1 (tag=v*)" "start summary should show active tag"
-assert_contains "$(cat "$fixture/tmux-tag.log")" "${fixture}/gc-home/runtime-releases/v0.1.0-${sha_010:0:12}/issue-loop.sh" "panes should launch from materialized tag snapshot"
+assert_contains "$(cat "$fixture/tmux-tag.log")" "${fixture}/gc-home/runtime-releases/v0.1.0-${sha_010:0:12}/pool-worker.sh" "panes should launch from materialized tag snapshot"
 assert_contains "$(cat "$fixture/tmux-tag.log")" "GONGCAO_RELOAD_MANAGED=1" "panes should carry GONGCAO_RELOAD_MANAGED=1"
 assert_contains "$(cat "$fixture/tmux-tag.log")" "GONGCAO_ACTIVE_TAG=v0.1.0" "panes should carry GONGCAO_ACTIVE_TAG"
 
@@ -292,6 +292,6 @@ TMUX_LOG="$fixture/tmux-off.log" \
   bash "$src_repo/start-gongcao.sh" start >"$fixture/start-off.out"
 
 assert_contains "$(cat "$fixture/start-off.out")" "运行版本 : working-tree | auto_reload=0" "disabled mode should run working-tree"
-assert_contains "$(cat "$fixture/tmux-off.log")" "${src_repo}/issue-loop.sh" "disabled mode should launch directly from source repo"
+assert_contains "$(cat "$fixture/tmux-off.log")" "${src_repo}/pool-worker.sh" "disabled mode should launch directly from source repo"
 
 printf 'PASS: auto-reload.sh all checks succeeded!\n'
