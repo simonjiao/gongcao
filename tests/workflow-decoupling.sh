@@ -475,12 +475,29 @@ fg_comment="$(cat "$fixture/fg-mock/final-comment.md")"
 assert_contains "$fg_comment" "/approve-merge ${E2E_SHA}" "final comment should instruct /approve-merge"
 assert_contains "$fg_comment" "/request-changes ${E2E_SHA}" "final comment should instruct /request-changes"
 
-# 验证未配置 MERGE_APPROVERS 的其他项目仍保留原有 COLLABORATOR 授权策略
-other_auth="$(JQ_BIN=jq MERGE_APPROVERS="" bash -c '
-  eval "$(sed -n "/^extract_latest_owner_merge_decision()/,/^}/p" "'"$repo_dir"'/final-gate-loop.sh")"
-  extract_latest_owner_merge_decision '\''[{"author":"collab-bob","author_association":"COLLABORATOR","created_at":"2026-12-14T10:01:00Z","body":"/approve-merge '"${E2E_SHA:0:10}"'"}]'\'' "'"$E2E_SHA"'" ""
-')"
+# 验证未配置 MERGE_APPROVERS 的其他项目仍保留原有 COLLABORATOR 授权策略，
+# 且配置 "@simonjiao" 与 "simonjiao" 在 final-gate 白名单判定中完全一致（含拒绝未授权 COLLABORATOR）
+eval_fg_decision() {
+  local allowlist="$1" comments_json="$2"
+  JQ_BIN=jq MERGE_APPROVERS="$allowlist" bash -c '
+    source "'"$repo_dir"'/lib/workflow-config.sh"
+    eval "$(sed -n "/^extract_latest_owner_merge_decision()/,/^}/p" "'"$repo_dir"'/final-gate-loop.sh")"
+    extract_latest_owner_merge_decision "$1" "$2" ""
+  ' _ "$comments_json" "$E2E_SHA"
+}
+collab_comment="$(jq -cn --arg sha "${E2E_SHA:0:10}" '[{author:"collab-bob",author_association:"COLLABORATOR",created_at:"2026-12-14T10:01:00Z",body:("/approve-merge " + $sha)}]')"
+owner_and_collab_comments="$(jq -cn --arg sha "${E2E_SHA:0:10}" '[
+  {author:"collab-bob",author_association:"COLLABORATOR",created_at:"2026-12-14T10:01:00Z",body:("/approve-merge " + $sha)},
+  {author:"simonjiao",author_association:"OWNER",created_at:"2026-12-14T10:02:00Z",body:("/approve-merge " + $sha)}
+]')"
+other_auth="$(eval_fg_decision "" "$collab_comment")"
 assert_eq "approve" "$(jq -r '.action // ""' <<<"$other_auth")" "other projects without MERGE_APPROVERS keep COLLABORATOR policy"
+for allowlist in "@simonjiao" "simonjiao" " @SimonJiao "; do
+  assert_eq "" "$(jq -r '.action // ""' <<<"$(eval_fg_decision "$allowlist" "$collab_comment")")" "final-gate must reject unauthorized COLLABORATOR when MERGE_APPROVERS=$allowlist"
+  fg_ok="$(eval_fg_decision "$allowlist" "$owner_and_collab_comments")"
+  assert_eq "approve" "$(jq -r '.action // ""' <<<"$fg_ok")" "final-gate must accept authorized owner when MERGE_APPROVERS=$allowlist"
+  assert_eq "simonjiao" "$(jq -r '.author // ""' <<<"$fg_ok")" "final-gate approver should match simonjiao when MERGE_APPROVERS=$allowlist"
+done
 
 # 阶段 4b: Owner 退回可靠交接：模拟关联 Issue 第一次更新失败 + 进程重启 -> 反馈可恢复、两端进入 changes-requested 且不重复派发
 : > "$fixture/fg-mock/calls"

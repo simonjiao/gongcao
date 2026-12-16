@@ -282,6 +282,26 @@ run_sync push >/dev/null
 second_push_count="$(wc -l < "$fixture/sync-mock/push-calls" | tr -d ' ')"
 assert_eq "$first_push_count" "$second_push_count" "second push must be idempotent no-op"
 
+# 2.4 MERGE_APPROVERS 白名单解析一致性：@simonjiao 与 simonjiao 在 sync-github 中一致放行授权用户并拒绝未授权 COLLABORATOR
+for allow_case in "at:@simonjiao" "plain:simonjiao"; do
+  case_tag="${allow_case%%:*}"
+  allow_val="${allow_case#*:}"
+  case_state="$fixture/home/state/acme__demo_${case_tag}"
+  printf '[{"author":"collab-bob","author_association":"COLLABORATOR","created_at":"2026-12-15T03:00:00Z","body":"/approve-merge abcdef1234"}]\n' > "$fixture/sync-mock/pr-comments.json"
+  ( SYNC_STATE="$case_state" MERGE_APPROVERS="$allow_val" run_sync pull >/dev/null )
+  case_tid="$(jq -r '.id' <<<"$(STATE_ROOT="$case_state" "$repo_dir/task.sh" get-by-ref github "github:acme/demo#42")")"
+  STATE_ROOT="$case_state" TASK_ROLE="host" "$repo_dir/task.sh" anchor set "$case_tid" pr_number "99" >/dev/null
+  STATE_ROOT="$case_state" TASK_ROLE="host" "$repo_dir/task.sh" set-state "$case_tid" ready-to-merge >/dev/null
+  ( SYNC_STATE="$case_state" MERGE_APPROVERS="$allow_val" run_sync pull >/dev/null )
+  assert_eq "ready-to-merge" "$(jq -r '.state' <<<"$(STATE_ROOT="$case_state" "$repo_dir/task.sh" get "$case_tid")")" "sync-github must reject unauthorized COLLABORATOR (MERGE_APPROVERS=$allow_val)"
+  assert_eq "0" "$(jq '[.[] | select(.author == "collab-bob")] | length' <<<"$(STATE_ROOT="$case_state" "$repo_dir/task.sh" decisions "$case_tid")")" "unauthorized COLLABORATOR must not be recorded (MERGE_APPROVERS=$allow_val)"
+  printf '[{"author":"collab-bob","author_association":"COLLABORATOR","created_at":"2026-12-15T03:00:00Z","body":"/approve-merge abcdef1234"},{"author":"simonjiao","author_association":"OWNER","created_at":"2026-12-15T03:05:00Z","body":"/approve-merge abcdef1234"}]\n' > "$fixture/sync-mock/pr-comments.json"
+  ( SYNC_STATE="$case_state" MERGE_APPROVERS="$allow_val" run_sync pull >/dev/null )
+  assert_eq "e2e-passed" "$(jq -r '.state' <<<"$(STATE_ROOT="$case_state" "$repo_dir/task.sh" get "$case_tid")")" "sync-github must accept authorized owner (MERGE_APPROVERS=$allow_val)"
+  assert_eq "0" "$(jq '[.[] | select(.author == "collab-bob")] | length' <<<"$(STATE_ROOT="$case_state" "$repo_dir/task.sh" decisions "$case_tid")")" "COLLABORATOR still rejected alongside owner (MERGE_APPROVERS=$allow_val)"
+done
+printf '[{"author":"simonjiao","author_association":"OWNER","created_at":"2026-12-15T02:00:00Z","body":"/approve-merge abcdef1234"}]\n' > "$fixture/sync-mock/pr-comments.json"
+
 # ==============================================================================
 # PART 3: TASK_BACKEND=hybrid 同队列混跑（同一流水线同时自动分流 local-merge 与 github-pr！）
 # ==============================================================================
