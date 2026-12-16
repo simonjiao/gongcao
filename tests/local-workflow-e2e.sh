@@ -85,7 +85,13 @@ done
 prompt="$(cat)"
 if [[ "$prompt" == *"终审合入门禁官"* ]]; then
   printf '%s' "$prompt" > "$MOCK_DIR/final-prompt.md"
-  jq -n '{
+  fu_json='[]'
+  if [[ "${MOCK_EMIT_FOLLOWUPS:-0}" == "1" ]]; then
+    pr_tag="pr"
+    [[ "$prompt" =~ -\ PR:\ #([0-9]+) ]] && pr_tag="pr-${BASH_REMATCH[1]}"
+    fu_json="$(jq -cn --arg tag "$pr_tag" '[{slug:("fu-" + $tag), title:("Follow-up for " + $tag), priority:"P2", reason:"hybrid routing test", body:"验证按父任务来源分流"}]')"
+  fi
+  jq -n --argjson follow_up_issues "$fu_json" '{
     verdict: "merge",
     summary: "本地终审核对通过（代码+对比图完整），按 human-eval 等待人工看图放行。",
     pr_title: "fix: sharpen ROI edge blending",
@@ -95,7 +101,7 @@ if [[ "$prompt" == *"终审合入门禁官"* ]]; then
     merge_method_reason: "保留完整合入记录",
     checklist: [{item:"本地视觉对比图", status:"pass", note:"compare-roi.png 完整"}],
     blocking_issues: [],
-    follow_up_issues: [],
+    follow_up_issues: $follow_up_issues,
     queue_next_issues: [],
     non_blocking_notes: []
   }' > "$out"
@@ -151,8 +157,9 @@ run_loop_until_state() {
     export REVIEW_ENGINE="codex" E2E_ENGINE="codex" FINAL_GATE_ENGINE="codex"
     export CODEX_E2E_BYPASS_APPROVALS="0" AUTO_MERGE="1" REQUIRE_CI_PASS="0"
     export CREATE_FOLLOWUP_ISSUES="0" AUTO_QUEUE_NEXT_ISSUES="0"
-    timeout 25 bash "$script" "$@" >>"$log_file" 2>&1 &
+    timeout --kill-after=5 25 bash "$script" "$@" >>"$log_file" 2>&1 &
     pid=$!
+    trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
     for _ in $(seq 1 50); do
       cur="$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$tid")")"
       [[ "$cur" == "$want_state" ]] && break
@@ -357,6 +364,7 @@ case "$*" in
     printf '{"allow_merge_commit":true,"allow_squash_merge":true,"allow_rebase_merge":true}\n'
     ;;
   'create-issue '*)
+    printf '%s\t%s\t%s\n' "${2:-}" "${4:-}" "${5:-}" >> "$HYB_MOCK_DIR/remote-create-issue"
     printf '199\thttps://github.com/acme/hybrid-demo/issues/199\tcreated\n'
     ;;
   'init-labels'|'set-state '*|'update-pr '*|'mark-pr-ready '*|'merge-pr '*)
@@ -370,26 +378,32 @@ EOF
 chmod +x "$fixture/hyb-mock/gh-state.sh"
 
 HYB_STATE="$fixture/hyb-home/state/acme__hybrid-demo"
+export_hyb_env() {
+  export GONGCAO_HOME="$fixture/hyb-home"
+  export REPO="acme/hybrid-demo"
+  export REPO_SLUG="acme__hybrid-demo"
+  export REPO_DIR="$fixture/hyb-repo"
+  export STATE_ROOT="$HYB_STATE"
+  export TASK_BACKEND="hybrid"
+  export WORKFLOW_PRESET="standard"
+  export REQUIRE_OWNER_MERGE_APPROVAL="0"
+  export E2E_INLINE_IMAGE_PREVIEWS="1"
+  export GH_REMOTE_BIN="$fixture/hyb-mock/gh-state.sh"
+  export HYB_MOCK_DIR="$fixture/hyb-mock"
+  export INIT_LABELS="0"
+  export POLL_INTERVAL="1"
+  export PATH="$fixture/bin:$PATH"
+  export MOCK_DIR="$fixture/mock"
+  export REVIEW_ENGINE="codex" E2E_ENGINE="codex" FINAL_GATE_ENGINE="codex"
+  export CODEX_E2E_BYPASS_APPROVALS="0" AUTO_MERGE="1" REQUIRE_CI_PASS="0"
+  export CREATE_FOLLOWUP_ISSUES="0" AUTO_QUEUE_NEXT_ISSUES="0"
+}
+
 hyb_env() {
-  GONGCAO_HOME="$fixture/hyb-home" \
-  REPO="acme/hybrid-demo" \
-  REPO_SLUG="acme__hybrid-demo" \
-  REPO_DIR="$fixture/hyb-repo" \
-  STATE_ROOT="$HYB_STATE" \
-  TASK_BACKEND="hybrid" \
-  WORKFLOW_PRESET="standard" \
-  REQUIRE_OWNER_MERGE_APPROVAL="0" \
-  E2E_INLINE_IMAGE_PREVIEWS="1" \
-  GH_REMOTE_BIN="$fixture/hyb-mock/gh-state.sh" \
-  HYB_MOCK_DIR="$fixture/hyb-mock" \
-  INIT_LABELS="0" \
-  POLL_INTERVAL="1" \
-  PATH="$fixture/bin:$PATH" \
-  MOCK_DIR="$fixture/mock" \
-  REVIEW_ENGINE="codex" E2E_ENGINE="codex" FINAL_GATE_ENGINE="codex" \
-  CODEX_E2E_BYPASS_APPROVALS="0" AUTO_MERGE="1" REQUIRE_CI_PASS="0" \
-  CREATE_FOLLOWUP_ISSUES="0" AUTO_QUEUE_NEXT_ISSUES="0" \
-    "$@"
+  (
+    export_hyb_env
+    exec "$@"
+  )
 }
 
 # 创建混合队列中的两个任务：Task #1 (local-merge) 和 Task #2 (github-pr, 映射 GitHub Issue #77)
@@ -420,11 +434,13 @@ done
 
 # 同一个 e2e-loop.sh 实例自动分流：Task #1 仅本地归档，Task #2 推远端 qa/e2e-evidence + 在 PR #88 内嵌 ?raw=true 预览图！
 (
-  hyb_env timeout 30 bash "$repo_dir/e2e-loop.sh" >"$fixture/hyb-e2e.log" 2>&1 &
+  export_hyb_env
+  timeout --kill-after=5 60 bash "$repo_dir/e2e-loop.sh" >"$fixture/hyb-e2e.log" 2>&1 &
   pid=$!
-  for _ in $(seq 1 60); do
-    s1="$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_loc_id")")"
-    s2="$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_gh_id")")"
+  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+  for _ in $(seq 1 120); do
+    s1="$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$t_loc_id")")"
+    s2="$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$t_gh_id")")"
     [[ "$s1" == "e2e-passed" && "$s2" == "e2e-passed" ]] && break
     sleep 0.5
   done
@@ -437,14 +453,21 @@ assert_eq "e2e-passed" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "
 git -C "$fixture/hyb-bare.git" show-ref --verify --quiet refs/heads/qa/e2e-evidence || fail "github task should push remote qa/e2e-evidence branch"
 assert_contains "$(cat "$fixture/hyb-mock/pr-88-e2e-comment.md")" "compare-roi.png?raw=true" "github task PR comment should embed ?raw=true image preview"
 
-# 同一个 final-gate-loop.sh 实例自动分流：Task #1 执行本地 git merge，Task #2 调用远端 merge-pr 88！
+# 同一个 final-gate-loop.sh 实例自动分流：
+#   - Task #1 (local-merge) 执行本地 git merge，follow-up 仅落本地 SQLite backlog（零远端 create-issue）
+#   - Task #2 (github-pr) 调用远端 merge-pr 88，follow-up 委托远端 GitHub 建单（不带 agy:todo）
 (
-  hyb_env timeout 35 bash "$repo_dir/final-gate-loop.sh" >"$fixture/hyb-fg.log" 2>&1 &
+  export_hyb_env
+  export CREATE_FOLLOWUP_ISSUES="1" MOCK_EMIT_FOLLOWUPS="1"
+  timeout --kill-after=5 60 bash "$repo_dir/final-gate-loop.sh" >"$fixture/hyb-fg.log" 2>&1 &
   pid=$!
-  for _ in $(seq 1 70); do
-    s1="$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_loc_id")")"
-    s2="$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_gh_id")")"
-    [[ "$s1" == "done" && "$s2" == "done" ]] && break
+  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+  for _ in $(seq 1 120); do
+    s1="$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$t_loc_id")")"
+    s2="$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$t_gh_id")")"
+    [[ "$s1" == "done" && "$s2" == "done" \
+      && -s "$HYB_STATE/final-gate/pr-${t_loc_id}/meta.json" \
+      && -s "$HYB_STATE/final-gate/pr-${t_gh_id}/meta.json" ]] && break
     sleep 0.5
   done
   kill "$pid" 2>/dev/null || true
@@ -456,6 +479,21 @@ grep -q "local-change" "$fixture/hyb-repo/app.py" || fail "hybrid local task sho
 ! grep -q "merge-pr ${t_loc_id} " "$fixture/hyb-mock/remote-calls" || fail "hybrid local task must NOT call remote merge-pr"
 grep -q "^merge-pr 88 " "$fixture/hyb-mock/remote-calls" || fail "hybrid github task MUST call remote merge-pr 88"
 grep -Fxq "set-state issue 77 done" "$fixture/hyb-mock/remote-calls" || fail "hybrid github task must mark remote issue #77 done"
+
+# 验证 hybrid 模式下 final-gate follow_up_issues 按父任务 delivery_mode 分流：
+hyb_tasks_after_fg="$(hyb_env "$repo_dir/task.sh" list --limit 50)"
+loc_fg_fu_json="$(jq -c --arg t "Follow-up for pr-${t_loc_id}" '[.[] | select(.title == $t)]' <<<"$hyb_tasks_after_fg")"
+assert_eq "1" "$(jq 'length' <<<"$loc_fg_fu_json")" "hybrid local parent follow-up must land in local tasks.db"
+assert_eq "backlog" "$(jq -r '.[0].state' <<<"$loc_fg_fu_json")" "hybrid local parent follow-up must land in backlog (not todo)"
+assert_eq "local" "$(jq -r '.[0].source' <<<"$loc_fg_fu_json")" "hybrid local parent follow-up source must be local"
+! grep -q "^create-issue Follow-up for pr-${t_loc_id} " "$fixture/hyb-mock/remote-calls" || fail "hybrid local parent follow-up must NOT invoke remote gh-state"
+assert_contains "$(jq -r '.follow_up_issues[0].url // ""' "$HYB_STATE/final-gate/pr-${t_loc_id}/meta.json")" "local://task/" "local parent final-gate meta should record local:// follow-up url"
+
+assert_eq "0" "$(jq --arg t "Follow-up for pr-${t_gh_id}" '[.[] | select(.title == $t)] | length' <<<"$hyb_tasks_after_fg")" "hybrid github parent follow-up must NOT create local SQLite task"
+grep -q "^create-issue Follow-up for pr-${t_gh_id} " "$fixture/hyb-mock/remote-calls" || fail "hybrid github parent follow-up MUST invoke remote gh-state"
+gh_fg_fu_rec="$(grep -F "Follow-up for pr-${t_gh_id}" "$fixture/hyb-mock/remote-create-issue" | head -n 1)"
+assert_eq "" "$(printf '%s\n' "$gh_fg_fu_rec" | cut -f2)" "hybrid github parent follow-up must NOT carry agy:todo label"
+assert_eq "https://github.com/acme/hybrid-demo/issues/199" "$(jq -r '.follow_up_issues[0].url // ""' "$HYB_STATE/final-gate/pr-${t_gh_id}/meta.json")" "github parent final-gate meta should record remote follow-up url"
 
 # 验证 start-gongcao.sh 在 TASK_BACKEND=hybrid 下自动在 monitor 窗口挂载 sync-github.sh loop
 mkdir -p "$fixture/hyb-tmux-bin" "$fixture/hyb-home/agy"
@@ -493,9 +531,10 @@ pr_only_task="$(STATE_ROOT="$SYNC_STATE" "$repo_dir/task.sh" get-by-ref github "
 assert_eq "in-review" "$(jq -r '.state' <<<"$pr_only_task")" "sync-github pull should ingest in-flight Open PR"
 assert_eq "105" "$(STATE_ROOT="$SYNC_STATE" "$repo_dir/task.sh" anchor get "$(jq -r '.id' <<<"$pr_only_task")" pr_number)" "in-flight PR pr_number anchor set"
 
-# 验证 create-issue 防自举：
+# 验证 create-issue 防自举与按父任务分流：
 #   - local 模式下不带 todo 标签落入 backlog（绝不进 todo）
-#   - hybrid 模式下委托远端 GitHub 建单（不写本地 todo 队列）
+#   - hybrid 模式无父任务上下文时保持向后兼容，委托远端 GitHub 建单
+#   - hybrid 模式按 PARENT_TASK_ID（local-branch / github-pr）与 CREATE_ISSUE_TARGET=local|github 精确分流
 fu_body="$fixture/fu-body.md"
 printf 'follow-up body\n' > "$fu_body"
 loc_fu_out="$("$repo_dir/local-state.sh" create-issue "Local follow-up" "$fu_body" "" "fu-k1")"
@@ -503,7 +542,30 @@ loc_fu_id="${loc_fu_out%%$'\t'*}"
 assert_eq "backlog" "$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$loc_fu_id")")" "local follow-up without todo label must land in backlog"
 
 hyb_fu_out="$(hyb_env "$repo_dir/local-state.sh" create-issue "Hybrid follow-up" "$fu_body" "" "fu-k2")"
-assert_contains "$hyb_fu_out" "https://github.com/acme/hybrid-demo/issues/199" "hybrid create-issue must delegate to remote GitHub"
-grep -q '^create-issue Hybrid follow-up ' "$fixture/hyb-mock/remote-calls" || fail "hybrid create-issue should invoke remote gh-state"
+assert_contains "$hyb_fu_out" "https://github.com/acme/hybrid-demo/issues/199" "hybrid create-issue without parent must keep delegating to remote GitHub"
+grep -q '^create-issue Hybrid follow-up ' "$fixture/hyb-mock/remote-calls" || fail "hybrid create-issue without parent should invoke remote gh-state"
+
+t_loc_branch_id="$(jq -r '.id' <<<"$(hyb_env "$repo_dir/task.sh" create --title "本地分支任务 C" --delivery-mode local-branch)")"
+remote_calls_before="$(wc -l < "$fixture/hyb-mock/remote-calls" | tr -d ' ')"
+hyb_lb_fu_out="$(hyb_env env PARENT_TASK_ID="$t_loc_branch_id" "$repo_dir/local-state.sh" create-issue "Hybrid local-branch follow-up" "$fu_body" "" "fu-k-lb")"
+hyb_lb_fu_id="${hyb_lb_fu_out%%$'\t'*}"
+assert_contains "$hyb_lb_fu_out" "local://task/${hyb_lb_fu_id}" "hybrid create-issue with local-branch parent must land locally"
+assert_eq "backlog" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$hyb_lb_fu_id")")" "hybrid local-branch follow-up must land in backlog"
+hyb_lb_fu_dup="$(hyb_env env PARENT_TASK_ID="$t_loc_branch_id" "$repo_dir/local-state.sh" create-issue "Hybrid local-branch follow-up" "$fu_body" "" "fu-k-lb")"
+assert_eq "${hyb_lb_fu_id}"$'\t'"local://task/${hyb_lb_fu_id}"$'\t'"existing" "$hyb_lb_fu_dup" "hybrid local-branch follow-up dedup should return existing"
+
+hyb_tgt_loc_out="$(hyb_env env CREATE_ISSUE_TARGET="local" "$repo_dir/local-state.sh" create-issue "Hybrid explicit local target" "$fu_body" "" "fu-k-tgt-loc")"
+hyb_tgt_loc_id="${hyb_tgt_loc_out%%$'\t'*}"
+assert_eq "backlog" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$hyb_tgt_loc_id")")" "CREATE_ISSUE_TARGET=local must land in local backlog"
+remote_calls_after_local="$(wc -l < "$fixture/hyb-mock/remote-calls" | tr -d ' ')"
+assert_eq "$remote_calls_before" "$remote_calls_after_local" "local parent and CREATE_ISSUE_TARGET=local must make zero remote gh calls"
+
+hyb_gh_parent_out="$(hyb_env env PARENT_TASK_ID="$t_gh_id" "$repo_dir/local-state.sh" create-issue "Hybrid github parent follow-up" "$fu_body" "" "fu-k-ghp")"
+assert_contains "$hyb_gh_parent_out" "https://github.com/acme/hybrid-demo/issues/199" "hybrid create-issue with github-pr parent must delegate to remote GitHub"
+grep -q '^create-issue Hybrid github parent follow-up ' "$fixture/hyb-mock/remote-calls" || fail "github-pr parent should invoke remote gh-state"
+
+hyb_tgt_gh_out="$(hyb_env env PARENT_TASK_ID="$t_loc_branch_id" CREATE_ISSUE_TARGET="github" "$repo_dir/local-state.sh" create-issue "Hybrid explicit github target" "$fu_body" "" "fu-k-tgt-gh")"
+assert_contains "$hyb_tgt_gh_out" "https://github.com/acme/hybrid-demo/issues/199" "CREATE_ISSUE_TARGET=github must delegate to remote GitHub"
+grep -q '^create-issue Hybrid explicit github target ' "$fixture/hyb-mock/remote-calls" || fail "CREATE_ISSUE_TARGET=github should invoke remote gh-state"
 
 printf 'local workflow E2E + sync-github + hybrid mixed-queue tests passed\n'

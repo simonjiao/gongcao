@@ -257,6 +257,44 @@ cmd_count_linked_prs() {
   fi
 }
 
+# 判断 create-issue 是否应委托远端 GitHub 建单：
+#   - 显式指定 CREATE_ISSUE_TARGET=local|github 时按显式目标分流（纯 local 模式永不触发远端调用）；
+#   - 传入 PARENT_TASK_ID 时按父任务在 SQLite 中的 delivery_mode 分流（仅 github-pr 走远端，local-* 落本地 backlog）；
+#   - 未传父任务上下文时保持向后兼容（hybrid + 非空 REPO 走远端，其余落本地 backlog）。
+should_delegate_create_issue_remote() {
+  local target="${CREATE_ISSUE_TARGET:-}"
+  local parent_id="${PARENT_TASK_ID:-}"
+
+  case "$target" in
+    local)
+      return 1
+      ;;
+    github)
+      [[ "$TASK_BACKEND" == "hybrid" && -n "$REPO" ]]
+      return $?
+      ;;
+    "")
+      ;;
+    *)
+      printf '错误：CREATE_ISSUE_TARGET=%q 无效（仅支持 local|github）。\n' "$target" >&2
+      return 2
+      ;;
+  esac
+
+  [[ "$TASK_BACKEND" == "hybrid" && -n "$REPO" ]] || return 1
+
+  if [[ -n "$parent_id" ]]; then
+    [[ "$parent_id" =~ ^[0-9]+$ ]] || return 1
+    local parent_json=""
+    parent_json="$(run_task get "$parent_id" 2>/dev/null || true)"
+    [[ -n "$parent_json" ]] || return 1
+    is_hybrid_github_task "$parent_json"
+    return $?
+  fi
+
+  return 0
+}
+
 cmd_create_issue() {
   local title="${1:?需要 <title>}"
   local body_file="${2:?需要 <body_file>}"
@@ -268,13 +306,21 @@ cmd_create_issue() {
     return 0
   fi
 
-  # hybrid 模式下优先委托远端 GitHub 建单（避免 Final Gate 后续追踪单自举落入本地 todo 队列）
-  if [[ "$TASK_BACKEND" == "hybrid" && -n "$REPO" ]]; then
+  local delegate_remote=0 rc=0
+  if should_delegate_create_issue_remote; then
+    delegate_remote=1
+  else
+    rc=$?
+    (( rc == 1 )) || return "$rc"
+  fi
+
+  if (( delegate_remote == 1 )); then
     run_gh_remote create-issue "$title" "$body_file" "$labels_csv" "$dedup_key"
     return $?
   fi
 
-  # 纯本地模式下：仅当显式携带 todo / ready-for-agent 标签时才进入 todo；否则落入 backlog 防止自举循环
+  # 本地落库路径（local 模式或 hybrid 模式下本地父任务）：
+  # 仅当显式携带 todo / ready-for-agent 标签时才进入 todo；否则落入 backlog 防止自举循环
   local init_state="backlog"
   if [[ -n "$labels_csv" ]]; then
     local _norm_csv=",${labels_csv,,},"

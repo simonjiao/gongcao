@@ -207,6 +207,8 @@ gh_state() {
   TASK_BACKEND="${TASK_BACKEND:-github}" \
   LABEL_PREFIX="$LABEL_PREFIX" \
   TODO_ALIAS_LABELS="$TODO_ALIAS_LABELS" \
+  PARENT_TASK_ID="${PARENT_TASK_ID:-}" \
+  CREATE_ISSUE_TARGET="${CREATE_ISSUE_TARGET:-}" \
   DRY_RUN="$DRY_RUN" \
   "$GH_STATE_BIN" "$@"
 }
@@ -1563,7 +1565,7 @@ publish_acceptance_defect() (
   if [[ -s "$dir/defect-child-${fingerprint:0:32}" ]]; then
     read -r child < "$dir/defect-child-${fingerprint:0:32}" || return 1
   else
-    created="$(gh_state create-issue "修复验收缺陷：$title" "$dir/defect-issue.md" "" "$key")" || return 1
+    created="$(PARENT_TASK_ID="$parent" gh_state create-issue "修复验收缺陷：$title" "$dir/defect-issue.md" "" "$key")" || return 1
     child="${created%%$'\t'*}"
     [[ "$child" =~ ^[1-9][0-9]*$ && "$child" != "$parent" ]] || return 1
     printf '%s\n' "$child" > "$dir/defect-child.tmp" && "$MV_BIN" "$dir/defect-child.tmp" "$dir/defect-child-${fingerprint:0:32}" || return 1
@@ -2568,7 +2570,7 @@ ${fu_body}
 ${fu_dedup_key}
 EOF
 
-      if fu_out="$(gh_state create-issue "$fu_title" "$fu_body_file" "$FOLLOWUP_ISSUE_LABELS" "$fu_dedup_key")" && [[ -n "$fu_out" ]]; then
+      if fu_out="$(PARENT_TASK_ID="$pr_num" gh_state create-issue "$fu_title" "$fu_body_file" "$FOLLOWUP_ISSUE_LABELS" "$fu_dedup_key")" && [[ -n "$fu_out" ]]; then
         IFS=$'\t' read -r fu_num fu_url fu_status <<<"$fu_out"
         created_followups_md+="- [${fu_priority}] #${fu_num} ${fu_title} (${fu_url}) — \`${fu_status}\`"$'\n'
         created_followups_json="$("$JQ_BIN" -c \
