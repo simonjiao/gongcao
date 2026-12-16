@@ -44,23 +44,24 @@ POOL_RR_STATE_FILE="${POOL_RR_STATE_FILE:-${GONGCAO_HOME}/state/.pool-rr-${ROLE}
 _CALLER_GLOBAL_MAX_AGENTS="${GLOBAL_MAX_AGENTS:-}"; _CALLER_MAX_ONLINE_PROJECTS="${MAX_ONLINE_PROJECTS:-}"
 _CALLER_WORKFLOW_PRESET="${WORKFLOW_PRESET:-}"; _CALLER_WORKFLOW_STAGES="${WORKFLOW_STAGES:-}"
 _CALLER_TASK_BACKEND="${TASK_BACKEND:-}"; _CALLER_BASE_BRANCH="${BASE_BRANCH:-}"; _CALLER_MERGE_APPROVERS="${MERGE_APPROVERS:-}"
-_ACTIVE_CHILD_PID=""; _SHUTDOWN_REQUESTED=0
-
+_ACTIVE_CHILD_PID=""; _ACTIVE_SLEEP_PID=""; _SHUTDOWN_REQUESTED=0
 on_pool_signal() {
   local sig="$1"
   _SHUTDOWN_REQUESTED=1
+  if [[ -n "${_ACTIVE_SLEEP_PID:-}" ]] && kill -0 "$_ACTIVE_SLEEP_PID" 2>/dev/null; then
+    kill -TERM "$_ACTIVE_SLEEP_PID" 2>/dev/null || true; wait "$_ACTIVE_SLEEP_PID" 2>/dev/null || true
+  fi
   if [[ -n "${_ACTIVE_CHILD_PID:-}" ]] && kill -0 "$_ACTIVE_CHILD_PID" 2>/dev/null; then
     [[ "$sig" == "INT" && -z "$PYTHON3_BIN" ]] && kill -TERM "$_ACTIVE_CHILD_PID" 2>/dev/null || kill "-${sig}" "$_ACTIVE_CHILD_PID" 2>/dev/null || true
     wait "$_ACTIVE_CHILD_PID" 2>/dev/null || true
   fi
-  global_release_all_guards
-  [[ "$sig" == "INT" ]] && exit 130 || exit 143
+  global_release_all_guards; [[ "$sig" == "INT" ]] && exit 130 || exit 143
 }
 trap 'on_pool_signal INT' INT; trap 'on_pool_signal TERM' TERM; trap 'global_release_all_guards' EXIT
 normalize_repo_slug() { local s="${1//\//__}"; printf '%s' "${s//[^a-zA-Z0-9._-]/_}"; }
 stages_include() { [[ ",${1}," == *",${2},"* ]]; }
 is_git_repo_dir() { [[ -n "${1:-}" && -d "$1" ]] && { [[ -e "${1}/.git" ]] || { [[ -n "$GIT_BIN" ]] && "$GIT_BIN" -C "$1" rev-parse --git-dir >/dev/null 2>&1; }; }; }
-sleep_interruptible() { "$SLEEP_BIN" "$1" & _ACTIVE_CHILD_PID=$!; wait "$_ACTIVE_CHILD_PID" 2>/dev/null || true; _ACTIVE_CHILD_PID=""; }
+sleep_interruptible() { "$SLEEP_BIN" "$1" & _ACTIVE_SLEEP_PID=$!; wait "$_ACTIVE_SLEEP_PID" 2>/dev/null || true; _ACTIVE_SLEEP_PID=""; }
 
 # 支持 SIGINT/SIGTERM 透传：通过 python3 恢复后台作业 SIGINT 为 SIG_DFL
 run_child_wait() {
@@ -261,7 +262,7 @@ run_maintenance_pass() {
     local -a env_args=()
     build_project_env_args "$item" "$FLEET_EFF_MAX_AGENTS" "0" env_args
     [[ "$p_backend" == "hybrid" && -f "${runtime_dir}/sync-github.sh" ]] && {
-      run_child_wait 0 "$ENV_BIN" "${env_args[@]}" "$BASH_BIN" "${runtime_dir}/sync-github.sh" sync || printf '[%s] [pool:maintenance] 警告：%s sync-github 失败。\n' "$("$DATE_BIN" '+%F %T')" "$repo" >&2
+      run_child_wait 0 "$ENV_BIN" "${env_args[@]}" ${p_rdir:+"REPO_DIR=${p_rdir}"} "$BASH_BIN" "${runtime_dir}/sync-github.sh" sync || printf '[%s] [pool:maintenance] 警告：%s sync-github 失败。\n' "$("$DATE_BIN" '+%F %T')" "$repo" >&2
     }
     [[ -f "${runtime_dir}/cleanup-merged.sh" ]] && is_git_repo_dir "$p_rdir" && {
       run_child_wait 0 "$ENV_BIN" "${env_args[@]}" "$BASH_BIN" "${runtime_dir}/cleanup-merged.sh" --once || printf '[%s] [pool:maintenance] 警告：%s cleanup-merged 失败。\n' "$("$DATE_BIN" '+%F %T')" "$repo" >&2
@@ -354,6 +355,7 @@ run_core_role_pass() {
     fi
     local -a env_args=()
     build_project_env_args "${FLEET_ITEMS[$idx]}" "$FLEET_EFF_MAX_AGENTS" "$preacq" env_args
+    [[ "$ROLE" == "dev" ]] && env_args+=("DEV_CONCURRENCY=${p_devcs[$idx]}")
     run_child_wait 1 "$ENV_BIN" "${env_args[@]}" "$BASH_BIN" "${runtime_dir}/${loop_script}" --once || rc=$?
     global_agent_slot_release
     if (( rc == 0 )); then write_rr_cursor $(( (idx + 1) % count )); return 0

@@ -30,11 +30,11 @@ write_mock_loop() {
   cat > "$ws/$name" <<EOF
 #!/usr/bin/bash
 set -euo pipefail
-printf '%s|repo=%s|slug=%s|once=%s|idle=%s|preacq=%s|secret=%s|rgrp=%s|globs=%s|dir=%s\n' \
+printf '%s|repo=%s|slug=%s|once=%s|idle=%s|preacq=%s|devc=%s|secret=%s|rgrp=%s|globs=%s|dir=%s\n' \
   "$name" "\${REPO:-}" "\${REPO_SLUG:-}" "\${ONCE:-}" "\${ONCE_IDLE_EXIT_CODE:-}" \
-  "\${GONGCAO_SLOT_PREACQUIRED:-}" "\${CUSTOM_A_SECRET:-}" "\${E2E_RESOURCE_GROUP:-}" \
+  "\${GONGCAO_SLOT_PREACQUIRED:-}" "\${DEV_CONCURRENCY:-}" "\${CUSTOM_A_SECRET:-}" "\${E2E_RESOURCE_GROUP:-}" \
   "\${DIFF_QA_GLOBS:-}" "\$(cd -- "\${BASH_SOURCE[0]%/*}" && pwd)" >> "\$MOCK_CALLS"
-if [[ -n "\${MOCK_EXIT_CODE:-}" ]]; then exit "\$MOCK_EXIT_CODE"; fi
+[[ -n "\${MOCK_EXIT_CODE:-}" ]] && exit "\$MOCK_EXIT_CODE"
 exit 0
 EOF
   chmod +x "$ws/$name"
@@ -93,58 +93,37 @@ assert_contains "$line_b" "secret=|rgrp=|globs=|" "project B must not inherit pr
 assert_contains "$line_b" "once=1|idle=10|preacq=1|" "core dispatch sets ONCE=1, ONCE_IDLE_EXIT_CODE=10, GONGCAO_SLOT_PREACQUIRED=1"
 assert_eq "0/3" "$(GONGCAO_HOME="$ghome" bash -c 'source "$1/lib/global-guard.sh"; global_agent_slots_summary 3' _ "$ws")" "agent slot released after dispatch"
 
-# ==============================================================================
 # 2. WORKFLOW_STAGES / DEV_CONCURRENCY / E2E_RESOURCE_GROUP / MAX_INFLIGHT_PRS 约束
-# ==============================================================================
 cat > "$ghome/fleet.json" <<'EOF'
-{
-  "max_online_projects": 3,
-  "global_max_agents": 3,
-  "projects": [
-    { "repo": "acme/pr-only", "enabled": true, "env": { "WORKFLOW_PRESET": "pr-gate" } },
-    { "repo": "acme/dev-busy", "enabled": true, "env": { "DEV_CONCURRENCY": "1" } },
-    { "repo": "acme/dev-free", "enabled": true, "env": { "WORKFLOW_PRESET": "standard" } }
-  ]
-}
+{"max_online_projects":3,"global_max_agents":3,"projects":[
+  {"repo":"acme/pr-only","enabled":true,"env":{"WORKFLOW_PRESET":"pr-gate"}},
+  {"repo":"acme/dev-busy","enabled":true,"env":{"DEV_CONCURRENCY":"1"}},
+  {"repo":"acme/dev-free","enabled":true,"env":{"WORKFLOW_PRESET":"standard"}}
+]}
 EOF
-mkdir -p "$ghome/state/acme__dev-busy"
+mkdir -p "$ghome/state/acme__dev-busy" "$ghome/state/acme__dev-free"
+: > "$log_dir/calls.log"; rm -f "$ghome/state/.pool-rr-dev.cursor"
+(flock -x 9; run_pool dev --once >/dev/null) 9>"$ghome/state/acme__dev-busy/issue-loop.lock"
+assert_contains "$(cat "$log_dir/calls.log")" "repo=acme/dev-free|" "dev must skip pr-gate and DEV_CONCURRENCY=1 saturated projects"
+# 未显式声明 DEV_CONCURRENCY 时默认 2 槽位：锁住槽位 1 仍派发并向子进程透传 DEV_CONCURRENCY=2
+cat > "$ghome/fleet.json" <<'EOF'
+{"max_online_projects":3,"global_max_agents":3,"projects":[{"repo":"acme/dev-free","enabled":true,"env":{"WORKFLOW_PRESET":"standard"}}]}
+EOF
 : > "$log_dir/calls.log"
-rm -f "$ghome/state/.pool-rr-dev.cursor"
-(
-  flock -x 9
-  run_pool dev --once >/dev/null
-) 9>"$ghome/state/acme__dev-busy/issue-loop.lock"
-assert_contains "$(cat "$log_dir/calls.log")" "repo=acme/dev-free|" "dev must skip pr-gate and DEV_CONCURRENCY-saturated projects"
+(flock -x 9; run_pool dev --once >/dev/null) 9>"$ghome/state/acme__dev-free/issue-loop.lock"
+assert_contains "$(cat "$log_dir/calls.log")" "repo=acme/dev-free|slug=acme__dev-free|once=1|idle=10|preacq=1|devc=2|" "default DEV_CONCURRENCY=2 must be forwarded to issue-loop when slot 1 is busy"
 
 # E2E_RESOURCE_GROUP=gpu 被占时跳过 A 优先调度 B
 cat > "$ghome/fleet.json" <<'EOF'
-{
-  "max_online_projects": 3,
-  "global_max_agents": 3,
-  "projects": [
-    { "repo": "acme/gpu-proj", "enabled": true, "resource_group": "gpu" },
-    { "repo": "acme/cpu-proj", "enabled": true }
-  ]
-}
+{"max_online_projects":3,"global_max_agents":3,"projects":[{"repo":"acme/gpu-proj","enabled":true,"resource_group":"gpu"},{"repo":"acme/cpu-proj","enabled":true}]}
 EOF
-mkdir -p "$ghome/locks"
-: > "$log_dir/calls.log"
-rm -f "$ghome/state/.pool-rr-e2e.cursor"
-(
-  flock -x 9
-  run_pool e2e --once >/dev/null
-) 9>"$ghome/locks/resource-gpu.lock"
+mkdir -p "$ghome/locks"; : > "$log_dir/calls.log"; rm -f "$ghome/state/.pool-rr-e2e.cursor"
+(flock -x 9; run_pool e2e --once >/dev/null) 9>"$ghome/locks/resource-gpu.lock"
 assert_contains "$(cat "$log_dir/calls.log")" "e2e-loop.sh|repo=acme/cpu-proj|" "e2e must skip busy E2E_RESOURCE_GROUP and dispatch non-conflicting project"
 
 # MAX_INFLIGHT_PRS=1 限流 todo 但放行 changes-requested
 cat > "$ghome/fleet.json" <<'EOF'
-{
-  "max_online_projects": 3,
-  "global_max_agents": 3,
-  "projects": [
-    { "repo": "acme/bp", "enabled": true, "env": { "TASK_BACKEND": "local", "MAX_INFLIGHT_PRS": "1" } }
-  ]
-}
+{"max_online_projects":3,"global_max_agents":3,"projects":[{"repo":"acme/bp","enabled":true,"env":{"TASK_BACKEND":"local","MAX_INFLIGHT_PRS":"1"}}]}
 EOF
 seed_tasks_db "acme__bp" "in-review" "todo"
 : > "$log_dir/calls.log"
@@ -222,6 +201,26 @@ assert_not_contains "$mcalls" "sync-github.sh|repo=acme/loc|" "maintenance skips
 assert_contains "$mcalls" "cleanup-merged.sh|repo=acme/loc|" "maintenance runs cleanup-merged for loc"
 assert_not_contains "$mcalls" "release-loop.sh|repo=acme/loc|" "maintenance skips release-loop when release disabled"
 
+# 4b. maintenance 真实 sync-github 必须加载 projects/<slug>/workflow.env（MERGE_APPROVERS 白名单防绕过）
+cat > "$fixture/mock-gh-approver.sh" <<'EOF'
+#!/usr/bin/bash
+case "$1" in
+  list-issues) printf '[{"number":7,"title":"T","body":"B","url":"https://gh/7","labels":[{"name":"agy:todo"}]}]\n' ;;
+  list-prs) printf '[]\n' ;;
+  get-issue-comments) printf '[{"author":"collab-bob","author_association":"COLLABORATOR","created_at":"2026-01-01T00:00:00Z","body":"/approve-merge 1234567"},{"author":"simonjiao","author_association":"OWNER","created_at":"2026-01-01T00:01:00Z","body":"/approve-merge 1234567"}]\n' ;;
+  *) printf '[]\n' ;;
+esac
+EOF
+chmod +x "$fixture/mock-gh-approver.sh"
+cat > "$ghome/fleet.json" <<'EOF'
+{"max_online_projects":3,"global_max_agents":3,"projects":[{"repo":"simonjiao/image_roi_edit","enabled":true}]}
+EOF
+GONGCAO_HOME="$ghome" FLEET_CONFIG="$ghome/fleet.json" AUTO_RELOAD_ENABLED=0 \
+  GH_STATE_BIN="$fixture/mock-gh-approver.sh" bash "$repo_dir/pool-worker.sh" maintenance --once >/dev/null
+dec_out="$(STATE_ROOT="$ghome/state/simonjiao__image_roi_edit" "$repo_dir/task.sh" context 1 --format md)"
+assert_not_contains "$dec_out" "collab-bob" "maintenance sync-github must enforce workflow.env MERGE_APPROVERS and reject unauthorized COLLABORATOR"
+assert_contains "$dec_out" "simonjiao" "maintenance sync-github must accept authorized MERGE_APPROVERS owner"
+
 # ==============================================================================
 # 5. e2e 角色 SIGINT & SIGTERM 信号透传与宿主机租约清理
 # ==============================================================================
@@ -258,6 +257,21 @@ for sig in INT TERM; do
   assert_eq "CLEANED:${sig}" "$(cat "$fixture/e2e.cleaned" 2>/dev/null || true)" "e2e pool-worker must forward SIG${sig} to child for lease cleanup"
   assert_eq "0/2" "$(GONGCAO_HOME="$ghome" bash -c 'source "$1/lib/global-guard.sh"; global_agent_slots_summary 2' _ "$ws")" "slot must be released after SIG${sig}"
 done
+# 5b. 空闲轮询休眠态收到 SIGINT 须在 2s 内退出码 130 退出且不残留 sleep 子进程
+cat > "$ghome/fleet.json" <<'EOF'
+{"max_online_projects":3,"global_max_agents":2,"projects":[{"repo":"acme/no-e2e","enabled":true,"env":{"WORKFLOW_PRESET":"fast-track"}}]}
+EOF
+idle_log="$fixture/e2e-idle.log"
+GONGCAO_HOME="$ghome" FLEET_CONFIG="$ghome/fleet.json" AUTO_RELOAD_ENABLED=0 POOL_POLL_INTERVAL=30 \
+  python3 -B -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+  bash "$ws/pool-worker.sh" e2e >"$idle_log" 2>&1 &
+idle_pid=$!
+for _ in $(seq 1 40); do grep -q "空闲等待中" "$idle_log" 2>/dev/null && break; sleep 0.05; done
+grep -q "空闲等待中" "$idle_log" || fail "idle e2e worker did not enter sleep"
+t0=$SECONDS; kill -INT "$idle_pid"; idle_rc=0; wait "$idle_pid" || idle_rc=$?; elapsed=$((SECONDS - t0))
+assert_eq "130" "$idle_rc" "idle e2e worker must exit 130 on SIGINT"
+(( elapsed <= 2 )) || fail "idle e2e worker took ${elapsed}s (>2s) to exit on SIGINT"
+[[ -z "$(ps -o pid= --ppid "$idle_pid" 2>/dev/null || true)" ]] || fail "idle sleep child leaked after SIGINT"
 write_mock_loop "e2e-loop.sh"
 
 # ==============================================================================
@@ -357,6 +371,13 @@ st_out="$(run_start start)"
 assert_contains "$st_out" "已启动统一池 tmux 会话: gongcao（5 窗口 / 7 pane）" "start creates 5-window 7-pane unified gongcao session"
 assert_eq $'dev\nreview\ne2e\nfinal-gate\nmonitor' "$(cat "$tmux_state/gongcao")" "exact 5 windows created"
 assert_eq "2" "$(grep -c '^split-window ' "$fixture/tmux.log")" "dev + monitor splits yield 7 total panes"
+for p_cmd in new-session new-window split-window; do
+  assert_contains "$(grep "^${p_cmd} " "$fixture/tmux.log" | head -n 1)" "-u WORKFLOW_PRESET -u WORKFLOW_STAGES -u TASK_BACKEND" "${p_cmd} pane env must unset leaked workflow vars"
+done
+rm -f "$tmux_state/gongcao"; : > "$fixture/tmux.log"
+WORKFLOW_PRESET=pr-gate run_start start >/dev/null
+assert_contains "$(grep '^new-session ' "$fixture/tmux.log")" "-u WORKFLOW_PRESET -u WORKFLOW_STAGES -u TASK_BACKEND" "explicit WORKFLOW_PRESET still unsets first"
+assert_contains "$(grep '^new-session ' "$fixture/tmux.log")" "WORKFLOW_PRESET=pr-gate" "explicit WORKFLOW_PRESET forwarded after -u"
 
 assert_contains "$(run_start status)" "在线项目 : 2/3" "status reports 2/3 enabled online projects"
 assert_eq "ATTACHED:gongcao" "$(run_start attach)" "attach targets unified gongcao session"
