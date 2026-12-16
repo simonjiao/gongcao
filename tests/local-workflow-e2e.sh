@@ -156,8 +156,9 @@ run_loop_until_state() {
     export REVIEW_ENGINE="codex" E2E_ENGINE="codex" FINAL_GATE_ENGINE="codex"
     export CODEX_E2E_BYPASS_APPROVALS="0" AUTO_MERGE="1" REQUIRE_CI_PASS="0"
     export CREATE_FOLLOWUP_ISSUES="0" AUTO_QUEUE_NEXT_ISSUES="0"
-    timeout 25 bash "$script" "$@" >>"$log_file" 2>&1 &
+    timeout --kill-after=5 25 bash "$script" "$@" >>"$log_file" 2>&1 &
     pid=$!
+    trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
     for _ in $(seq 1 50); do
       cur="$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$tid")")"
       [[ "$cur" == "$want_state" ]] && break
@@ -356,26 +357,32 @@ EOF
 chmod +x "$fixture/hyb-mock/gh-state.sh"
 
 HYB_STATE="$fixture/hyb-home/state/acme__hybrid-demo"
+export_hyb_env() {
+  export GONGCAO_HOME="$fixture/hyb-home"
+  export REPO="acme/hybrid-demo"
+  export REPO_SLUG="acme__hybrid-demo"
+  export REPO_DIR="$fixture/hyb-repo"
+  export STATE_ROOT="$HYB_STATE"
+  export TASK_BACKEND="hybrid"
+  export WORKFLOW_PRESET="standard"
+  export REQUIRE_OWNER_MERGE_APPROVAL="0"
+  export E2E_INLINE_IMAGE_PREVIEWS="1"
+  export GH_REMOTE_BIN="$fixture/hyb-mock/gh-state.sh"
+  export HYB_MOCK_DIR="$fixture/hyb-mock"
+  export INIT_LABELS="0"
+  export POLL_INTERVAL="1"
+  export PATH="$fixture/bin:$PATH"
+  export MOCK_DIR="$fixture/mock"
+  export REVIEW_ENGINE="codex" E2E_ENGINE="codex" FINAL_GATE_ENGINE="codex"
+  export CODEX_E2E_BYPASS_APPROVALS="0" AUTO_MERGE="1" REQUIRE_CI_PASS="0"
+  export CREATE_FOLLOWUP_ISSUES="0" AUTO_QUEUE_NEXT_ISSUES="0"
+}
+
 hyb_env() {
-  GONGCAO_HOME="$fixture/hyb-home" \
-  REPO="acme/hybrid-demo" \
-  REPO_SLUG="acme__hybrid-demo" \
-  REPO_DIR="$fixture/hyb-repo" \
-  STATE_ROOT="$HYB_STATE" \
-  TASK_BACKEND="hybrid" \
-  WORKFLOW_PRESET="standard" \
-  REQUIRE_OWNER_MERGE_APPROVAL="0" \
-  E2E_INLINE_IMAGE_PREVIEWS="1" \
-  GH_REMOTE_BIN="$fixture/hyb-mock/gh-state.sh" \
-  HYB_MOCK_DIR="$fixture/hyb-mock" \
-  INIT_LABELS="0" \
-  POLL_INTERVAL="1" \
-  PATH="$fixture/bin:$PATH" \
-  MOCK_DIR="$fixture/mock" \
-  REVIEW_ENGINE="codex" E2E_ENGINE="codex" FINAL_GATE_ENGINE="codex" \
-  CODEX_E2E_BYPASS_APPROVALS="0" AUTO_MERGE="1" REQUIRE_CI_PASS="0" \
-  CREATE_FOLLOWUP_ISSUES="0" AUTO_QUEUE_NEXT_ISSUES="0" \
-    "$@"
+  (
+    export_hyb_env
+    exec "$@"
+  )
 }
 
 # 创建混合队列中的两个任务：Task #1 (local-merge) 和 Task #2 (github-pr, 映射 GitHub Issue #77)
@@ -406,11 +413,13 @@ done
 
 # 同一个 e2e-loop.sh 实例自动分流：Task #1 仅本地归档，Task #2 推远端 qa/e2e-evidence + 在 PR #88 内嵌 ?raw=true 预览图！
 (
-  hyb_env timeout 60 bash "$repo_dir/e2e-loop.sh" >"$fixture/hyb-e2e.log" 2>&1 &
+  export_hyb_env
+  timeout --kill-after=5 60 bash "$repo_dir/e2e-loop.sh" >"$fixture/hyb-e2e.log" 2>&1 &
   pid=$!
+  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
   for _ in $(seq 1 120); do
-    s1="$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_loc_id")")"
-    s2="$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_gh_id")")"
+    s1="$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$t_loc_id")")"
+    s2="$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$t_gh_id")")"
     [[ "$s1" == "e2e-passed" && "$s2" == "e2e-passed" ]] && break
     sleep 0.5
   done
@@ -427,12 +436,14 @@ assert_contains "$(cat "$fixture/hyb-mock/pr-88-e2e-comment.md")" "compare-roi.p
 #   - Task #1 (local-merge) 执行本地 git merge，follow-up 仅落本地 SQLite backlog（零远端 create-issue）
 #   - Task #2 (github-pr) 调用远端 merge-pr 88，follow-up 委托远端 GitHub 建单（不带 agy:todo）
 (
-  hyb_env env CREATE_FOLLOWUP_ISSUES="1" MOCK_EMIT_FOLLOWUPS="1" \
-    timeout 60 bash "$repo_dir/final-gate-loop.sh" >"$fixture/hyb-fg.log" 2>&1 &
+  export_hyb_env
+  export CREATE_FOLLOWUP_ISSUES="1" MOCK_EMIT_FOLLOWUPS="1"
+  timeout --kill-after=5 60 bash "$repo_dir/final-gate-loop.sh" >"$fixture/hyb-fg.log" 2>&1 &
   pid=$!
+  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
   for _ in $(seq 1 120); do
-    s1="$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_loc_id")")"
-    s2="$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_gh_id")")"
+    s1="$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$t_loc_id")")"
+    s2="$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$t_gh_id")")"
     [[ "$s1" == "done" && "$s2" == "done" \
       && -s "$HYB_STATE/final-gate/pr-${t_loc_id}/meta.json" \
       && -s "$HYB_STATE/final-gate/pr-${t_gh_id}/meta.json" ]] && break
