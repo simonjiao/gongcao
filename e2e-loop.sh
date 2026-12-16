@@ -23,6 +23,15 @@ else
   auto_reload_init() { :; }
   auto_reload_check_and_exec() { :; }
 fi
+if [[ -f "$SCRIPT_DIR/lib/global-guard.sh" ]]; then
+  source "$SCRIPT_DIR/lib/global-guard.sh"
+else
+  global_quota_get_reset_epoch() { printf '0'; }
+  global_resource_lock_acquire() { :; }
+  global_resource_lock_release() { :; }
+  global_run_with_agent_slot() { shift; "$@"; }
+  global_release_all_guards() { :; }
+fi
 
 # 解析所需命令的绝对路径（包含 linuxbrew 路径以定位 codex）
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
@@ -521,9 +530,11 @@ on_e2e_loop_signal() {
       "$("$DATE_BIN" '+%F %T')" "$ACTIVE_LEASE_PR" >&2
     run_host_e2e_cleanup "$ACTIVE_LEASE_PR" "$ACTIVE_LEASE_ISSUE" "$ACTIVE_LEASE_SHA" "$ACTIVE_LEASE_WT" "${ACTIVE_LEASE_TS:-shutdown}" "shutdown" || true
   fi
+  global_release_all_guards
   exit 130
 }
 trap on_e2e_loop_signal TERM INT
+trap 'global_release_all_guards' EXIT
 
 prepare_e2e_worktree() {
   local pr_num="$1"
@@ -1509,7 +1520,24 @@ fi
 auto_reload_init "$SCRIPT_DIR"
 
 while true; do
+  global_release_all_guards
   auto_reload_check_and_exec "e2e-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
+
+  _e2e_profile_dir="${AGY_PROFILE_DIR:-}"
+  [[ "$E2E_ENGINE" == "codex" ]] && _e2e_profile_dir="${CODEX_PROFILE_DIR:-}"
+  _q_reset_epoch="$(global_quota_get_reset_epoch "$E2E_ENGINE" "$_e2e_profile_dir")"
+  if [[ "$_q_reset_epoch" =~ ^[0-9]+$ ]] && (( _q_reset_epoch > 0 )); then
+    _q_now="$("$DATE_BIN" '+%s')"
+    _q_rem=$(( _q_reset_epoch - _q_now ))
+    (( _q_rem < 1 )) && _q_rem=1
+    _q_chunk=$(( _q_rem < POLL_INTERVAL ? _q_rem : POLL_INTERVAL ))
+    if (( idle_announced == 0 )); then
+      printf '[%s] 空闲等待中（共享账号配额冷却，剩余 %ss）：到期后恢复 E2E 验收...\n' "$("$DATE_BIN" '+%F %T')" "$_q_rem"
+      idle_announced=1
+    fi
+    "$SLEEP_BIN" "$_q_chunk"
+    continue
+  fi
   if [[ "$INIT_LABELS" == "1" && "$LABELS_READY" == "0" ]]; then
     if gh_state init-labels; then
       LABELS_READY=1
@@ -1838,6 +1866,7 @@ EOF
   prepare_section=""
   e2e_wt=""
   if (( preflight_short_circuited == 0 )); then
+    global_resource_lock_acquire "${E2E_RESOURCE_GROUP:-}" "e2e#${subject_kind}-${pr_num}"
     if ! e2e_wt="$(prepare_e2e_worktree "$pr_num" "$head_branch" "$head_sha")"; then
       printf '[%s] 警告：为 '"${subject_kind^^}"' #%s 准备 E2E worktree 失败，%ss 后重试...\n' \
         "$("$DATE_BIN" '+%F %T')" "$pr_num" "$POLL_INTERVAL" >&2
@@ -2166,14 +2195,14 @@ EOF
     if [[ "$E2E_ENGINE" == "agy" ]]; then
       agy_e2e_sandbox="0"
       [[ "$CODEX_E2E_BYPASS_APPROVALS" == "1" ]] || agy_e2e_sandbox="1"
-      if run_agy_structured_exec "$e2e_wt" "$prompt_file" "$schema_file" "$result_file" "$events_file" \
+      if global_run_with_agent_slot "e2e#${subject_kind}-${pr_num}" run_agy_structured_exec "$e2e_wt" "$prompt_file" "$schema_file" "$result_file" "$events_file" \
         "${e2e_dir}/agy-cli-${run_ts}.log" "$CODEX_TIMEOUT" "$AGY_MODEL" "$AGY_EFFORT" "auto" "$agy_e2e_sandbox" "1" "" "$artifacts_dir"; then
         e2e_exec_ok=1
       else
         codex_rc=$?
       fi
     else
-      if "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
+      if global_run_with_agent_slot "e2e#${subject_kind}-${pr_num}" "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
         e2e_exec_ok=1
       else
         codex_rc=$?
