@@ -283,6 +283,7 @@ case "$ACTION" in
       else
         "$TMUX_BIN" new-window -t "$SESSION_NAME:" -n "$wname" "$wcmd"
       fi
+      "$TMUX_BIN" set-option -w -t "${SESSION_NAME}:${wname}" remain-on-exit on
       _started_windows+=("$wname")
     }
 

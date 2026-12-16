@@ -23,6 +23,9 @@ JQ_BIN="$(resolve_bin jq)"
 CAT_BIN="$(resolve_bin cat)"
 MKDIR_BIN="$(resolve_bin mkdir)"
 SLEEP_BIN="$(resolve_bin sleep)"
+FLOCK_BIN="$(resolve_bin flock)"
+MV_BIN="$(resolve_bin mv)"
+RM_BIN="$(resolve_bin rm)"
 
 # ===== 可调配置 =====
 GONGCAO_HOME="${GONGCAO_HOME:-${HOME}/.gongcao}"
@@ -212,8 +215,23 @@ cmd_clone_repo() {
     return 0
   fi
 
-  "$GH_BIN" repo clone "$target_repo" "$dest_dir" >&2
-  printf '已克隆仓库 %s -> %s\n' "$target_repo" "$dest_dir" >&2
+  local lock_file="${dest_dir}.clone.lock"
+  local staging_dir="${dest_dir}.cloning.$$"
+  (
+    "$FLOCK_BIN" -x 9 || exit 1
+    if [[ -e "${dest_dir}/.git" ]]; then
+      printf '仓库已存在于 %s，跳过 clone\n' "$dest_dir" >&2
+      exit 0
+    fi
+    "$RM_BIN" -rf "$staging_dir"
+    if ! "$GH_BIN" repo clone "$target_repo" "$staging_dir" >&2; then
+      "$RM_BIN" -rf "$staging_dir"
+      exit 1
+    fi
+    rmdir "$dest_dir" 2>/dev/null || true
+    "$MV_BIN" "$staging_dir" "$dest_dir"
+    printf '已克隆仓库 %s -> %s\n' "$target_repo" "$dest_dir" >&2
+  ) 9>"$lock_file"
   printf '%s\n' "$dest_dir"
 }
 
