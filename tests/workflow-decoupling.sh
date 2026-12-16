@@ -843,10 +843,11 @@ assert_eq "passed" "$(jq -r '.cli_check' "$dg_report")" "dev-gate report should 
 (
   export WORKFLOW_PRESET=full-delivery WORKFLOW_STAGES=dev REPO=x/y REPO_SLUG=simonjiao__gongcao \
     GONGCAO_HOME=/nonexistent TASK_BACKEND=local DEV_GATE_MODE=hook DEV_WORKER_ID=1 \
-    RELEASE_BUILD_CMD=false BASH_ENV=/etc/bash.bashrc LC_ALL=C LANG=C
+    RELEASE_BUILD_CMD=false BASH_ENV=/etc/bash.bashrc TMUX=/tmp/fake,1,0 TMUX_PANE=%9 TMUX_TMPDIR=/tmp/fake-tmux \
+    LC_ALL=C LANG=C
   source "$repo_dir/tests/lib/clean-env.sh"
   for _v in WORKFLOW_PRESET WORKFLOW_STAGES REPO REPO_SLUG GONGCAO_HOME TASK_BACKEND \
-    DEV_GATE_MODE DEV_WORKER_ID RELEASE_BUILD_CMD BASH_ENV LC_ALL; do
+    DEV_GATE_MODE DEV_WORKER_ID RELEASE_BUILD_CMD BASH_ENV TMUX TMUX_PANE TMUX_TMPDIR LC_ALL; do
     [[ -z "${!_v+x}" ]] || fail "clean-env.sh must unset ${_v}"
   done
   assert_eq "C.UTF-8" "${LANG:-}" "clean-env.sh must pin LANG=C.UTF-8"

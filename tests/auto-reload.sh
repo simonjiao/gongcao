@@ -80,7 +80,7 @@ fi
 
 release_slot_lock() {
   if [[ -n "${slot_fd:-}" ]]; then
-    exec {slot_fd}>&- || true
+    { exec {slot_fd}>&-; } 2>/dev/null || true
     slot_fd=""
   fi
 }
