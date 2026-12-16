@@ -1365,7 +1365,7 @@ EOF
           "$("$DATE_BIN" '+%F %T')" "$pnum" >&2
       fi
     fi
-  done < <("$JQ_BIN" -c --arg rtm_lbl "$rtm_label" 'sort_by(.number) | .[] | select(any(.labels[]?.name; . == $rtm_lbl))' <<<"$rtm_prs_json")
+  done < <("$JQ_BIN" -c --arg rtm_lbl "$rtm_label" 'sort_by(-(.priority // 0), .number) | .[] | select(any(.labels[]?.name; . == $rtm_lbl))' <<<"$rtm_prs_json")
 }
 
 # 将 Open Issues 快照按与当前 PR/Issue 的相关性排序并渲染为带标签与正文摘要的 Markdown（供后续去重与自动入队研判）
@@ -1687,7 +1687,7 @@ while true; do
   fi
   consecutive_poll_errors=0
 
-  # 按 PR 编号选取尚未针对当前提交和必验场景终审的 PR。
+  # 按优先级降序、PR 编号升序选取尚未针对当前提交和必验场景终审的 PR。
   next_pr_json=""
   while IFS= read -r row; do
     pnum="$("$JQ_BIN" -r '.number' <<<"$row")"
@@ -1719,7 +1719,7 @@ while true; do
     fi
     next_pr_json="$row"
     break
-  done < <("$JQ_BIN" -c 'sort_by(.number) | .[]' <<<"$prs_json")
+  done < <("$JQ_BIN" -c 'sort_by(-(.priority // 0), .number) | .[]' <<<"$prs_json")
 
   if [[ -z "$next_pr_json" ]]; then
     if (( idle_announced == 0 )); then

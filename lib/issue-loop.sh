@@ -2254,7 +2254,7 @@ while true; do
           break
         fi
         release_issue_lock
-      done < <("$JQ_BIN" -c 'sort_by(.number) | .[]' <<<"$cr_json")
+      done < <("$JQ_BIN" -c 'sort_by(-(.priority // 0), .number) | .[]' <<<"$cr_json")
     else
       poll_failed=1
     fi
@@ -2289,7 +2289,7 @@ while true; do
           if (( ${#_merged_parts[@]} == 0 )); then
             issues_json="[]"
           else
-            issues_json="$(printf '%s\n' "${_merged_parts[@]}" | "$JQ_BIN" -s 'add | unique_by(.number) | sort_by(.number)')"
+            issues_json="$(printf '%s\n' "${_merged_parts[@]}" | "$JQ_BIN" -s 'add | unique_by(.number) | sort_by(-(.priority // 0), .number)')"
           fi
         fi
       elif ! issues_json="$(gh_state list-issues "$ISSUE_STATE" "$FILTER_LABEL" "$ISSUE_LIMIT")" \
@@ -2309,7 +2309,7 @@ while true; do
             fi
             release_issue_lock
           fi
-        done < <("$JQ_BIN" -c 'sort_by(.number) | .[]' <<<"$issues_json")
+        done < <("$JQ_BIN" -c 'sort_by(-(.priority // 0), .number) | .[]' <<<"$issues_json")
       fi
     fi
   fi
