@@ -298,7 +298,7 @@ fi
 issue_lock_fd=""
 release_issue_lock() {
   if [[ -n "${issue_lock_fd:-}" ]]; then
-    exec {issue_lock_fd}>&- 2>/dev/null || true
+    { exec {issue_lock_fd}>&-; } 2>/dev/null || true
     issue_lock_fd=""
   fi
 }
@@ -308,7 +308,7 @@ release_dev_locks_for_reload() {
   release_issue_lock
   global_release_all_guards
   if [[ -n "${dev_lock_fd:-}" ]]; then
-    exec {dev_lock_fd}>&- 2>/dev/null || true
+    { exec {dev_lock_fd}>&-; } 2>/dev/null || true
     dev_lock_fd=""
   fi
 }
