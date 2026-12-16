@@ -208,14 +208,31 @@ if [[ -n "$EXCLUDED_ISSUES" ]]; then
   fi
 fi
 
-# 与 start-gongcao.sh 保持完全一致的路径推导规则
+# 与 start-gongcao.sh 保持一致：项目状态按 REPO_SLUG 隔离，tmux 运行时统一为 gongcao 会话
 REPO_SLUG="${REPO_ARG//\//__}"
 REPO_SLUG="${REPO_SLUG//[^a-zA-Z0-9._-]/_}"
-SESSION_NAME="gongcao-${REPO_SLUG}"
+POOL_SESSION_NAME="gongcao"
+LEGACY_SESSION_NAME="gongcao-${REPO_SLUG}"
+SESSION_NAME="$POOL_SESSION_NAME"
 STATE_ROOT="${GONGCAO_HOME}/state/${REPO_SLUG}"
 ACTIVITY_LOG="${STATE_ROOT}/activity.log"
 E2E_HOOK_DIR="${GONGCAO_HOME}/e2e"
 HOT_RESTART_SCRIPT="${SCRIPT_DIR}/hot-restart-pane.sh"
+
+legacy_tmux_session_notice() {
+  local tmux_bin=""
+  tmux_bin="$(PATH="$SEARCH_PATH" type -P tmux 2>/dev/null || true)"
+  [[ -n "$tmux_bin" ]] || return 0
+  if "$tmux_bin" has-session -t "$LEGACY_SESSION_NAME" 2>/dev/null; then
+    if "$tmux_bin" has-session -t "$POOL_SESSION_NAME" 2>/dev/null; then
+      printf '检测到历史单项目会话 %s 仍在运行（统一池会话 %s 已运行，建议执行 %s/start-gongcao.sh reload 清理）' \
+        "$LEGACY_SESSION_NAME" "$POOL_SESSION_NAME" "$SCRIPT_DIR"
+    else
+      printf '统一池会话 %s 当前未运行，但检测到历史单项目会话 %s 仍在运行（建议执行 %s/start-gongcao.sh reload 切换）' \
+        "$POOL_SESSION_NAME" "$LEGACY_SESSION_NAME" "$SCRIPT_DIR"
+    fi
+  fi
+}
 
 render_prompt() {
   local exclude_clause=""
@@ -246,7 +263,7 @@ gongcao 仓库目录：${SCRIPT_DIR}
    - 先读本地日志定位根因：${STATE_ROOT}/e2e/pr-*/、${STATE_ROOT}/reviews/pr-*/、${STATE_ROOT}/final-gate/pr-*/、${STATE_ROOT}/sessions/issue-*/、${STATE_ROOT}/releases/，必要时再查 GitHub PR/Issue 评论。
    - 严禁直接替代 gongcao workflow 执行业务代码修改、手工跑测试、git push 或代跑 E2E；严禁削弱合法测试断言、安全门禁或验收标准。
    - 仅通过 workflow 控制面手段推动流水线自行恢复流转：修正 gongcao 规则/prompt/脚本或宿主机 hook（${E2E_HOOK_DIR}/${REPO_SLUG}.*.sh）、恢复中断的 session 状态或清理误触的 crash_count.txt、补充 Owner 裁决/指引评论、或切换 GitHub agy:* label 重新入队。
-   - 重载或重启 tmux 面板时必须确认目标面板处于安全空闲边界（优先使用 ${HOT_RESTART_SCRIPT}），切勿粗暴打断正在执行任务的 worker。
+   - 重载或重启统一池 ${SESSION_NAME} 的 tmux 面板时必须确认目标面板处于安全空闲边界（优先使用 ${HOT_RESTART_SCRIPT}），切勿粗暴打断正在执行任意项目任务的 worker。
    - 若属外部环境阻塞（例如远端测试机 RDP 断开、外部镜像持续不可用、账号配额/鉴权失效需人工介入），停止盲目重试并明确提醒用户处理。
 4. 【环境安全红线】不得触碰远端/宿主机生产或共享容器，不得执行 docker prune，不得对 QA 临时目录执行 rm -rf；如必须执行多步外部命令，尽量合并减少重复授权。
 5. 【收尾与退出】若巡检期间曾对面板做过临时参数覆盖（如临时调大 CODEX_TIMEOUT），在目标任务通过且对应面板空闲后恢复默认值。${auto_cancel_clause}
@@ -379,11 +396,12 @@ PY
 }
 
 render_guide() {
-  local exact_str daemon_str auto_str max_str
+  local exact_str daemon_str auto_str max_str legacy_note=""
   exact_str="$( (( EXACT_TIMING == 1 )) && printf 'true' || printf 'false' )"
   daemon_str="$( (( IS_DAEMON == 1 )) && printf 'true' || printf 'false' )"
   auto_str="$( (( AUTO_CANCEL == 1 )) && printf 'true' || printf 'false' )"
   max_str="$( (( MAX_ITERATIONS > 0 )) && printf '%d' "$MAX_ITERATIONS" || printf '不限' )"
+  legacy_note="$(legacy_tmux_session_notice)"
 
   cat <<EOF
 === gongcao 巡检 Cron Job 启动配置 ===
@@ -395,6 +413,11 @@ MaxIterations   : ${max_str}
 AutoCancel      : ${auto_str}
 忽略 Issue      : ${EXCLUDED_DISPLAY:-无}
 tmux 会话       : ${SESSION_NAME}
+EOF
+  if [[ -n "$legacy_note" ]]; then
+    printf '兼容提示        : %s\n' "$legacy_note"
+  fi
+  cat <<EOF
 状态目录        : ${STATE_ROOT}
 activity.log    : ${ACTIVITY_LOG}
 E2E hook 目录   : ${E2E_HOOK_DIR}
@@ -420,10 +443,15 @@ EOF
 }
 
 run_check() {
+  local legacy_note=""
+  legacy_note="$(legacy_tmux_session_notice)"
   printf '=== gongcao 巡检只读快照 (%s) ===\n' "$REPO_ARG"
   printf '状态目录     : %s\n' "$STATE_ROOT"
   printf 'activity.log : %s\n' "$ACTIVITY_LOG"
   printf 'tmux 会话    : %s\n' "$SESSION_NAME"
+  if [[ -n "$legacy_note" ]]; then
+    printf '兼容提示     : %s\n' "$legacy_note"
+  fi
   if [[ -n "$EXCLUDED_DISPLAY" ]]; then
     printf '忽略 Issue   : %s\n' "$EXCLUDED_DISPLAY"
   fi
