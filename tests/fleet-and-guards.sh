@@ -365,4 +365,32 @@ assert_contains "$stop_out" "已停止 tmux 会话: gongcao-acme__p2" "fleet sto
 assert_contains "$stop_out" "已停止 tmux 会话: gongcao-acme__p4" "fleet stop stops p4"
 [[ -z "$(ls -A "$tmux_state")" ]] || fail "all sessions must be stopped"
 
+# ==============================================================================
+# 5. Agent 子进程 TMUX 隔离验证（禁止继承宿主机 TMUX/TMUX_PANE，且设置独立 TMUX_TMPDIR）
+# ==============================================================================
+tmux_iso_dir="$fixture/tmux-iso"
+mkdir -p "$tmux_iso_dir"
+cat > "$tmux_iso_dir/fake-agy" <<'EOF'
+#!/usr/bin/bash
+set -euo pipefail
+printf 'TMUX=%s\nTMUX_PANE=%s\nTMUX_TMPDIR=%s\n' "${TMUX:-}" "${TMUX_PANE:-}" "${TMUX_TMPDIR:-}" > "$ISO_ENV_OUT"
+printf '{"event":"result","result":{"status":"SUCCESS","response":"{\\"ok\\":true}"}}\n'
+EOF
+chmod +x "$tmux_iso_dir/fake-agy"
+printf 'prompt\n' > "$tmux_iso_dir/prompt.md"
+printf '{"type":"object","properties":{"ok":{"type":"boolean"}}}\n' > "$tmux_iso_dir/schema.json"
+
+TMUX="/tmp/tmux-1000/default,99999,0" TMUX_PANE="%1" ISO_ENV_OUT="$tmux_iso_dir/env.out" \
+  bash -c '
+    set -euo pipefail
+    source "$1/lib/agy-runner.sh"
+    AGY_CMD=("$2/fake-agy")
+    run_agy_structured_exec "$2" "$2/prompt.md" "$2/schema.json" "$2/out.json" "$2/ev.jsonl" "" "10s" "test-model" "" "auto" "1" "1" "$2"
+  ' _ "$repo_dir" "$tmux_iso_dir"
+
+iso_env="$(cat "$tmux_iso_dir/env.out")"
+assert_contains "$iso_env" $'TMUX=\n' "agent subprocess must strip TMUX"
+assert_contains "$iso_env" $'TMUX_PANE=\n' "agent subprocess must strip TMUX_PANE"
+assert_contains "$iso_env" "TMUX_TMPDIR=${tmux_iso_dir}/gongcao-agent-tmux." "agent subprocess must get isolated TMUX_TMPDIR"
+
 printf 'PASS: fleet-and-guards.sh all checks succeeded!\n'

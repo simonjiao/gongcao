@@ -1489,7 +1489,9 @@ run_agy_attempt() {
   if [[ -n "$current_session_id" ]]; then
     args=(--conversation "$current_session_id" "${args[@]}")
   fi
-  cd -- "$wt_dir" && "$ENV_BIN" "TMPDIR=${dev_tmpdir}" "${dev_command[@]}" "${args[@]}"
+  local dev_tmux_dir="${dev_tmpdir}/tmux"
+  "$MKDIR_BIN" -p -m 700 "$dev_tmux_dir"
+  cd -- "$wt_dir" && "$ENV_BIN" -u TMUX -u TMUX_PANE "TMUX_TMPDIR=${dev_tmux_dir}" "TMPDIR=${dev_tmpdir}" "${dev_command[@]}" "${args[@]}"
 }
 
 run_codex_attempt() {
@@ -1518,8 +1520,10 @@ run_codex_attempt() {
   if [[ -n "$current_session_id" ]]; then
     args+=(resume "$current_session_id")
   fi
+  local dev_tmux_dir="${dev_tmpdir}/tmux"
+  "$MKDIR_BIN" -p -m 700 "$dev_tmux_dir"
   cd -- "$wt_dir" &&
-    "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$DEV_TIMEOUT" "$ENV_BIN" "TMPDIR=${dev_tmpdir}" "${dev_command[@]}" "${args[@]}" - <<<"$current_prompt"
+    "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$DEV_TIMEOUT" "$ENV_BIN" -u TMUX -u TMUX_PANE "TMUX_TMPDIR=${dev_tmux_dir}" "TMPDIR=${dev_tmpdir}" "${dev_command[@]}" "${args[@]}" - <<<"$current_prompt"
 }
 
 write_codex_schema() {

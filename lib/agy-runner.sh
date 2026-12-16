@@ -126,20 +126,24 @@ _run_agy_structured_once() {
   done
 
   rm -f -- "$output_file" "$stderr_file"
+  local iso_tmux_dir=""
+  iso_tmux_dir="$(mktemp -d "${tmpdir:-${TMPDIR:-/tmp}}/gongcao-agent-tmux.XXXXXX")"
+  chmod 700 "$iso_tmux_dir" 2>/dev/null || true
   local rc=0
   if [[ -n "$tmpdir" ]]; then
     (
       cd -- "$work_dir" &&
         "$timeout_bin" --signal=TERM --kill-after=30s "$timeout_dur" \
-          "$env_bin" "TMPDIR=${tmpdir}" "${AGY_CMD[@]}" "${agy_args[@]}"
+          "$env_bin" -u TMUX -u TMUX_PANE "TMUX_TMPDIR=${iso_tmux_dir}" "TMPDIR=${tmpdir}" "${AGY_CMD[@]}" "${agy_args[@]}"
     ) > "$events_file" 2> "$stderr_file" || rc=$?
   else
     (
       cd -- "$work_dir" &&
         "$timeout_bin" --signal=TERM --kill-after=30s "$timeout_dur" \
-          "${AGY_CMD[@]}" "${agy_args[@]}"
+          "$env_bin" -u TMUX -u TMUX_PANE "TMUX_TMPDIR=${iso_tmux_dir}" "${AGY_CMD[@]}" "${agy_args[@]}"
     ) > "$events_file" 2> "$stderr_file" || rc=$?
   fi
+  rm -rf -- "$iso_tmux_dir" 2>/dev/null || true
   if [[ -s "$stderr_file" ]]; then
     cat -- "$stderr_file" >&2
   fi

@@ -754,9 +754,13 @@ EOF
       c_exec_ok=1
     fi
   else
-    if global_run_with_agent_slot "final-gate-conflict#pr-${pr_num}" "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CONFLICT_RESOLVE_TIMEOUT" "${CODEX_CMD[@]}" "${c_args[@]}" < "$triage_prompt" > "$triage_events"; then
+    local _fg_c_tmux_dir=""
+    _fg_c_tmux_dir="$(mktemp -d "${TMPDIR:-/tmp}/gongcao-fg-tmux.XXXXXX")"
+    chmod 700 "$_fg_c_tmux_dir" 2>/dev/null || true
+    if global_run_with_agent_slot "final-gate-conflict#pr-${pr_num}" "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CONFLICT_RESOLVE_TIMEOUT" env -u TMUX -u TMUX_PANE "TMUX_TMPDIR=${_fg_c_tmux_dir}" "${CODEX_CMD[@]}" "${c_args[@]}" < "$triage_prompt" > "$triage_events"; then
       c_exec_ok=1
     fi
+    rm -rf -- "$_fg_c_tmux_dir" 2>/dev/null || true
   fi
   if (( c_exec_ok == 1 )); then
     if [[ -s "$triage_decision" ]] && "$JQ_BIN" -e '.action == "resolved" or .action == "requeue_dev" or .action == "blocked"' "$triage_decision" >/dev/null 2>&1; then
@@ -2268,11 +2272,14 @@ EOF
       codex_rc=$?
     fi
   else
-    if global_run_with_agent_slot "final-gate#pr-${pr_num}" "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
+    _fg_tmux_dir="$(mktemp -d "${TMPDIR:-/tmp}/gongcao-fg-tmux.XXXXXX")"
+    chmod 700 "$_fg_tmux_dir" 2>/dev/null || true
+    if global_run_with_agent_slot "final-gate#pr-${pr_num}" "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" env -u TMUX -u TMUX_PANE "TMUX_TMPDIR=${_fg_tmux_dir}" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
       final_exec_ok=1
     else
       codex_rc=$?
     fi
+    rm -rf -- "$_fg_tmux_dir" 2>/dev/null || true
   fi
   if (( final_exec_ok == 1 )); then
     if [[ -s "$decision_file" ]] && "$JQ_BIN" -e '.verdict == "merge" or .verdict == "require_e2e" or .verdict == "request_changes" or .verdict == "blocked"' "$decision_file" >/dev/null 2>&1; then
