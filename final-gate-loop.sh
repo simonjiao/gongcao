@@ -21,6 +21,14 @@ else
   auto_reload_init() { :; }
   auto_reload_check_and_exec() { :; }
 fi
+if [[ -f "$SCRIPT_DIR/lib/global-guard.sh" ]]; then
+  source "$SCRIPT_DIR/lib/global-guard.sh"
+else
+  global_quota_get_reset_epoch() { printf '0'; }
+  global_run_with_agent_slot() { shift; "$@"; }
+  global_release_all_guards() { :; }
+fi
+trap 'global_release_all_guards' EXIT
 
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
 resolve_bin() {
@@ -741,12 +749,12 @@ EOF
   local c_ok=0
   local c_exec_ok=0
   if [[ "$FINAL_GATE_ENGINE" == "agy" ]]; then
-    if run_agy_structured_exec "$resolve_wt" "$triage_prompt" "$triage_schema" "$triage_decision" "$triage_events" \
+    if global_run_with_agent_slot "final-gate-conflict#pr-${pr_num}" run_agy_structured_exec "$resolve_wt" "$triage_prompt" "$triage_schema" "$triage_decision" "$triage_events" \
       "${triage_events%.jsonl}.agy.log" "$CONFLICT_RESOLVE_TIMEOUT" "$AGY_MODEL" "$AGY_EFFORT" "accept-edits" "1" "1" ""; then
       c_exec_ok=1
     fi
   else
-    if "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CONFLICT_RESOLVE_TIMEOUT" "${CODEX_CMD[@]}" "${c_args[@]}" < "$triage_prompt" > "$triage_events"; then
+    if global_run_with_agent_slot "final-gate-conflict#pr-${pr_num}" "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CONFLICT_RESOLVE_TIMEOUT" "${CODEX_CMD[@]}" "${c_args[@]}" < "$triage_prompt" > "$triage_events"; then
       c_exec_ok=1
     fi
   fi
@@ -1588,6 +1596,22 @@ auto_reload_init "$SCRIPT_DIR"
 
 while true; do
   auto_reload_check_and_exec "final-gate-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
+
+  _fg_profile_dir="${AGY_PROFILE_DIR:-}"
+  [[ "$FINAL_GATE_ENGINE" == "codex" ]] && _fg_profile_dir="${CODEX_PROFILE_DIR:-}"
+  _q_reset_epoch="$(global_quota_get_reset_epoch "$FINAL_GATE_ENGINE" "$_fg_profile_dir")"
+  if [[ "$_q_reset_epoch" =~ ^[0-9]+$ ]] && (( _q_reset_epoch > 0 )); then
+    _q_now="$("$DATE_BIN" '+%s')"
+    _q_rem=$(( _q_reset_epoch - _q_now ))
+    (( _q_rem < 1 )) && _q_rem=1
+    _q_chunk=$(( _q_rem < POLL_INTERVAL ? _q_rem : POLL_INTERVAL ))
+    if (( idle_announced == 0 )); then
+      printf '[%s] 空闲等待中（共享账号配额冷却，剩余 %ss）：到期后恢复终审...\n' "$("$DATE_BIN" '+%F %T')" "$_q_rem"
+      idle_announced=1
+    fi
+    "$SLEEP_BIN" "$_q_chunk"
+    continue
+  fi
   if [[ "$INIT_LABELS" == "1" && "$LABELS_READY" == "0" ]]; then
     if gh_state init-labels; then
       LABELS_READY=1
@@ -2237,14 +2261,14 @@ EOF
   codex_rc=0
   final_exec_ok=0
   if [[ "$FINAL_GATE_ENGINE" == "agy" ]]; then
-    if run_agy_structured_exec "$final_wt" "$prompt_file" "$schema_file" "$decision_file" "$events_file" \
+    if global_run_with_agent_slot "final-gate#pr-${pr_num}" run_agy_structured_exec "$final_wt" "$prompt_file" "$schema_file" "$decision_file" "$events_file" \
       "${final_dir}/agy-cli-${run_ts}.log" "$CODEX_TIMEOUT" "$AGY_MODEL" "$AGY_EFFORT" "auto" "1" "1" ""; then
       final_exec_ok=1
     else
       codex_rc=$?
     fi
   else
-    if "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
+    if global_run_with_agent_slot "final-gate#pr-${pr_num}" "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
       final_exec_ok=1
     else
       codex_rc=$?

@@ -20,6 +20,14 @@ else
   auto_reload_init() { :; }
   auto_reload_check_and_exec() { :; }
 fi
+if [[ -f "$SCRIPT_DIR/lib/global-guard.sh" ]]; then
+  source "$SCRIPT_DIR/lib/global-guard.sh"
+else
+  global_quota_get_reset_epoch() { printf '0'; }
+  global_run_with_agent_slot() { shift; "$@"; }
+  global_release_all_guards() { :; }
+fi
+trap 'global_release_all_guards' EXIT
 
 # 解析所需命令的绝对路径（包含 linuxbrew 路径以定位 codex）
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
@@ -804,6 +812,22 @@ auto_reload_init "$SCRIPT_DIR"
 
 while true; do
   auto_reload_check_and_exec "review-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
+
+  _review_profile_dir="${AGY_PROFILE_DIR:-}"
+  [[ "$REVIEW_ENGINE" == "codex" ]] && _review_profile_dir="${CODEX_PROFILE_DIR:-}"
+  _q_reset_epoch="$(global_quota_get_reset_epoch "$REVIEW_ENGINE" "$_review_profile_dir")"
+  if [[ "$_q_reset_epoch" =~ ^[0-9]+$ ]] && (( _q_reset_epoch > 0 )); then
+    _q_now="$("$DATE_BIN" '+%s')"
+    _q_rem=$(( _q_reset_epoch - _q_now ))
+    (( _q_rem < 1 )) && _q_rem=1
+    _q_chunk=$(( _q_rem < POLL_INTERVAL ? _q_rem : POLL_INTERVAL ))
+    if (( idle_announced == 0 )); then
+      printf '[%s] 空闲等待中（共享账号配额冷却，剩余 %ss）：到期后恢复评审...\n' "$("$DATE_BIN" '+%F %T')" "$_q_rem"
+      idle_announced=1
+    fi
+    "$SLEEP_BIN" "$_q_chunk"
+    continue
+  fi
   if [[ "$INIT_LABELS" == "1" && "$LABELS_READY" == "0" ]]; then
     if gh_state init-labels; then
       LABELS_READY=1
@@ -1446,14 +1470,14 @@ EOF
   validation_error=""
   review_exec_ok=0
   if [[ "$REVIEW_ENGINE" == "agy" ]]; then
-    if run_agy_structured_exec "$review_wt" "$prompt_file" "$schema_file" "$verdict_file" "$events_file" \
+    if global_run_with_agent_slot "review#pr-${pr_num}" run_agy_structured_exec "$review_wt" "$prompt_file" "$schema_file" "$verdict_file" "$events_file" \
       "${review_dir}/agy-cli-${run_ts}.log" "$CODEX_TIMEOUT" "$AGY_MODEL" "$round_effort" "auto" "1" "1" "$review_tmpdir" "${local_review_add_dirs[@]}"; then
       review_exec_ok=1
     else
       codex_rc=$?
     fi
   else
-    if "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "$ENV_BIN" "TMPDIR=${review_tmpdir}" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
+    if global_run_with_agent_slot "review#pr-${pr_num}" "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "$ENV_BIN" "TMPDIR=${review_tmpdir}" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
       review_exec_ok=1
     else
       codex_rc=$?

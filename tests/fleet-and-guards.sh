@@ -1,0 +1,368 @@
+#!/usr/bin/bash
+set -euo pipefail
+
+repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+fixture="$(mktemp -d)"
+trap 'rm -rf "$fixture"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+assert_eq() {
+  local want="$1" got="$2" msg="${3:-}"
+  if [[ "$want" != "$got" ]]; then
+    fail "${msg}: want=$(printf '%q' "$want"), got=$(printf '%q' "$got")"
+  fi
+}
+
+assert_contains() {
+  local hay="$1" needle="$2" msg="${3:-}"
+  if [[ "$hay" != *"$needle"* ]]; then
+    fail "${msg}: missing $(printf '%q' "$needle") in:\n${hay}"
+  fi
+}
+
+assert_not_contains() {
+  local hay="$1" needle="$2" msg="${3:-}"
+  if [[ "$hay" == *"$needle"* ]]; then
+    fail "${msg}: unexpected $(printf '%q' "$needle") in:\n${hay}"
+  fi
+}
+
+# ==============================================================================
+# 0. 语法检查 & 模板校验
+# ==============================================================================
+for f in \
+  "$repo_dir/lib/global-guard.sh" \
+  "$repo_dir/start-gongcao.sh" \
+  "$repo_dir/lib/issue-loop.sh" \
+  "$repo_dir/review-loop.sh" \
+  "$repo_dir/e2e-loop.sh" \
+  "$repo_dir/final-gate-loop.sh"; do
+  bash -n "$f" || fail "bash -n failed for $f"
+done
+jq -e 'type == "object" and (.projects | type == "array") and .max_online_projects == 3 and .global_max_agents == 3' \
+  "$repo_dir/fleet.example.json" >/dev/null || fail "fleet.example.json invalid"
+
+# ==============================================================================
+# 1. 全局 Agent 并发槽位池压测（5 个并发任务受限于 GLOBAL_MAX_AGENTS=2）
+# ==============================================================================
+guard_home="$fixture/guard-home"
+mkdir -p "$guard_home"
+counter_file="$fixture/agent-active.cnt"
+peak_file="$fixture/agent-peak.cnt"
+printf '0\n' > "$counter_file"
+printf '0\n' > "$peak_file"
+
+run_guarded_job() {
+  local idx="$1"
+  GONGCAO_HOME="$guard_home" GLOBAL_MAX_AGENTS=2 GLOBAL_SLOT_POLL_SEC=0.05 REPO_SLUG="proj_${idx}" \
+    bash -c '
+      set -euo pipefail
+      source "$1/lib/global-guard.sh"
+      do_work() {
+        (
+          flock -x 9
+          cur="$(cat "$COUNTER_FILE")"
+          cur=$((cur + 1))
+          printf "%s\n" "$cur" > "$COUNTER_FILE"
+          peak="$(cat "$PEAK_FILE")"
+          if (( cur > peak )); then printf "%s\n" "$cur" > "$PEAK_FILE"; fi
+        ) 9>"$COUNTER_FILE.lock"
+        sleep 0.25
+        (
+          flock -x 9
+          cur="$(cat "$COUNTER_FILE")"
+          cur=$((cur - 1))
+          printf "%s\n" "$cur" > "$COUNTER_FILE"
+        ) 9>"$COUNTER_FILE.lock"
+      }
+      global_run_with_agent_slot "dev#$2" do_work
+    ' _ "$repo_dir" "$idx"
+}
+
+pids=()
+for i in 1 2 3 4 5; do
+  COUNTER_FILE="$counter_file" PEAK_FILE="$peak_file" run_guarded_job "$i" &
+  pids+=($!)
+done
+sleep 0.1
+busy_summary="$(GONGCAO_HOME="$guard_home" bash -c 'source "$1/lib/global-guard.sh"; global_agent_slots_summary 2' _ "$repo_dir")"
+assert_contains "$busy_summary" "2/2 [" "slots summary should show 2/2 busy while running"
+for p in "${pids[@]}"; do wait "$p"; done
+
+peak="$(cat "$peak_file")"
+assert_eq "2" "$peak" "peak concurrent agents must not exceed GLOBAL_MAX_AGENTS=2"
+idle_summary="$(GONGCAO_HOME="$guard_home" bash -c 'source "$1/lib/global-guard.sh"; global_agent_slots_summary 2' _ "$repo_dir")"
+assert_eq "0/2" "$idle_summary" "all agent slots must be released after completion"
+
+# ==============================================================================
+# 2. 账号级共享配额冷却验证（同 profile 跨项目联动，不同引擎/不同 profile 隔离）
+# ==============================================================================
+mkdir -p "$guard_home/agy-main" "$guard_home/agy-alt" "$guard_home/codex-main"
+future_ep=$(( $(date '+%s') + 300 ))
+
+GONGCAO_HOME="$guard_home" REPO_SLUG="simonjiao__airdb" bash -c '
+  set -euo pipefail
+  source "$1/lib/global-guard.sh"
+  global_quota_record agy "$2/agy-main" "$3" "$2/local-a.reset"
+' _ "$repo_dir" "$guard_home" "$future_ep"
+
+[[ -s "$guard_home/local-a.reset" ]] || fail "local cooldown file must still be written"
+
+# 另一个项目共享 agy-main -> 立即读到相同冷却时间
+got_b="$(GONGCAO_HOME="$guard_home" bash -c 'source "$1/lib/global-guard.sh"; global_quota_get_reset_epoch agy "$2/agy-main"' _ "$repo_dir" "$guard_home")"
+assert_eq "$future_ep" "$got_b" "project B sharing agy-main must see shared cooldown"
+
+# 不同 profile (agy-alt) 或不同 engine (codex) -> 不受影响
+got_alt="$(GONGCAO_HOME="$guard_home" bash -c 'source "$1/lib/global-guard.sh"; global_quota_get_reset_epoch agy "$2/agy-alt"' _ "$repo_dir" "$guard_home")"
+assert_eq "0" "$got_alt" "different agy profile must not be blocked"
+got_codex="$(GONGCAO_HOME="$guard_home" bash -c 'source "$1/lib/global-guard.sh"; global_quota_get_reset_epoch codex "$2/agy-main"' _ "$repo_dir" "$guard_home")"
+assert_eq "0" "$got_codex" "different engine must not be blocked"
+
+q_status="$(GONGCAO_HOME="$guard_home" bash -c 'source "$1/lib/global-guard.sh"; global_quota_status_summary' _ "$repo_dir")"
+assert_contains "$q_status" "agy(" "quota status should report active agy cooldown"
+assert_contains "$q_status" "simonjiao__airdb" "quota status should report source repo"
+
+# 清理冷却后归零
+GONGCAO_HOME="$guard_home" bash -c 'source "$1/lib/global-guard.sh"; global_quota_clear agy "$2/agy-main" "$2/local-a.reset"' _ "$repo_dir" "$guard_home"
+got_after="$(GONGCAO_HOME="$guard_home" bash -c 'source "$1/lib/global-guard.sh"; global_quota_get_reset_epoch agy "$2/agy-main" "$2/local-a.reset"' _ "$repo_dir" "$guard_home")"
+assert_eq "0" "$got_after" "cleared cooldown should return 0"
+
+# 触发源删除本地冷却文件时同步清除共享冷却；非触发源本地路径不误清共享
+GONGCAO_HOME="$guard_home" REPO_SLUG="simonjiao__airdb" bash -c '
+  set -euo pipefail
+  source "$1/lib/global-guard.sh"
+  global_quota_record agy "$2/agy-main" "$3" "$2/local-a.reset"
+' _ "$repo_dir" "$guard_home" "$future_ep"
+got_b_pre="$(GONGCAO_HOME="$guard_home" bash -c 'source "$1/lib/global-guard.sh"; global_quota_get_reset_epoch agy "$2/agy-main"' _ "$repo_dir" "$guard_home")"
+assert_eq "$future_ep" "$got_b_pre" "project B must see shared cooldown before local delete"
+
+rm -f "$guard_home/local-a.reset"
+got_other="$(GONGCAO_HOME="$guard_home" bash -c 'source "$1/lib/global-guard.sh"; global_quota_get_reset_epoch agy "$2/agy-main" "$2/local-other.reset"' _ "$repo_dir" "$guard_home")"
+assert_eq "$future_ep" "$got_other" "non-source local_file must not clear shared cooldown"
+got_b_still="$(GONGCAO_HOME="$guard_home" bash -c 'source "$1/lib/global-guard.sh"; global_quota_get_reset_epoch agy "$2/agy-main"' _ "$repo_dir" "$guard_home")"
+assert_eq "$future_ep" "$got_b_still" "shared cooldown must remain for project B after non-source check"
+
+got_a_deleted="$(GONGCAO_HOME="$guard_home" bash -c 'source "$1/lib/global-guard.sh"; global_quota_get_reset_epoch agy "$2/agy-main" "$2/local-a.reset"' _ "$repo_dir" "$guard_home")"
+assert_eq "0" "$got_a_deleted" "deleting source local file must clear cooldown for source"
+got_b_deleted="$(GONGCAO_HOME="$guard_home" bash -c 'source "$1/lib/global-guard.sh"; global_quota_get_reset_epoch agy "$2/agy-main"' _ "$repo_dir" "$guard_home")"
+assert_eq "0" "$got_b_deleted" "deleting source local file must synchronously clear shared cooldown for project B"
+
+# ==============================================================================
+# 3. 宿主机排他资源锁（gpu 组严格串行，peak=1）
+# ==============================================================================
+gpu_cnt="$fixture/gpu.cnt"
+gpu_peak="$fixture/gpu.peak"
+printf '0\n' > "$gpu_cnt"
+printf '0\n' > "$gpu_peak"
+
+pids=()
+for i in 1 2 3; do
+  GONGCAO_HOME="$guard_home" GPU_CNT="$gpu_cnt" GPU_PEAK="$gpu_peak" bash -c '
+    set -euo pipefail
+    source "$1/lib/global-guard.sh"
+    global_resource_lock_acquire "gpu" "e2e#$2"
+    (
+      flock -x 9
+      c="$(cat "$GPU_CNT")"; c=$((c + 1)); printf "%s\n" "$c" > "$GPU_CNT"
+      p="$(cat "$GPU_PEAK")"
+      if (( c > p )); then printf "%s\n" "$c" > "$GPU_PEAK"; fi
+    ) 9>"$GPU_CNT.lock"
+    sleep 0.15
+    (
+      flock -x 9
+      c="$(cat "$GPU_CNT")"; c=$((c - 1)); printf "%s\n" "$c" > "$GPU_CNT"
+    ) 9>"$GPU_CNT.lock"
+    global_resource_lock_release
+  ' _ "$repo_dir" "$i" &
+  pids+=($!)
+done
+for p in "${pids[@]}"; do wait "$p"; done
+assert_eq "1" "$(cat "$gpu_peak")" "gpu resource group must serialize strictly (peak=1)"
+
+# ==============================================================================
+# 4. Fleet 无参启动 / 硬上限 3 / status / reload 热替换 / stop 全链路测试
+# ==============================================================================
+fleet_home="$fixture/fleet-home"
+tmux_state="$fixture/tmux-sessions"
+mkdir -p "$fleet_home/agy" "$tmux_state" "$fixture/tmux-bin"
+
+# 有状态的 mock tmux（维护会话文件与窗口记录）
+cat > "$fixture/tmux-bin/tmux" <<'EOF'
+#!/usr/bin/bash
+set -euo pipefail
+state_dir="$MOCK_TMUX_STATE"
+log_file="$MOCK_TMUX_LOG"
+cmd="${1:-}"
+shift || true
+printf '%s %s\n' "$cmd" "$*" >> "$log_file"
+case "$cmd" in
+  has-session)
+    # args: -t <name>
+    s="$2"
+    [[ -f "${state_dir}/${s}" ]]
+    ;;
+  list-sessions)
+    for f in "${state_dir}"/*; do
+      [[ -f "$f" ]] && printf '%s\n' "${f##*/}"
+    done
+    ;;
+  list-windows)
+    s=""
+    while [[ $# -gt 0 ]]; do
+      if [[ "$1" == "-t" ]]; then s="$2"; shift 2; else shift; fi
+    done
+    [[ -f "${state_dir}/${s}" ]] && cat "${state_dir}/${s}"
+    ;;
+  new-session)
+    s="" w="win"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -s) s="$2"; shift 2 ;;
+        -n) w="$2"; shift 2 ;;
+        -d) shift ;;
+        *) shift ;;
+      esac
+    done
+    printf '%s\n' "$w" > "${state_dir}/${s}"
+    ;;
+  new-window)
+    s="" w="win"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -t) s="${2%:}"; shift 2 ;;
+        -n) w="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    printf '%s\n' "$w" >> "${state_dir}/${s}"
+    ;;
+  kill-session)
+    s="$2"
+    rm -f "${state_dir}/${s}"
+    ;;
+  display-message)
+    printf '1\n'
+    ;;
+  split-window|set-option|select-layout|select-window|send-keys)
+    ;;
+esac
+EOF
+chmod +x "$fixture/tmux-bin/tmux"
+
+run_start() {
+  env \
+    -u REPO -u REPO_SLUG -u REPO_DIR \
+    -u FLEET_CONFIG -u MAX_ONLINE_PROJECTS -u GLOBAL_MAX_AGENTS -u E2E_RESOURCE_GROUP \
+    -u AGENT_ENGINE -u DEV_ENGINE -u REVIEW_ENGINE -u E2E_ENGINE -u FINAL_GATE_ENGINE -u RELEASE_ENGINE \
+    -u AGY_HOME -u AGY_REVIEW_HOME -u CODEX_REVIEW_HOME -u WORKFLOW_STAGES \
+    MOCK_TMUX_STATE="$tmux_state" MOCK_TMUX_LOG="$fixture/tmux.log" \
+    PATH="$fixture/tmux-bin:$PATH" \
+    GONGCAO_HOME="$fleet_home" \
+    AUTO_RELOAD_ENABLED=0 \
+    WORKFLOW_PRESET="standard" \
+    bash "$repo_dir/start-gongcao.sh" "$@"
+}
+
+# 4a. 缺少 fleet.json 时无参启动必须报错提示
+if run_start >"$fixture/missing.out" 2>"$fixture/missing.err"; then
+  fail "zero-arg start without fleet.json must fail"
+fi
+assert_contains "$(cat "$fixture/missing.err")" "fleet.example.json" "missing fleet hint"
+
+# 4b. 超过 3 个 enabled 项目必须拒绝
+cat > "$fleet_home/fleet.json" <<'EOF'
+{
+  "max_online_projects": 3,
+  "global_max_agents": 3,
+  "projects": [
+    { "repo": "acme/p1", "enabled": true },
+    { "repo": "acme/p2", "enabled": true },
+    { "repo": "acme/p3", "enabled": true },
+    { "repo": "acme/p4", "enabled": true }
+  ]
+}
+EOF
+if run_start >"$fixture/over.out" 2>"$fixture/over.err"; then
+  fail "4 enabled projects must be rejected"
+fi
+assert_contains "$(cat "$fixture/over.err")" "超过同时在线上限 3" "4 projects error"
+
+# 4c. max_online_projects=4 超过硬上限 3 必须拒绝
+cat > "$fleet_home/fleet.json" <<'EOF'
+{
+  "max_online_projects": 4,
+  "projects": [{ "repo": "acme/p1", "enabled": true }]
+}
+EOF
+if run_start >"$fixture/hardcap.out" 2>"$fixture/hardcap.err"; then
+  fail "max_online_projects=4 must be rejected by hard cap 3"
+fi
+assert_contains "$(cat "$fixture/hardcap.err")" "最多支持 3 个项目同时在线" "hard cap error"
+
+# 4d. 正常 3 个启用项目无参启动（带专属 env 隔离）
+cat > "$fleet_home/fleet.json" <<'EOF'
+{
+  "max_online_projects": 3,
+  "global_max_agents": 3,
+  "projects": [
+    { "repo": "acme/p1", "enabled": true },
+    { "repo": "acme/p2", "enabled": true, "env": { "E2E_RESOURCE_GROUP": "gpu", "DEV_CONCURRENCY": "1" } },
+    { "repo": "acme/p3", "enabled": true },
+    { "repo": "acme/p4", "enabled": false }
+  ]
+}
+EOF
+: > "$fixture/tmux.log"
+run_start >"$fixture/fleet-start.out"
+[[ -f "$tmux_state/gongcao-acme__p1" ]] || fail "p1 session not started"
+[[ -f "$tmux_state/gongcao-acme__p2" ]] || fail "p2 session not started"
+[[ -f "$tmux_state/gongcao-acme__p3" ]] || fail "p3 session not started"
+[[ ! -f "$tmux_state/gongcao-acme__p4" ]] || fail "disabled p4 must not start"
+assert_contains "$(cat "$fixture/tmux.log")" "GLOBAL_MAX_AGENTS=3" "GLOBAL_MAX_AGENTS forwarded"
+assert_contains "$(cat "$fixture/tmux.log")" "E2E_RESOURCE_GROUP=gpu" "project env E2E_RESOURCE_GROUP forwarded"
+
+# 4e. 已满 3 个在线项目时，单独启动第 4 个项目必须被拦
+if run_start acme/p4 start >"$fixture/fourth.out" 2>"$fixture/fourth.err"; then
+  fail "single-project start of 4th project when 3/3 online must be rejected"
+fi
+assert_contains "$(cat "$fixture/fourth.err")" "已达上限 3" "single start cap error"
+
+# 4f. 无参 status 汇总展示
+status_out="$(run_start status)"
+assert_contains "$status_out" "在线项目 : 3/3" "status online count"
+assert_contains "$status_out" "Agent槽位: 0/3" "status agent slots"
+assert_contains "$status_out" "acme/p1" "status lists p1"
+assert_contains "$status_out" "acme/p4" "status lists disabled p4"
+
+# 4g. 修改 fleet.json（关闭 p3、启用 p4），手动 reload 实现 3/3 无缝替换
+cat > "$fleet_home/fleet.json" <<'EOF'
+{
+  "max_online_projects": 3,
+  "global_max_agents": 3,
+  "projects": [
+    { "repo": "acme/p1", "enabled": true },
+    { "repo": "acme/p2", "enabled": true },
+    { "repo": "acme/p3", "enabled": false },
+    { "repo": "acme/p4", "enabled": true }
+  ]
+}
+EOF
+reload_out="$(run_start reload)"
+assert_contains "$reload_out" "已停止 tmux 会话: gongcao-acme__p3" "reload stops disabled p3"
+assert_contains "$reload_out" "保持运行: acme/p1" "reload keeps p1"
+assert_contains "$reload_out" "保持运行: acme/p2" "reload keeps p2"
+[[ ! -f "$tmux_state/gongcao-acme__p3" ]] || fail "p3 should be stopped after reload"
+[[ -f "$tmux_state/gongcao-acme__p4" ]] || fail "p4 should be started after reload"
+
+# 4h. 无参 stop 停止全部在线项目
+stop_out="$(run_start stop)"
+assert_contains "$stop_out" "已停止 tmux 会话: gongcao-acme__p1" "fleet stop stops p1"
+assert_contains "$stop_out" "已停止 tmux 会话: gongcao-acme__p2" "fleet stop stops p2"
+assert_contains "$stop_out" "已停止 tmux 会话: gongcao-acme__p4" "fleet stop stops p4"
+[[ -z "$(ls -A "$tmux_state")" ]] || fail "all sessions must be stopped"
+
+printf 'PASS: fleet-and-guards.sh all checks succeeded!\n'

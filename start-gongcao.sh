@@ -1,14 +1,18 @@
 #!/usr/bin/bash
 set -euo pipefail
 
-# 一键启动 / 管理 gongcao 全链路 tmux 流水线。
+# 一键启动 / 管理 gongcao 全链路 tmux 流水线（支持单项目与最多 3 个项目 Fleet 编排）。
 # 用法:
-#   ./start-gongcao.sh <owner/repo> [start|attach|status|stop]
+#   ./start-gongcao.sh [start|status|reload|stop]                 # 按 ~/.gongcao/fleet.json 管理多项目（最多 3 个同时在线）
+#   ./start-gongcao.sh <owner/repo> [start|attach|status|stop]    # 单项目定向操作
 
 SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_SOURCE[0]%/*}" || printf '.')" && pwd)"
 source "${SCRIPT_DIR}/lib/workflow-config.sh"
 if [[ -f "${SCRIPT_DIR}/lib/auto-reload.sh" ]]; then
   source "${SCRIPT_DIR}/lib/auto-reload.sh"
+fi
+if [[ -f "${SCRIPT_DIR}/lib/global-guard.sh" ]]; then
+  source "${SCRIPT_DIR}/lib/global-guard.sh"
 fi
 
 SEARCH_PATH="${PATH}:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME}/.local/bin"
@@ -23,26 +27,37 @@ resolve_bin() {
 }
 
 TMUX_BIN="$(resolve_bin tmux)"
+JQ_BIN="$(resolve_bin jq)"
 MKDIR_BIN="$(resolve_bin mkdir)"
 TOUCH_BIN="$(resolve_bin touch)"
 TAIL_BIN="$(resolve_bin tail)"
 
-REPO_ARG="${1:-${REPO:-}}"
-ACTION="${2:-start}"
+GONGCAO_HOME="${GONGCAO_HOME:-${HOME}/.gongcao}"
+FLEET_CONFIG="${FLEET_CONFIG:-${GONGCAO_HOME}/fleet.json}"
+HARD_MAX_ONLINE_PROJECTS=3
 
-if [[ -z "$REPO_ARG" || "$REPO_ARG" == "-h" || "$REPO_ARG" == "--help" ]]; then
+usage() {
   cat >&2 <<'EOF'
 用法:
-  start-gongcao.sh <owner/repo> [start|attach|status|stop]
+  start-gongcao.sh [start|status|reload|stop]                 # Fleet 多项目模式（读取 ~/.gongcao/fleet.json，最多 3 个同时在线）
+  start-gongcao.sh <owner/repo> [start|attach|status|stop]    # 单项目定向模式
 
 示例:
-  ./start-gongcao.sh simonjiao/airdb          # 启动 tmux 流水线（若已运行则直接提示）
-  ./start-gongcao.sh simonjiao/airdb attach   # 进入 tmux 面板查看
-  ./start-gongcao.sh simonjiao/airdb status   # 查看会话与窗口状态
-  ./start-gongcao.sh simonjiao/airdb stop     # 停止整个 tmux 会话
+  ./start-gongcao.sh                           # 按 ~/.gongcao/fleet.json 启动所有已启用项目
+  ./start-gongcao.sh status                    # 查看全部在线项目、Agent 槽位占用与共享配额冷却状态
+  ./start-gongcao.sh reload                    # 修改 fleet.json 后手动对齐（先停禁用项，再启新增项）
+  ./start-gongcao.sh stop                      # 优雅停止全部在线项目
+  ./start-gongcao.sh simonjiao/airdb           # 启动单个项目的 tmux 流水线
+  ./start-gongcao.sh simonjiao/airdb attach    # 进入指定项目的 tmux 面板查看
+  ./start-gongcao.sh simonjiao/airdb status    # 查看单个项目的会话与窗口状态
+  ./start-gongcao.sh simonjiao/airdb stop      # 停止单个项目的 tmux 会话
 
 可选透传环境变量:
   GONGCAO_HOME       默认 ~/.gongcao
+  FLEET_CONFIG       Fleet 项目清单路径，默认 ~/.gongcao/fleet.json（模板见 fleet.example.json）
+  MAX_ONLINE_PROJECTS 同时在线项目上限，默认 3（硬上限 3）
+  GLOBAL_MAX_AGENTS  跨项目全局 Agent 并发槽位上限，默认 3（设为 0 禁用全局并发限制）
+  E2E_RESOURCE_GROUP 宿主机排他资源锁分组名（如 gpu / docker），同类重资源 E2E 自动串行
   AGENT_ENGINE       全链路默认执行器 agy 或 codex，默认 agy（可由下方分阶段变量单独覆盖）
   DEV_ENGINE         开发执行器 agy 或 codex，默认继承 AGENT_ENGINE
   REVIEW_ENGINE      评审执行器 agy 或 codex，默认继承 AGENT_ENGINE
@@ -85,15 +100,338 @@ if [[ -z "$REPO_ARG" || "$REPO_ARG" == "-h" || "$REPO_ARG" == "--help" ]]; then
   AGENT_ENGINE=codex ./start-gongcao.sh simonjiao/airdb
 EOF
   exit 2
+}
+
+normalize_repo_slug() {
+  local s="${1//\//__}"
+  s="${s//[^a-zA-Z0-9._-]/_}"
+  printf '%s' "$s"
+}
+
+list_running_gongcao_sessions() {
+  local s=""
+  while IFS= read -r s; do
+    [[ "$s" == gongcao-* ]] && printf '%s\n' "$s"
+  done < <("$TMUX_BIN" list-sessions -F '#{session_name}' 2>/dev/null || true)
+}
+
+stop_session_by_name() {
+  local sname="$1"
+  if "$TMUX_BIN" has-session -t "$sname" 2>/dev/null; then
+    # 停止前先向 e2e 面板发送 SIGINT，给宿主机资源租约清理留出宽限窗口
+    if "$TMUX_BIN" list-windows -t "$sname" -F '#{window_name}' 2>/dev/null | grep -qx 'e2e'; then
+      "$TMUX_BIN" send-keys -t "${sname}:e2e" C-c 2>/dev/null || true
+      local _stop_wait=0 _pane_dead=""
+      while (( _stop_wait < 15 )); do
+        _pane_dead="$("$TMUX_BIN" display-message -p -t "${sname}:e2e" '#{pane_dead}' 2>/dev/null || printf '1')"
+        [[ "$_pane_dead" == "1" ]] && break
+        sleep 1
+        _stop_wait=$((_stop_wait + 1))
+      done
+    fi
+    "$TMUX_BIN" kill-session -t "$sname"
+    printf '已停止 tmux 会话: %s\n' "$sname"
+  else
+    printf 'tmux 会话本来未运行: %s\n' "$sname"
+  fi
+}
+
+resolve_effective_max_online_projects() {
+  local val="${MAX_ONLINE_PROJECTS:-}"
+  if [[ -z "$val" && -f "$FLEET_CONFIG" ]]; then
+    val="$("$JQ_BIN" -r '.max_online_projects // empty' "$FLEET_CONFIG" 2>/dev/null || true)"
+  fi
+  [[ -z "$val" ]] && val="$HARD_MAX_ONLINE_PROJECTS"
+  if ! [[ "$val" =~ ^[0-9]+$ ]] || (( val < 1 || val > HARD_MAX_ONLINE_PROJECTS )); then
+    printf '错误：max_online_projects=%q 无效（须为 1..%d，最多支持 %d 个项目同时在线）。\n' \
+      "$val" "$HARD_MAX_ONLINE_PROJECTS" "$HARD_MAX_ONLINE_PROJECTS" >&2
+    return 2
+  fi
+  printf '%s' "$val"
+}
+
+validate_fleet_config() {
+  local require_nonempty="${1:-1}"
+  if [[ ! -f "$FLEET_CONFIG" ]]; then
+    printf '错误：未找到 Fleet 配置文件 %s。\n' "$FLEET_CONFIG" >&2
+    printf '请参考 %s/fleet.example.json 创建配置，或显式指定单项目：%s <owner/repo>\n' \
+      "$SCRIPT_DIR" "$0" >&2
+    return 2
+  fi
+  if ! "$JQ_BIN" -e 'type == "object" and (.projects | type == "array")' "$FLEET_CONFIG" >/dev/null 2>&1; then
+    printf '错误：Fleet 配置文件 %s 格式无效（需要 JSON 对象且包含 projects 数组）。\n' "$FLEET_CONFIG" >&2
+    return 2
+  fi
+
+  FLEET_MAX_PROJECTS="$(resolve_effective_max_online_projects)" || return 2
+  FLEET_GLOBAL_MAX_AGENTS="${GLOBAL_MAX_AGENTS:-}"
+  if [[ -z "$FLEET_GLOBAL_MAX_AGENTS" ]]; then
+    FLEET_GLOBAL_MAX_AGENTS="$("$JQ_BIN" -r 'if has("global_max_agents") then (.global_max_agents | tostring) else "3" end' "$FLEET_CONFIG" 2>/dev/null || printf '3')"
+  fi
+  if ! [[ "$FLEET_GLOBAL_MAX_AGENTS" =~ ^[0-9]+$ ]]; then
+    printf '错误：global_max_agents=%q 无效（须为非负整数）。\n' "$FLEET_GLOBAL_MAX_AGENTS" >&2
+    return 2
+  fi
+
+  local -A seen_slugs=()
+  local enabled_count=0 item="" repo="" enabled="" slug=""
+  while IFS= read -r item; do
+    [[ -n "$item" ]] || continue
+    repo="$("$JQ_BIN" -r '.repo // ""' <<<"$item")"
+    enabled="$("$JQ_BIN" -r 'if has("enabled") then (.enabled | tostring) else "true" end' <<<"$item")"
+    if [[ -z "$repo" ]]; then
+      printf '错误：%s 中存在缺少 repo 字段的项目条目。\n' "$FLEET_CONFIG" >&2
+      return 2
+    fi
+    if [[ "$enabled" != "true" && "$enabled" != "false" ]]; then
+      printf '错误：%s 中项目 %s 的 enabled=%q 无效（须为 true 或 false）。\n' "$FLEET_CONFIG" "$repo" "$enabled" >&2
+      return 2
+    fi
+    slug="$(normalize_repo_slug "$repo")"
+    if [[ "$enabled" == "true" ]]; then
+      if [[ -n "${seen_slugs[$slug]:-}" ]]; then
+        printf '错误：%s 中重复启用了项目 %s（slug=%s）。\n' "$FLEET_CONFIG" "$repo" "$slug" >&2
+        return 2
+      fi
+      seen_slugs["$slug"]="$repo"
+      enabled_count=$((enabled_count + 1))
+    fi
+  done < <("$JQ_BIN" -c '.projects[]' "$FLEET_CONFIG")
+
+  if (( enabled_count > FLEET_MAX_PROJECTS )); then
+    printf '错误：%s 中启用了 %d 个项目，超过同时在线上限 %d。\n' \
+      "$FLEET_CONFIG" "$enabled_count" "$FLEET_MAX_PROJECTS" >&2
+    return 2
+  fi
+  if (( require_nonempty == 1 && enabled_count == 0 )); then
+    printf '错误：%s 中未启用任何项目（至少需要 1 个 enabled=true 项目）。\n' "$FLEET_CONFIG" >&2
+    return 2
+  fi
+  return 0
+}
+
+launch_fleet_project() {
+  local item_json="$1"
+  local repo=""
+  repo="$("$JQ_BIN" -r '.repo' <<<"$item_json")"
+  (
+    export GLOBAL_MAX_AGENTS="$FLEET_GLOBAL_MAX_AGENTS"
+    export MAX_ONLINE_PROJECTS="$FLEET_MAX_PROJECTS"
+    export FLEET_CONFIG
+
+    local conv_val=""
+    conv_val="$("$JQ_BIN" -r '.repo_dir // empty' <<<"$item_json")"
+    [[ -n "$conv_val" ]] && export REPO_DIR="$conv_val"
+    conv_val="$("$JQ_BIN" -r '.base_branch // empty' <<<"$item_json")"
+    [[ -n "$conv_val" ]] && export BASE_BRANCH="$conv_val"
+    conv_val="$("$JQ_BIN" -r '.resource_group // empty' <<<"$item_json")"
+    [[ -n "$conv_val" ]] && export E2E_RESOURCE_GROUP="$conv_val"
+
+    local k="" v=""
+    while IFS=$'\t' read -r k v; do
+      [[ -n "$k" ]] || continue
+      if [[ ! "$k" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+        printf '错误：项目 %s 的 env 键名 %q 无效。\n' "$repo" "$k" >&2
+        exit 2
+      fi
+      export "${k}=${v}"
+    done < <("$JQ_BIN" -r '(.env // {}) | to_entries[] | [.key, (.value | tostring)] | @tsv' <<<"$item_json")
+
+    exec /usr/bin/bash "$0" "$repo" start
+  )
+}
+
+fleet_task_queue_brief() {
+  local slug="$1"
+  local db_path="${GONGCAO_HOME}/state/${slug}/tasks.db"
+  [[ -f "$db_path" ]] || { printf '-'; return 0; }
+  local py_bin=""
+  py_bin="$(PATH="$SEARCH_PATH" type -P python3 2>/dev/null || true)"
+  [[ -n "$py_bin" ]] || { printf '-'; return 0; }
+  "$py_bin" -B - "$db_path" 2>/dev/null <<'PY' || printf '-'
+import sqlite3, sys
+try:
+    conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=1.0)
+    rows = conn.execute(
+        "SELECT state, COUNT(*) FROM tasks WHERE state NOT IN ('done','cancelled','backlog') GROUP BY state"
+    ).fetchall()
+    conn.close()
+    if not rows:
+        print("idle")
+    else:
+        print(" ".join(f"{s}={c}" for s, c in rows))
+except Exception:
+    print("-")
+PY
+}
+
+run_fleet_action() {
+  local faction="$1"
+  case "$faction" in
+    start)
+      validate_fleet_config 1 || exit 2
+      printf '=== Fleet 启动（配置：%s | 上限：%d 项目 | 全局 Agent 槽位：%d）===\n' \
+        "$FLEET_CONFIG" "$FLEET_MAX_PROJECTS" "$FLEET_GLOBAL_MAX_AGENTS"
+      local item="" enabled=""
+      while IFS= read -r item; do
+        [[ -n "$item" ]] || continue
+        enabled="$("$JQ_BIN" -r 'if has("enabled") then (.enabled | tostring) else "true" end' <<<"$item")"
+        [[ "$enabled" == "true" ]] || continue
+        launch_fleet_project "$item"
+      done < <("$JQ_BIN" -c '.projects[]' "$FLEET_CONFIG")
+      ;;
+
+    reload|reconcile)
+      validate_fleet_config 0 || exit 2
+      local -A desired_sessions=()
+      local item="" repo="" enabled="" slug="" sname=""
+      while IFS= read -r item; do
+        [[ -n "$item" ]] || continue
+        enabled="$("$JQ_BIN" -r 'if has("enabled") then (.enabled | tostring) else "true" end' <<<"$item")"
+        [[ "$enabled" == "true" ]] || continue
+        repo="$("$JQ_BIN" -r '.repo' <<<"$item")"
+        slug="$(normalize_repo_slug "$repo")"
+        desired_sessions["gongcao-${slug}"]="$repo"
+      done < <("$JQ_BIN" -c '.projects[]' "$FLEET_CONFIG")
+
+      printf '=== Fleet 对齐（配置：%s | 上限：%d 项目 | 全局 Agent 槽位：%d）===\n' \
+        "$FLEET_CONFIG" "$FLEET_MAX_PROJECTS" "$FLEET_GLOBAL_MAX_AGENTS"
+
+      # 1. 先停掉已禁用或从配置移除的在线项目（先释放在线配额，支持 3/3 直接替换）
+      while IFS= read -r sname; do
+        [[ -n "$sname" ]] || continue
+        if [[ -z "${desired_sessions[$sname]:-}" ]]; then
+          stop_session_by_name "$sname"
+        fi
+      done < <(list_running_gongcao_sessions)
+
+      # 2. 启动新增启用的项目；已在运行且仍启用的项目保持不动
+      while IFS= read -r item; do
+        [[ -n "$item" ]] || continue
+        enabled="$("$JQ_BIN" -r 'if has("enabled") then (.enabled | tostring) else "true" end' <<<"$item")"
+        [[ "$enabled" == "true" ]] || continue
+        repo="$("$JQ_BIN" -r '.repo' <<<"$item")"
+        slug="$(normalize_repo_slug "$repo")"
+        sname="gongcao-${slug}"
+        if "$TMUX_BIN" has-session -t "$sname" 2>/dev/null; then
+          printf '保持运行: %s (%s)\n' "$repo" "$sname"
+        else
+          launch_fleet_project "$item"
+        fi
+      done < <("$JQ_BIN" -c '.projects[]' "$FLEET_CONFIG")
+      ;;
+
+    stop)
+      local sname="" stopped=0
+      while IFS= read -r sname; do
+        [[ -n "$sname" ]] || continue
+        stop_session_by_name "$sname"
+        stopped=$((stopped + 1))
+      done < <(list_running_gongcao_sessions)
+      if (( stopped == 0 )); then
+        printf '当前没有运行中的 gongcao tmux 会话。\n'
+      fi
+      ;;
+
+    status)
+      local max_p="" max_a=""
+      max_p="$(resolve_effective_max_online_projects 2>/dev/null || printf '%s' "$HARD_MAX_ONLINE_PROJECTS")"
+      max_a="${GLOBAL_MAX_AGENTS:-}"
+      if [[ -z "$max_a" && -f "$FLEET_CONFIG" ]]; then
+        max_a="$("$JQ_BIN" -r 'if has("global_max_agents") then (.global_max_agents | tostring) else "3" end' "$FLEET_CONFIG" 2>/dev/null || printf '3')"
+      fi
+      [[ -z "$max_a" ]] && max_a=3
+
+      local -a running_list=()
+      local s=""
+      while IFS= read -r s; do
+        [[ -n "$s" ]] && running_list+=("$s")
+      done < <(list_running_gongcao_sessions)
+
+      printf '=== Gongcao Fleet 状态 ===\n'
+      printf '  配置文件 : %s%s\n' "$FLEET_CONFIG" "$([[ -f "$FLEET_CONFIG" ]] && printf '' || printf ' (未创建)')"
+      printf '  在线项目 : %d/%d\n' "${#running_list[@]}" "$max_p"
+      if declare -F global_agent_slots_summary >/dev/null 2>&1; then
+        printf '  Agent槽位: %s\n' "$(global_agent_slots_summary "$max_a")"
+      fi
+      if declare -F global_quota_status_summary >/dev/null 2>&1; then
+        local q_lines=""
+        q_lines="$(global_quota_status_summary | tr '\n' '; ' || true)"
+        q_lines="${q_lines%; }"
+        printf '  配额冷却 : %s\n' "${q_lines:-正常}"
+      fi
+      if declare -F auto_reload_resolve_tag >/dev/null 2>&1; then
+        local tag_pair=""
+        tag_pair="$(auto_reload_resolve_tag "${GONGCAO_SOURCE_DIR:-$SCRIPT_DIR}" "${AUTO_RELOAD_TAG:-v*}" 2>/dev/null || true)"
+        if [[ -n "$tag_pair" ]]; then
+          printf '  最新 tag : %s (%s) [pattern=%s]\n' "${tag_pair%%$'\t'*}" "${tag_pair#*$'\t'}" "${AUTO_RELOAD_TAG:-v*}"
+        fi
+      fi
+
+      local -A printed_sessions=()
+      if [[ -f "$FLEET_CONFIG" ]] && "$JQ_BIN" -e 'type == "object" and (.projects | type == "array")' "$FLEET_CONFIG" >/dev/null 2>&1; then
+        local item="" repo="" enabled="" slug="" sname="" st="" wcnt="" qbrief=""
+        while IFS= read -r item; do
+          [[ -n "$item" ]] || continue
+          repo="$("$JQ_BIN" -r '.repo // ""' <<<"$item")"
+          [[ -n "$repo" ]] || continue
+          enabled="$("$JQ_BIN" -r 'if has("enabled") then (.enabled | tostring) else "true" end' <<<"$item")"
+          slug="$(normalize_repo_slug "$repo")"
+          sname="gongcao-${slug}"
+          printed_sessions["$sname"]=1
+          if "$TMUX_BIN" has-session -t "$sname" 2>/dev/null; then
+            wcnt="$("$TMUX_BIN" list-windows -t "$sname" 2>/dev/null | wc -l | tr -d '[:space:]')"
+            st="RUNNING (${wcnt} win)"
+          else
+            st="STOPPED"
+          fi
+          qbrief="$(fleet_task_queue_brief "$slug")"
+          printf '  - %-28s %-15s enabled=%-5s queue=[%s]\n' "$repo" "$st" "$enabled" "$qbrief"
+        done < <("$JQ_BIN" -c '.projects[]' "$FLEET_CONFIG")
+      fi
+
+      if (( ${#running_list[@]} > 0 )); then
+        for s in "${running_list[@]}"; do
+          [[ -n "${printed_sessions[$s]:-}" ]] && continue
+          local ad_slug="${s#gongcao-}" ad_wcnt="" ad_q=""
+          ad_wcnt="$("$TMUX_BIN" list-windows -t "$s" 2>/dev/null | wc -l | tr -d '[:space:]')"
+          ad_q="$(fleet_task_queue_brief "$ad_slug")"
+          printf '  - %-28s %-15s (unmanaged)   queue=[%s]\n' "$s" "RUNNING (${ad_wcnt} win)" "$ad_q"
+        done
+      fi
+
+      if (( ${#running_list[@]} == 0 )) && [[ ! -f "$FLEET_CONFIG" ]]; then
+        printf '  (暂无配置与运行中的项目)\n'
+      fi
+      ;;
+  esac
+}
+
+ARG1="${1:-}"
+if [[ "$ARG1" == "-h" || "$ARG1" == "--help" ]]; then
+  usage
 fi
 
-GONGCAO_HOME="${GONGCAO_HOME:-${HOME}/.gongcao}"
+if [[ -z "$ARG1" && -z "${REPO:-}" ]]; then
+  run_fleet_action "start"
+  exit 0
+fi
+
+case "$ARG1" in
+  start|status|stop|reload|reconcile)
+    run_fleet_action "$ARG1"
+    exit 0
+    ;;
+esac
+
+REPO_ARG="${ARG1:-${REPO:-}}"
+ACTION="${2:-start}"
+
 DRY_RUN="${DRY_RUN:-0}"
 POLL_INTERVAL="${POLL_INTERVAL:-60}"
 BASE_BRANCH="${BASE_BRANCH:-}"
 
-REPO_SLUG="${REPO_ARG//\//__}"
-REPO_SLUG="${REPO_SLUG//[^a-zA-Z0-9._-]/_}"
+REPO_SLUG="$(normalize_repo_slug "$REPO_ARG")"
 SESSION_NAME="gongcao-${REPO_SLUG}"
 STATE_ROOT="${GONGCAO_HOME}/state/${REPO_SLUG}"
 ACTIVITY_LOG="${STATE_ROOT}/activity.log"
@@ -116,23 +454,7 @@ case "$ACTION" in
     ;;
 
   stop)
-    if "$TMUX_BIN" has-session -t "$SESSION_NAME" 2>/dev/null; then
-      # 停止前先向 e2e 面板发送 SIGINT，给宿主机资源租约清理留出宽限窗口
-      if "$TMUX_BIN" list-windows -t "$SESSION_NAME" -F '#{window_name}' 2>/dev/null | grep -qx 'e2e'; then
-        "$TMUX_BIN" send-keys -t "${SESSION_NAME}:e2e" C-c 2>/dev/null || true
-        _stop_wait=0
-        while (( _stop_wait < 15 )); do
-          _pane_dead="$("$TMUX_BIN" display-message -p -t "${SESSION_NAME}:e2e" '#{pane_dead}' 2>/dev/null || printf '1')"
-          [[ "$_pane_dead" == "1" ]] && break
-          sleep 1
-          _stop_wait=$((_stop_wait + 1))
-        done
-      fi
-      "$TMUX_BIN" kill-session -t "$SESSION_NAME"
-      printf '已停止 tmux 会话: %s\n' "$SESSION_NAME"
-    else
-      printf 'tmux 会话本来未运行: %s\n' "$SESSION_NAME"
-    fi
+    stop_session_by_name "$SESSION_NAME"
     ;;
 
   attach)
@@ -205,6 +527,18 @@ case "$ACTION" in
       exit 0
     fi
 
+    _max_online="$(resolve_effective_max_online_projects)" || exit 2
+    _running_others=()
+    _rs=""
+    while IFS= read -r _rs; do
+      [[ -n "$_rs" && "$_rs" != "$SESSION_NAME" ]] && _running_others+=("$_rs")
+    done < <(list_running_gongcao_sessions)
+    if (( ${#_running_others[@]} >= _max_online )); then
+      printf '错误：当前已有 %d 个在线项目会话，已达上限 %d（运行中：%s）。请先停止不需要的项目再启动 %s。\n' \
+        "${#_running_others[@]}" "$_max_online" "${_running_others[*]}" "$REPO_ARG" >&2
+      exit 2
+    fi
+
     if workflow_stage_enabled "dev" && [[ ! -d "${GONGCAO_HOME}/${dev_engine}" ]]; then
       printf '错误：请先运行 DEV_ENGINE=%s %q login 初始化 %s/%s。\n' \
         "$dev_engine" "${SCRIPT_DIR}/issue-loop.sh" "$GONGCAO_HOME" "$dev_engine" >&2
@@ -259,7 +593,7 @@ case "$ACTION" in
     [[ -n "$AUTO_RELOAD_SKIP_FAILED" ]] && env_prefix+=" AUTO_RELOAD_SKIP_FAILED=$(printf '%q' "$AUTO_RELOAD_SKIP_FAILED")"
     [[ -n "${AUTO_RELOAD_KEEP_RELEASES:-}" ]] && env_prefix+=" AUTO_RELOAD_KEEP_RELEASES=$(printf '%q' "$AUTO_RELOAD_KEEP_RELEASES")"
     [[ -n "$BASE_BRANCH" ]] && env_prefix+=" BASE_BRANCH=$(printf '%q' "$BASE_BRANCH")"
-    for name in REPO_DIR REPO_SLUG CODEX_REVIEW_HOME AGY_HOME AGY_REVIEW_HOME AGY_MODEL AGY_EFFORT AGY_DEV_MODEL AGY_REVIEW_MODEL AGY_E2E_MODEL AGY_FINAL_GATE_MODEL AGY_RELEASE_MODEL AGY_EVAL_MODEL AGY_FALLBACK_MODEL AUTO_EVALUATE_ON_MERGE AUTO_EVALUATE_MODE TODO_ALIAS_LABELS DEV_GATE_MODE DEV_GATE_CMD DEV_GATE_CLEANUP_CMD WORKTREE_SETUP_CMD DEV_EXTRA_ADD_DIRS REVIEW_EXTRA_ADD_DIRS DIFF_QA_GLOBS DIFF_TEST_GLOBS DIFF_DOCS_GLOBS ALLOW_SKIP_E2E MERGE_APPROVERS PROJECT_RULES_DIR TASK_BACKEND SYNC_INTERVAL TASK_PROMPT_CLI TASK_DB TASK_ARTIFACTS_DIR; do
+    for name in REPO_DIR REPO_SLUG GLOBAL_MAX_AGENTS GLOBAL_SLOT_POLL_SEC CODEX_REVIEW_HOME AGY_HOME AGY_REVIEW_HOME AGY_MODEL AGY_EFFORT AGY_DEV_MODEL AGY_REVIEW_MODEL AGY_E2E_MODEL AGY_FINAL_GATE_MODEL AGY_RELEASE_MODEL AGY_EVAL_MODEL AGY_FALLBACK_MODEL AUTO_EVALUATE_ON_MERGE AUTO_EVALUATE_MODE TODO_ALIAS_LABELS DEV_GATE_MODE DEV_GATE_CMD DEV_GATE_CLEANUP_CMD WORKTREE_SETUP_CMD DEV_EXTRA_ADD_DIRS REVIEW_EXTRA_ADD_DIRS DIFF_QA_GLOBS DIFF_TEST_GLOBS DIFF_DOCS_GLOBS ALLOW_SKIP_E2E MERGE_APPROVERS PROJECT_RULES_DIR TASK_BACKEND SYNC_INTERVAL TASK_PROMPT_CLI TASK_DB TASK_ARTIFACTS_DIR; do
       if [[ -n "${!name:-}" ]]; then
         env_prefix+=" ${name}=$(printf '%q' "${!name}")"
       fi
@@ -326,7 +660,7 @@ case "$ACTION" in
 
     if workflow_stage_enabled "e2e"; then
       e2e_env_prefix="$env_prefix E2E_ENGINE=$(printf '%q' "$e2e_engine")"
-      for name in E2E_ENV_FILE E2E_PREFLIGHT_CMD E2E_PREPARE_CMD E2E_CLEANUP_CMD E2E_ON_CRASH_CLEANUP_CMD E2E_TIMEOUT E2E_INLINE_IMAGE_PREVIEWS E2E_MAX_INLINE_IMAGES; do
+      for name in E2E_ENV_FILE E2E_PREFLIGHT_CMD E2E_PREPARE_CMD E2E_CLEANUP_CMD E2E_ON_CRASH_CLEANUP_CMD E2E_TIMEOUT E2E_INLINE_IMAGE_PREVIEWS E2E_MAX_INLINE_IMAGES E2E_RESOURCE_GROUP; do
         if [[ -n "${!name:-}" ]]; then
           e2e_env_prefix+=" ${name}=$(printf '%q' "${!name}")"
         fi

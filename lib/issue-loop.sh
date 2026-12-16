@@ -18,6 +18,15 @@ else
   auto_reload_init() { :; }
   auto_reload_check_and_exec() { :; }
 fi
+if [[ -f "$SCRIPT_DIR/lib/global-guard.sh" ]]; then
+  source "$SCRIPT_DIR/lib/global-guard.sh"
+else
+  global_quota_get_reset_epoch() { printf '0'; }
+  global_quota_record() { :; }
+  global_quota_clear() { :; }
+  global_run_with_agent_slot() { shift; "$@"; }
+  global_release_all_guards() { :; }
+fi
 GONGCAO_HOME="${GONGCAO_HOME:-${HOME}/.gongcao}"
 
 # 解析所需命令的绝对路径（一律全路径调用）
@@ -293,10 +302,11 @@ release_issue_lock() {
     issue_lock_fd=""
   fi
 }
-trap 'release_issue_lock' EXIT
+trap 'release_issue_lock; global_release_all_guards' EXIT
 
 release_dev_locks_for_reload() {
   release_issue_lock
+  global_release_all_guards
   if [[ -n "${dev_lock_fd:-}" ]]; then
     exec {dev_lock_fd}>&- 2>/dev/null || true
     dev_lock_fd=""
@@ -2189,31 +2199,30 @@ while true; do
     fi
   fi
 
-  # 若处于持久化全局 429 配额冷却期内，暂停认领任何 Issue，到期后自动恢复队列续接
-  if [[ -s "$QUOTA_COOLDOWN_FILE" ]]; then
-    IFS= read -r reset_epoch < "$QUOTA_COOLDOWN_FILE" || true
-    reset_epoch="${reset_epoch#"${reset_epoch%%[![:space:]]*}"}"
-    reset_epoch="${reset_epoch%"${reset_epoch##*[![:space:]]}"}"
+  # 若处于持久化全局 429 配额冷却期内（本地或同账号跨项目共享），暂停认领任何 Issue，到期后自动恢复队列续接
+  _had_quota_file=0
+  [[ -s "$QUOTA_COOLDOWN_FILE" ]] && _had_quota_file=1
+  reset_epoch="$(global_quota_get_reset_epoch "$DEV_ENGINE" "$profile_dir" "$QUOTA_COOLDOWN_FILE")"
+  if [[ "$reset_epoch" =~ ^[0-9]+$ ]] && (( reset_epoch > 0 )); then
     now_epoch="$("$DATE_BIN" '+%s')"
-    if [[ "$reset_epoch" =~ ^[0-9]+$ ]] && (( reset_epoch > now_epoch )); then
-      remain=$(( reset_epoch - now_epoch ))
-      reset_human="$("$DATE_BIN" -d "@${reset_epoch}" '+%F %T' 2>/dev/null || printf '%s' "$reset_epoch")"
-      if (( quota_wait_announced == 0 )); then
-        printf '[%s] 空闲等待中（全局配额冷却至 %s，剩余 %ss）：到期后将自动恢复认领与续接...\n' \
-          "$("$DATE_BIN" '+%F %T')" "$reset_human" "$remain"
-        quota_wait_announced=1
-      fi
-      idle_announced=0
-      chunk=$(( remain < POLL_INTERVAL ? remain : POLL_INTERVAL ))
-      (( chunk < 1 )) && chunk=1
-      "$SLEEP_BIN" "$chunk"
-      continue
-    else
-      : > "$QUOTA_COOLDOWN_FILE"
-      printf '[%s] 全局配额冷却已到期，恢复自动认领与续接队列...\n' "$("$DATE_BIN" '+%F %T')"
-      quota_wait_announced=0
-      idle_announced=0
+    remain=$(( reset_epoch - now_epoch ))
+    (( remain < 1 )) && remain=1
+    reset_human="$("$DATE_BIN" -d "@${reset_epoch}" '+%F %T' 2>/dev/null || printf '%s' "$reset_epoch")"
+    if (( quota_wait_announced == 0 )); then
+      printf '[%s] 空闲等待中（全局配额冷却至 %s，剩余 %ss）：到期后将自动恢复认领与续接...\n' \
+        "$("$DATE_BIN" '+%F %T')" "$reset_human" "$remain"
+      quota_wait_announced=1
     fi
+    idle_announced=0
+    chunk=$(( remain < POLL_INTERVAL ? remain : POLL_INTERVAL ))
+    (( chunk < 1 )) && chunk=1
+    "$SLEEP_BIN" "$chunk"
+    continue
+  elif (( _had_quota_file == 1 || quota_wait_announced == 1 )); then
+    global_quota_clear "$DEV_ENGINE" "$profile_dir" "$QUOTA_COOLDOWN_FILE"
+    printf '[%s] 全局配额冷却已到期，恢复自动认领与续接队列...\n' "$("$DATE_BIN" '+%F %T')"
+    quota_wait_announced=0
+    idle_announced=0
   fi
 
   # 在短临界区 claim.lock 内串行拉取队列并抢占单 Issue 锁（issue-<N>.lock），保证多 worker 并发不重抢同一单
@@ -2895,7 +2904,7 @@ EOF
     missing_evidence=""
     hard_breaches=""
     budget_review=""
-    if "$run_attempt" {dev_lock_fd}>&- {issue_lock_fd}>&- 2>"$attempt_stderr_file" | "$TEE_BIN" "$attempt_events_file" >> "$events_file"; then
+    if global_run_with_agent_slot "dev#${number}" "$run_attempt" {dev_lock_fd}>&- {issue_lock_fd}>&- 2>"$attempt_stderr_file" | "$TEE_BIN" "$attempt_events_file" >> "$events_file"; then
       if [[ "$DEV_ENGINE" == "codex" ]] && ! validate_codex_result "$attempt_result_file"; then
         printf 'Codex 返回的开发结果缺失或无效：%s\n' "$attempt_result_file" >> "$attempt_stderr_file"
         is_schema_error=1
@@ -3121,15 +3130,7 @@ EOF
         quota_reset_epoch=$(( now_epoch + wait_sec ))
         quota_reset_human="$("$DATE_BIN" -d "@${quota_reset_epoch}" '+%F %T' 2>/dev/null || printf '%s' "$quota_reset_epoch")"
         if [[ "$DRY_RUN" != "1" ]]; then
-          _prev_q_epoch=0
-          if [[ -s "$QUOTA_COOLDOWN_FILE" ]]; then
-            IFS= read -r _prev_q_raw < "$QUOTA_COOLDOWN_FILE" || true
-            [[ "$_prev_q_raw" =~ ^[0-9]+$ ]] && _prev_q_epoch="$_prev_q_raw"
-          fi
-          (( _prev_q_epoch > quota_reset_epoch )) && quota_reset_epoch="$_prev_q_epoch"
-          _q_tmp="${QUOTA_COOLDOWN_FILE}.tmp.$$"
-          printf '%s\n' "$quota_reset_epoch" > "$_q_tmp"
-          "$MV_BIN" -f "$_q_tmp" "$QUOTA_COOLDOWN_FILE"
+          global_quota_record "$DEV_ENGINE" "$profile_dir" "$quota_reset_epoch" "$QUOTA_COOLDOWN_FILE"
         fi
         printf '[%s] 警告：Issue #%s 触发配额限流（预计冷却 %ss -> 至 %s），已登记全局冷却并自动退回原队列等待到期续接。\n' \
           "$("$DATE_BIN" '+%F %T')" "$number" "$wait_sec" "$quota_reset_human" >&2

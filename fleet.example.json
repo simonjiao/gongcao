@@ -1,0 +1,21 @@
+{
+  "max_online_projects": 3,
+  "global_max_agents": 3,
+  "projects": [
+    {
+      "repo": "simonjiao/airdb",
+      "enabled": true
+    },
+    {
+      "repo": "simonjiao/image_roi_edit",
+      "enabled": true,
+      "env": {
+        "E2E_RESOURCE_GROUP": "gpu"
+      }
+    },
+    {
+      "repo": "simonjiao/gongcao",
+      "enabled": false
+    }
+  ]
+}
