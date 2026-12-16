@@ -1125,22 +1125,16 @@ extract_latest_owner_merge_decision() {
   "$JQ_BIN" -c \
     --arg sha "$expected_sha" \
     --arg parent "$resolved_parent_sha" \
-    --arg allowlist "$MERGE_APPROVERS" '
-    def is_authorized($allowed_users):
-      if ($allowed_users | length) > 0 then
-        ((.author // "" | ascii_downcase) as $a | ($allowed_users | index($a)) != null)
-      else
-        ((.author_association // "" | ascii_upcase) as $assoc | (["OWNER", "ADMIN", "MAINTAIN", "MEMBER", "COLLABORATOR"] | index($assoc)) != null)
-      end;
+    --arg allowlist "$MERGE_APPROVERS" "$(merge_approvers_jq_defs)"'
     def matches_sha($tok; $s; $p):
       ($tok | ascii_downcase) as $t
       | (($t | length) >= 7) and (($s | startswith($t)) or ($p != "" and ($p | startswith($t))));
     ($sha | ascii_downcase) as $s
     | ($parent | ascii_downcase) as $p
-    | ($allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | sub("^@"; "") | ascii_downcase) | map(select(length > 0))) as $allowed_users
+    | parse_merge_approvers($allowlist) as $allowed_users
     | [
         .[]
-        | select(is_authorized($allowed_users))
+        | select(is_authorized_merge_approver($allowed_users))
         | . as $c
         | ($c.body // "") as $b
         | [

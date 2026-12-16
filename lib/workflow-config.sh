@@ -336,3 +336,20 @@ run_worktree_setup_hook() {
   HEAD_SHA="$head_sha" \
     bash -lc "$WORKTREE_SETUP_CMD"
 }
+
+# 输出供 jq 复用的 MERGE_APPROVERS 白名单规范化与评论作者授权判定定义，
+# 供 sync-github.sh 与 final-gate-loop.sh 共用，确保 @user / user 判定一致。
+merge_approvers_jq_defs() {
+  cat <<'JQ'
+def normalize_merge_approver:
+  tostring | gsub("^\\s+|\\s+$"; "") | sub("^@+"; "") | ascii_downcase;
+def parse_merge_approvers($allowlist):
+  ($allowlist // "" | tostring | split(",") | map(normalize_merge_approver) | map(select(length > 0)));
+def is_authorized_merge_approver($allowed_users):
+  if ($allowed_users | length) > 0 then
+    ((.author // "" | normalize_merge_approver) as $a | ($allowed_users | index($a)) != null)
+  else
+    ((.author_association // "" | ascii_upcase) as $assoc | (["OWNER", "ADMIN", "MAINTAIN", "MEMBER", "COLLABORATOR"] | index($assoc)) != null)
+  end;
+JQ
+}

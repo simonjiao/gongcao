@@ -13,6 +13,7 @@ AUTO_RELOAD_ORIG_ARGS=("$@")
 SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_SOURCE[0]%/*}" || printf '.')" && pwd)"
 GH_STATE_BIN="${GH_STATE_BIN:-${SCRIPT_DIR}/gh-state.sh}"
 TASK_BIN="${TASK_BIN:-${SCRIPT_DIR}/task.sh}"
+source "$SCRIPT_DIR/lib/workflow-config.sh"
 if [[ -f "$SCRIPT_DIR/lib/auto-reload.sh" ]]; then
   source "$SCRIPT_DIR/lib/auto-reload.sh"
 else
@@ -106,16 +107,10 @@ ingest_github_comments() {
       dec_args+=(--auto-transition)
     fi
     run_task "${dec_args[@]}" >/dev/null || true
-  done < <("$JQ_BIN" -c --arg allowlist "$MERGE_APPROVERS" '
-    def is_authorized($allowed_users):
-      if ($allowed_users | length) > 0 then
-        ((.author // "" | ascii_downcase) as $a | ($allowed_users | index($a)) != null)
-      else
-        ((.author_association // "" | ascii_upcase) as $assoc | (["OWNER", "ADMIN", "MAINTAIN", "MEMBER", "COLLABORATOR"] | index($assoc)) != null)
-      end;
-    ($allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | ascii_downcase) | map(select(length > 0))) as $allowed_users
+  done < <("$JQ_BIN" -c --arg allowlist "$MERGE_APPROVERS" "$(merge_approvers_jq_defs)"'
+    parse_merge_approvers($allowlist) as $allowed_users
     | .[]
-    | select(is_authorized($allowed_users))
+    | select(is_authorized_merge_approver($allowed_users))
     | (.body // "") as $b
     | select(($b | test("<!--\\s*(agy-|codex-|gongcao-)")) | not)
     | ([($b | scan("(?i)(?:^|\\s)(?:/approve-merge|OWNER_GO)[\\s:]+([0-9a-f]{7,40})(?:\\b|$)") | {action:"approve", sha:.[0]}),
