@@ -64,15 +64,17 @@ chmod +x "$fixture/wf/gh-state.sh"
 cat > "$fixture/bin/agy" <<'EOF'
 #!/usr/bin/bash
 set -euo pipefail
-model=""; schema=""
+model=""; effort=""; schema=""
 while (( $# > 0 )); do
   case "$1" in
     --model) model="$2"; shift 2 ;;
+    --effort) effort="$2"; shift 2 ;;
     --json-schema) schema="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
 printf 'agy:%s\n' "$model" >> "$MOCK_DIR/calls"
+printf '%s:%s\n' "$model" "$effort" >> "$MOCK_DIR/agy-efforts"
 if [[ ",${MOCK_AGY_QUOTA_MODELS:-}," == *",${model},"* ]]; then
   printf 'Error: HTTP 429 resource_exhausted rate limit reached\n' >&2
   printf '{"event":"result","result":{"status":"ERROR","response":"quota exceeded"}}\n'
@@ -120,7 +122,7 @@ printf '{"type":"turn.completed"}\n'
 EOF
 chmod +x "$fixture/bin/codex"
 
-clear_quotas() { rm -rf "$fixture/home/quota"; : > "$fixture/calls"; }
+clear_quotas() { rm -rf "$fixture/home/quota"; : > "$fixture/calls"; : > "$fixture/agy-efforts"; }
 quota_ep() {
   GONGCAO_HOME="$fixture/home" bash -c 'source "$1/lib/global-guard.sh"; global_quota_get_reset_epoch "$2" "$3"' _ "$fixture/wf" "$1" "$2"
 }
@@ -154,22 +156,35 @@ assert_contains "$(cat "$st/reviews/pr-7/review-comment.md")" '| 评审模型 | 
 grep -Fq '"engine":"codex","model":"codex:gpt-6.3-astra (high)"' "$st/reviews/pr-7/review-comment.md" || fail "rev1 review_meta missing actual model"
 jq -e '.engine == "codex" and .model == "codex:gpt-6.3-astra (high)" and .reasoning_effort == "high"' "$st/reviews/pr-7/meta.json" >/dev/null || fail "rev1 meta.json mismatch"
 assert_contains "$(cat "$st/activity.log")" "[model=codex:gpt-6.3-astra (high)]" "rev1 activity.log model"
-jq -Rs -L "$fixture/wf/lib" 'include "eval-metrics"; split("\n") | map(select(length>0) | parse_activity_line) | .[0] | .stage == "codex-review" and .target_state == "agy:e2e-skipped" and (.duration_sec != null)' "$st/activity.log" >/dev/null || fail "rev1 activity.log broke eval-metrics.jq"
+jq -eRs -L "$fixture/wf/lib" 'include "eval-metrics"; split("\n") | map(select(length>0) | parse_activity_line) | .[0] | .stage == "codex-review" and .pr == 7 and .issue == 42 and .round == 1 and .outcome == "approve" and .target_state == "agy:e2e-skipped" and (.duration_sec != null)' "$st/activity.log" >/dev/null || fail "rev1 activity.log broke eval-metrics.jq"
 compgen -G "$st/reviews/pr-7/events-*.primary-quota.jsonl" >/dev/null || fail "rev1 missing primary-quota diagnostic"
 assert_eq "0" "$(quota_ep agy "$fixture/home/agy")" "rev1 agy must not enter cooldown"
 assert_eq "0" "$(quota_ep codex "$fixture/home/codex-review")" "rev1 codex must not enter cooldown"
 
-# 2. Review: agy 主模型 429 + codex 429 -> 二级降级 agy:gemini-4-neon-high 成功
+# 2. Review: 带非空 AGY_EFFORT=medium 时主模型 429 + codex 429 -> 二级降级 agy:gemini-4-neon-high（无 effort）不泄漏主 effort
 clear_quotas
 st="$fixture/st-rev2"
-MOCK_AGY_QUOTA_MODELS="claude-sonnet-5-5-high" MOCK_CODEX_QUOTA=1 STATE_ROOT="$st" REVIEW_ENGINE=agy bash "$fixture/wf/review-loop.sh" --once >/dev/null
+AGY_EFFORT=medium MOCK_AGY_QUOTA_MODELS="claude-sonnet-5-5-high" MOCK_CODEX_QUOTA=1 STATE_ROOT="$st" REVIEW_ENGINE=agy bash "$fixture/wf/review-loop.sh" --once >/dev/null
 assert_eq "agy:claude-sonnet-5-5-high,codex:gpt-6.3-astra:high,agy:gemini-4-neon-high" "$(calls_csv)" "rev2 call order"
+assert_eq "claude-sonnet-5-5-high:medium,gemini-4-neon-high:" "$(paste -sd, "$fixture/agy-efforts")" "rev2 fallback must not pass primary effort"
 assert_contains "$(cat "$st/reviews/pr-7/review-comment.md")" '| 评审模型 | `agy:gemini-4-neon-high` |' "rev2 comment model"
-jq -e '.engine == "agy" and .model == "agy:gemini-4-neon-high"' "$st/reviews/pr-7/meta.json" >/dev/null || fail "rev2 meta.json mismatch"
+grep -Fq '"engine":"agy","model":"agy:gemini-4-neon-high"' "$st/reviews/pr-7/review-comment.md" || fail "rev2 review_meta leaked effort"
+jq -e '.engine == "agy" and .model == "agy:gemini-4-neon-high" and .reasoning_effort == ""' "$st/reviews/pr-7/meta.json" >/dev/null || fail "rev2 meta.json mismatch"
+assert_contains "$(cat "$st/activity.log")" "[model=agy:gemini-4-neon-high]" "rev2 activity.log model"
 compgen -G "$st/reviews/pr-7/events-*.primary-quota.jsonl" >/dev/null || fail "rev2 missing primary-quota"
 compgen -G "$st/reviews/pr-7/events-*.fallback-1-quota.jsonl" >/dev/null || fail "rev2 missing fallback-1-quota"
 assert_eq "0" "$(quota_ep agy "$fixture/home/agy")" "rev2 no agy cooldown"
 assert_eq "0" "$(quota_ep codex "$fixture/home/codex-review")" "rev2 no codex cooldown"
+
+# 2b. Review: 省略模型名的降级项 codex::high 应回显 codex:(默认) (high)，不得混入主模型名
+clear_quotas
+st="$fixture/st-rev2b"
+REVIEW_FALLBACK_CHAIN="codex::high" MOCK_AGY_QUOTA_MODELS="claude-sonnet-5-5-high" STATE_ROOT="$st" REVIEW_ENGINE=agy bash "$fixture/wf/review-loop.sh" --once >/dev/null
+assert_eq "agy:claude-sonnet-5-5-high,codex::high" "$(calls_csv)" "rev2b call order"
+assert_contains "$(cat "$st/reviews/pr-7/review-comment.md")" '| 评审模型 | `codex:(默认) (high)` |' "rev2b omitted model label"
+grep -Fq '"engine":"codex","model":"codex:(默认) (high)"' "$st/reviews/pr-7/review-comment.md" || fail "rev2b review_meta leaked primary model"
+jq -e '.engine == "codex" and .model == "codex:(默认) (high)" and .reasoning_effort == "high"' "$st/reviews/pr-7/meta.json" >/dev/null || fail "rev2b meta.json mismatch"
+assert_contains "$(cat "$st/activity.log")" "[model=codex:(默认) (high)]" "rev2b activity.log model"
 
 # 3a. Review: CODEX_REVIEW_HOME 未初始化 -> 自动跳过 codex 直达 agy:gemini-4-neon-high
 clear_quotas
@@ -229,14 +244,25 @@ assert_contains "$(cat "$st/final-gate/pr-7/final-gate-comment.md")" "### Codex 
 assert_contains "$(cat "$st/final-gate/pr-7/final-gate-comment.md")" '| 终审模型 | `codex:gpt-6.3-astra (high)` |' "fg1 comment model"
 jq -e '.engine == "codex" and .model == "codex:gpt-6.3-astra (high)" and .reasoning_effort == "high"' "$st/final-gate/pr-7/meta.json" >/dev/null || fail "fg1 meta.json mismatch"
 assert_contains "$(cat "$st/activity.log")" "[model=codex:gpt-6.3-astra (high)]" "fg1 activity.log"
+jq -eRs -L "$fixture/wf/lib" 'include "eval-metrics"; split("\n") | map(select(length>0) | parse_activity_line) | .[0] | .stage == "codex-final-gate" and .pr == 7 and .issue == 42 and .round == 1 and .outcome == "merge" and .target_state == "agy:ready-to-merge" and (.duration_sec != null)' "$st/activity.log" >/dev/null || fail "fg1 activity.log broke eval-metrics.jq"
 assert_eq "0" "$(quota_ep agy "$fixture/home/agy")" "fg1 no cooldown"
 
 clear_quotas
 st="$fixture/st-fg2"
-MOCK_AGY_QUOTA_MODELS="claude-opus-5-5-high" MOCK_CODEX_QUOTA=1 STATE_ROOT="$st" FINAL_GATE_ENGINE=agy bash "$fixture/wf/final-gate-loop.sh" --once >/dev/null
+AGY_EFFORT=medium MOCK_AGY_QUOTA_MODELS="claude-opus-5-5-high" MOCK_CODEX_QUOTA=1 STATE_ROOT="$st" FINAL_GATE_ENGINE=agy bash "$fixture/wf/final-gate-loop.sh" --once >/dev/null
 assert_eq "agy:claude-opus-5-5-high,codex:gpt-6.3-astra:high,agy:gemini-4-neon-high" "$(calls_csv)" "fg2 call order"
+assert_eq "claude-opus-5-5-high:medium,gemini-4-neon-high:" "$(paste -sd, "$fixture/agy-efforts")" "fg2 fallback must not pass primary effort"
 assert_contains "$(cat "$st/final-gate/pr-7/final-gate-comment.md")" '| 终审模型 | `agy:gemini-4-neon-high` |' "fg2 comment model"
+jq -e '.engine == "agy" and .model == "agy:gemini-4-neon-high" and .reasoning_effort == ""' "$st/final-gate/pr-7/meta.json" >/dev/null || fail "fg2 meta.json mismatch"
+assert_contains "$(cat "$st/activity.log")" "[model=agy:gemini-4-neon-high]" "fg2 activity.log"
+jq -eRs -L "$fixture/wf/lib" 'include "eval-metrics"; split("\n") | map(select(length>0) | parse_activity_line) | .[0] | .stage == "codex-final-gate" and .pr == 7 and .issue == 42 and .round == 1 and .outcome == "merge" and .target_state == "agy:ready-to-merge" and (.duration_sec != null)' "$st/activity.log" >/dev/null || fail "fg2 activity.log broke eval-metrics.jq"
 assert_eq "0" "$(quota_ep codex "$fixture/home/codex-review")" "fg2 no cooldown"
+
+clear_quotas
+st="$fixture/st-fg2b"
+FINAL_GATE_FALLBACK_CHAIN="codex::high" MOCK_AGY_QUOTA_MODELS="claude-opus-5-5-high" STATE_ROOT="$st" FINAL_GATE_ENGINE=agy bash "$fixture/wf/final-gate-loop.sh" --once >/dev/null
+assert_contains "$(cat "$st/final-gate/pr-7/final-gate-comment.md")" '| 终审模型 | `codex:(默认) (high)` |' "fg2b omitted model label"
+jq -e '.engine == "codex" and .model == "codex:(默认) (high)" and .reasoning_effort == "high"' "$st/final-gate/pr-7/meta.json" >/dev/null || fail "fg2b meta.json mismatch"
 
 clear_quotas
 st="$fixture/st-fg3"; rc=0

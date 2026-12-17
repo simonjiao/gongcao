@@ -16,7 +16,7 @@ def parse_activity_line:
   | ($base.rest | cap_num("\\((?<n>[0-9]+)s\\)")) as $dur1
   | ($base.rest | cap_num(", (?<n>[0-9]+)s\\)")) as $dur2
   | ($base.rest | cap_str("-> (?<v>[^ (]+)")) as $outcome
-  | ($base.rest | cap_str("(?<v>agy:[a-z-]+)")) as $target_state
+  | ($base.rest | sub(" \\[model=[^\\]]+\\]$"; "") | cap_str("(?<v>agy:[a-z0-9-]+)")) as $target_state
   | {
       ts: $base.ts,
       date: ($base.ts | split(" ")[0]),

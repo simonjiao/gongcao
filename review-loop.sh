@@ -554,7 +554,7 @@ render_review_markdown() {
   local cycle_round="${11:-$round}"
   local round_history_file="${12:-}"
   local stalled_rounds="${13:-0}"
-  local eff_engine="${14:-$REVIEW_ENGINE}" eff_model="${15:-$ACTIVE_MODEL}" eff_engine_name="" eff_model_label=""
+  local eff_engine="${14:-$REVIEW_ENGINE}" eff_model="${15-$ACTIVE_MODEL}" eff_engine_name="" eff_model_label=""
   eff_engine_name="$(format_engine_display_name "$eff_engine")"; eff_model_label="$(format_engine_model_label "$eff_engine" "$eff_model" "$eff_effort")"
   local now_ts
   now_ts="$("$DATE_BIN" --iso-8601=seconds)"
@@ -1473,7 +1473,7 @@ EOF
   else
     codex_rc=$?
   fi
-  actual_engine="${LAST_EXEC_ENGINE:-$REVIEW_ENGINE}"; actual_model="${LAST_EXEC_MODEL:-$ACTIVE_MODEL}"; actual_effort="${LAST_EXEC_EFFORT:-$round_effort}"
+  actual_engine="${LAST_EXEC_ENGINE:-$REVIEW_ENGINE}"; actual_model="${LAST_EXEC_MODEL-$ACTIVE_MODEL}"; actual_effort="${LAST_EXEC_EFFORT-$round_effort}"
   actual_engine_name="$(format_engine_display_name "$actual_engine")"; actual_model_label="$(format_engine_model_label "$actual_engine" "$actual_model" "$actual_effort")"
   if (( review_exec_ok == 1 )); then
     if [[ -s "$verdict_file" ]] && validation_error="$("$JQ_BIN" -e -L "$SCRIPT_DIR" \

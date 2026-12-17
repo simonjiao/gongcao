@@ -901,7 +901,7 @@ render_final_gate_markdown() {
   local evidence_url="$7"
   local eff_method="$8"
   local cycle_round="${9:-$round}"
-  local eff_engine="${10:-$FINAL_GATE_ENGINE}" eff_model="${11:-$ACTIVE_MODEL}" eff_effort="${12-$ACTIVE_EFFORT}" eff_engine_name="" eff_model_label=""
+  local eff_engine="${10:-$FINAL_GATE_ENGINE}" eff_model="${11-$ACTIVE_MODEL}" eff_effort="${12-$ACTIVE_EFFORT}" eff_engine_name="" eff_model_label=""
   eff_engine_name="$(format_engine_display_name "$eff_engine")"; eff_model_label="$(format_engine_model_label "$eff_engine" "$eff_model" "$eff_effort")"
   local now_ts
   now_ts="$("$DATE_BIN" --iso-8601=seconds)"
@@ -2263,7 +2263,7 @@ EOF
   else
     codex_rc=$?
   fi
-  actual_engine="${LAST_EXEC_ENGINE:-$FINAL_GATE_ENGINE}"; actual_model="${LAST_EXEC_MODEL:-$ACTIVE_MODEL}"; actual_effort="${LAST_EXEC_EFFORT:-$ACTIVE_EFFORT}"
+  actual_engine="${LAST_EXEC_ENGINE:-$FINAL_GATE_ENGINE}"; actual_model="${LAST_EXEC_MODEL-$ACTIVE_MODEL}"; actual_effort="${LAST_EXEC_EFFORT-$ACTIVE_EFFORT}"
   actual_engine_name="$(format_engine_display_name "$actual_engine")"; actual_model_label="$(format_engine_model_label "$actual_engine" "$actual_model" "$actual_effort")"
   if (( final_exec_ok == 1 )); then
     if [[ -s "$decision_file" ]] && "$JQ_BIN" -e '.verdict == "merge" or .verdict == "require_e2e" or .verdict == "request_changes" or .verdict == "blocked"' "$decision_file" >/dev/null 2>&1; then
