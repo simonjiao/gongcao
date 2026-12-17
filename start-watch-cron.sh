@@ -208,7 +208,7 @@ if [[ -n "$EXCLUDED_ISSUES" ]]; then
   fi
 fi
 
-# 与 start-gongcao.sh 保持完全一致的路径推导规则
+# 与 gongcao.sh 保持完全一致的路径推导规则
 REPO_SLUG="${REPO_ARG//\//__}"
 REPO_SLUG="${REPO_SLUG//[^a-zA-Z0-9._-]/_}"
 SESSION_NAME="gongcao-${REPO_SLUG}"

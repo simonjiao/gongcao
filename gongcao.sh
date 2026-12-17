@@ -3,9 +3,9 @@ set -euo pipefail
 
 # 一键启动 / 管理 gongcao 全链路 tmux 流水线（纯 ~/.gongcao/fleet.json 配置驱动，最多 3 个项目同时在线）。
 # 用法:
-#   ./start-gongcao.sh [start|reload|reconcile|status|stop]   # 按 ~/.gongcao/fleet.json 管理全部项目
-#   ./start-gongcao.sh status <owner/repo>                    # 查看单个项目的会话与窗口明细
-#   ./start-gongcao.sh attach <owner/repo>                    # 接入指定项目的 tmux 看板
+#   ./gongcao.sh [start|reload|reconcile|status|stop]   # 按 ~/.gongcao/fleet.json 管理全部项目
+#   ./gongcao.sh status <owner/repo>                    # 查看单个项目的会话与窗口明细
+#   ./gongcao.sh attach <owner/repo>                    # 接入指定项目的 tmux 看板
 
 SCRIPT_DIR="$(cd -- "$([[ "${BASH_SOURCE[0]}" == */* ]] && printf '%s' "${BASH_SOURCE[0]%/*}" || printf '.')" && pwd)"
 source "${SCRIPT_DIR}/lib/workflow-config.sh"
@@ -42,22 +42,22 @@ HARD_MAX_ONLINE_PROJECTS=3
 usage() {
   cat <<'EOF'
 用法:
-  start-gongcao.sh [start|reload|reconcile|status|stop]   # 配置驱动模式（单 gongcao 统一池，最多 3 个项目同时在线）
-  start-gongcao.sh status [owner/repo]                    # 查看统一池状态或单个项目的在线与队列明细
-  start-gongcao.sh attach [owner/repo]                    # 接入统一 gongcao tmux 看板（只读/接入，不启停）
+  gongcao.sh [start|reload|reconcile|status|stop]   # 配置驱动模式（单 gongcao 统一池，最多 3 个项目同时在线）
+  gongcao.sh status [owner/repo]                    # 查看统一池状态或单个项目的在线与队列明细
+  gongcao.sh attach [owner/repo]                    # 接入统一 gongcao tmux 看板（只读/接入，不启停）
 
 说明:
   本机 ~/.gongcao/fleet.json 是项目启停的唯一真相源（模板见 fleet.example.json）。
   已移除外部单项目 start/stop；增删项目或切换 enabled 请编辑 ~/.gongcao/fleet.json 后执行 reload。
 
 示例:
-  ./start-gongcao.sh                              # 按 ~/.gongcao/fleet.json 启动所有已启用项目（等价 start）
-  ./start-gongcao.sh start                        # 启动 ~/.gongcao/fleet.json 中全部已启用项目
-  ./start-gongcao.sh reload                       # 修改 fleet.json 后对齐在线项目（先停禁用项，再启新增项）
-  ./start-gongcao.sh status                       # 查看全部在线项目、Agent 槽位占用与共享配额冷却状态
-  ./start-gongcao.sh status simonjiao/airdb       # 查看单个项目的会话与窗口状态
-  ./start-gongcao.sh attach simonjiao/airdb       # 进入指定项目的 tmux 面板查看
-  ./start-gongcao.sh stop                         # 优雅停止全部在线项目
+  ./gongcao.sh                              # 按 ~/.gongcao/fleet.json 启动所有已启用项目（等价 start）
+  ./gongcao.sh start                        # 启动 ~/.gongcao/fleet.json 中全部已启用项目
+  ./gongcao.sh reload                       # 修改 fleet.json 后对齐在线项目（先停禁用项，再启新增项）
+  ./gongcao.sh status                       # 查看全部在线项目、Agent 槽位占用与共享配额冷却状态
+  ./gongcao.sh status simonjiao/airdb       # 查看单个项目的会话与窗口状态
+  ./gongcao.sh attach simonjiao/airdb       # 进入指定项目的 tmux 面板查看
+  ./gongcao.sh stop                         # 优雅停止全部在线项目
 
 可选透传环境变量:
   GONGCAO_HOME       默认 ~/.gongcao
@@ -104,7 +104,7 @@ usage() {
   REVIEW_ENGINE=codex ./review-loop.sh login  # 评审/E2E/终审使用 Codex 时（~/.gongcao/codex-review）
 
 切换全链路执行器:
-  AGENT_ENGINE=codex ./start-gongcao.sh start     # 或在 fleet.json 对应项目的 env 中设置 AGENT_ENGINE
+  AGENT_ENGINE=codex ./gongcao.sh start     # 或在 fleet.json 对应项目的 env 中设置 AGENT_ENGINE
 EOF
 }
 
@@ -246,7 +246,7 @@ resolve_pool_runtime_dir() {
         RUNTIME_DIR="$_bd"; GONGCAO_ACTIVE_TAG="$_bt"; GONGCAO_ACTIVE_SHA="$_bs"
       else
         AUTO_RELOAD_SKIP_FAILED="${_bt}:${_bs}"
-        printf '[start-gongcao] 警告：最新 tag %s (%s) 校验失败或缺少 pool-worker.sh，回退工作区 %s。\n' "$_bt" "${_bs:0:10}" "$SCRIPT_DIR" >&2
+        printf '[gongcao] 警告：最新 tag %s (%s) 校验失败或缺少 pool-worker.sh，回退工作区 %s。\n' "$_bt" "${_bs:0:10}" "$SCRIPT_DIR" >&2
       fi
     fi
   fi

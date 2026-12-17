@@ -12,7 +12,7 @@ assert_contains() { [[ "$1" == *"$2"* ]] || fail "${3:-missing}: [$2] not in:\n$
 assert_not_contains() { [[ "$1" != *"$2"* ]] || fail "${3:-unexpected}: [$2] in:\n$1"; }
 
 # 0. 语法检查
-for f in "$repo_dir/pool-worker.sh" "$repo_dir/start-gongcao.sh" "$repo_dir/lib/global-guard.sh" "$repo_dir/hot-restart-pane.sh"; do
+for f in "$repo_dir/pool-worker.sh" "$repo_dir/gongcao.sh" "$repo_dir/lib/global-guard.sh" "$repo_dir/hot-restart-pane.sh"; do
   bash -n "$f" || fail "bash -n failed: $f"
 done
 
@@ -21,9 +21,9 @@ ws="$fixture/ws"
 ghome="$fixture/home"
 log_dir="$fixture/logs"
 mkdir -p "$ws/lib" "$ghome/agy" "$ghome/state" "$log_dir"
-cp "$repo_dir/pool-worker.sh" "$repo_dir/start-gongcao.sh" "$ws/"
+cp "$repo_dir/pool-worker.sh" "$repo_dir/gongcao.sh" "$ws/"
 cp "$repo_dir/lib/workflow-config.sh" "$repo_dir/lib/global-guard.sh" "$repo_dir/lib/auto-reload.sh" "$ws/lib/"
-chmod +x "$ws/pool-worker.sh" "$ws/start-gongcao.sh"
+chmod +x "$ws/pool-worker.sh" "$ws/gongcao.sh"
 
 write_mock_loop() {
   local name="$1"
@@ -363,7 +363,7 @@ chmod +x "$fixture/tbin/tmux"
 run_start() {
   MOCK_TMUX_STATE="$tmux_state" MOCK_TMUX_LOG="$fixture/tmux.log" PATH="$fixture/tbin:$PATH" \
     GONGCAO_HOME="$ghome" FLEET_CONFIG="$ghome/fleet.json" AUTO_RELOAD_ENABLED=0 \
-    bash "$ws/start-gongcao.sh" "$@"
+    bash "$ws/gongcao.sh" "$@"
 }
 
 : > "$fixture/tmux.log"

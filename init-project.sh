@@ -214,5 +214,5 @@ cat <<EOF
   1. 按需调整 ${TARGET_DIR}/workflow.env 与 hooks/ 脚本
   2. （可选）在本机私有目录 ~/.gongcao/projects/${REPO_SLUG}/workflow.env 放置本机路径或私有参数
   3. 将 ${REPO_ARG} 加入 ~/.gongcao/fleet.json（可参考 fleet.example.json）并对齐启动：
-       ./start-gongcao.sh reload
+       ./gongcao.sh reload
 EOF

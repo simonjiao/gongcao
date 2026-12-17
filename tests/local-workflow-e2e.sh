@@ -495,7 +495,7 @@ gh_fg_fu_rec="$(grep -F "Follow-up for pr-${t_gh_id}" "$fixture/hyb-mock/remote-
 assert_eq "" "$(printf '%s\n' "$gh_fg_fu_rec" | cut -f2)" "hybrid github parent follow-up must NOT carry agy:todo label"
 assert_eq "https://github.com/acme/hybrid-demo/issues/199" "$(jq -r '.follow_up_issues[0].url // ""' "$HYB_STATE/final-gate/pr-${t_gh_id}/meta.json")" "github parent final-gate meta should record remote follow-up url"
 
-# 验证 start-gongcao.sh 在默认 TASK_BACKEND=hybrid 下于 gongcao:monitor 挂载 pool-worker.sh maintenance
+# 验证 gongcao.sh 在默认 TASK_BACKEND=hybrid 下于 gongcao:monitor 挂载 pool-worker.sh maintenance
 mkdir -p "$fixture/hyb-tmux-bin" "$fixture/hyb-home/agy"
 cat > "$fixture/hyb-tmux-bin/tmux" <<'EOF'
 #!/usr/bin/bash
@@ -520,7 +520,7 @@ env -u TASK_BACKEND \
   PATH="$fixture/hyb-tmux-bin:$PATH" GONGCAO_HOME="$fixture/hyb-home" \
   FLEET_CONFIG="$fixture/hyb-fleet.json" AUTO_RELOAD_ENABLED=0 \
   WORKFLOW_PRESET="standard" \
-  bash "$repo_dir/start-gongcao.sh" start >"$fixture/hyb-start.out"
+  bash "$repo_dir/gongcao.sh" start >"$fixture/hyb-start.out"
 assert_contains "$(cat "$fixture/hyb-start.out")" "backend=hybrid" "default TASK_BACKEND must be hybrid without explicit env"
 assert_contains "$(cat "$fixture/hyb-tmux.log")" "split-window -v -t gongcao:monitor" "default hybrid mode splits gongcao:monitor for maintenance worker"
 assert_contains "$(cat "$fixture/hyb-tmux.log")" "pool-worker.sh maintenance" "default hybrid mode mounts pool-worker.sh maintenance on gongcao:monitor"

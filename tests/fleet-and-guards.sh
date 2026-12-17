@@ -37,13 +37,14 @@ assert_not_contains() {
 # ==============================================================================
 for f in \
   "$repo_dir/lib/global-guard.sh" \
-  "$repo_dir/start-gongcao.sh" \
+  "$repo_dir/gongcao.sh" \
   "$repo_dir/lib/issue-loop.sh" \
   "$repo_dir/review-loop.sh" \
   "$repo_dir/e2e-loop.sh" \
   "$repo_dir/final-gate-loop.sh"; do
   bash -n "$f" || fail "bash -n failed for $f"
 done
+[[ -x "$repo_dir/gongcao.sh" ]] || fail "gongcao.sh must be executable"
 jq -e 'type == "object" and (.projects | type == "array") and .max_online_projects == 3 and .global_max_agents == 3' \
   "$repo_dir/fleet.example.json" >/dev/null || fail "fleet.example.json invalid"
 
@@ -283,7 +284,7 @@ run_start() {
     GONGCAO_HOME="$fleet_home" \
     AUTO_RELOAD_ENABLED=0 \
     WORKFLOW_PRESET="standard" \
-    bash "$repo_dir/start-gongcao.sh" "$@"
+    bash "$repo_dir/gongcao.sh" "$@"
 }
 
 # 4a. 缺少 fleet.json 时无参启动必须报错提示，且不再引导单项目绕过
@@ -399,9 +400,12 @@ fi
 assert_contains "$(cat "$fixture/st-off.out")" "enabled=false" "single project status disabled"
 
 help_out="$(run_start --help)"
+assert_contains "$help_out" "gongcao.sh [start|reload|reconcile|status|stop]" "help documents gongcao.sh"
+assert_contains "$help_out" "./gongcao.sh start" "help examples use ./gongcao.sh"
 assert_contains "$help_out" "attach [owner/repo]" "help documents attach [owner/repo]"
 assert_contains "$help_out" "status [owner/repo]" "help documents status [owner/repo]"
 assert_contains "$help_out" "fleet.json" "help documents fleet.json"
+assert_not_contains "$help_out" "start-""gongcao" "help must not mention legacy entry name"
 assert_not_contains "$help_out" "<owner/repo> [start|attach|status|stop]" "help removes legacy single-project syntax"
 
 # 4f. 无参 status 汇总展示
