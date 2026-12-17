@@ -214,6 +214,19 @@ gh_state() {
   "$GH_STATE_BIN" "$@"
 }
 
+GH_REMOTE_BIN="${GH_REMOTE_BIN:-${SCRIPT_DIR}/gh-state.sh}"
+
+gh_state_remote() {
+  GONGCAO_HOME="$GONGCAO_HOME" \
+  REPOS_ROOT="$REPOS_ROOT" \
+  REPO_DIR="$REPO_ROOT" \
+  REPO="$REPO" \
+  LABEL_PREFIX="$LABEL_PREFIX" \
+  TODO_ALIAS_LABELS="$TODO_ALIAS_LABELS" \
+  DRY_RUN="$DRY_RUN" \
+  "$GH_REMOTE_BIN" "$@"
+}
+
 printf '[%s] 启动 final-gate-loop (engine=%s)\n' "$("$DATE_BIN" '+%F %T')" "$FINAL_GATE_ENGINE"
 if [[ "$FINAL_GATE_ENGINE" == "agy" ]]; then
   printf '  agy 命令   : %s (model=%s, effort=%s, sandbox=1, timeout=%s)\n' \
@@ -887,12 +900,13 @@ requeue_for_conflict() {
   local title="$5"
   local detail_md="$6"
   local tag="$7"
+  local display_pr_num="${8:-$pr_num}"
 
   local conflict_md
   conflict_md="$("$CAT_BIN" <<EOF
 ### ${title}
 
-- PR #${pr_num}（\`${head_branch}\` -> \`${base_branch}\`）与目标主干存在合并冲突，无法直接合入。
+- PR #${display_pr_num}（\`${head_branch}\` -> \`${base_branch}\`）与目标主干存在合并冲突，无法直接合入。
 ${detail_md}
 - 已将状态退回 \`${LABEL_PREFIX}changes-requested\`，开发循环将自动合入最新 \`${base_branch}\` 解决冲突，并重新走评审与 E2E 验收。
 EOF
@@ -1250,11 +1264,13 @@ poll_ready_to_merge_owner_decisions() {
     return 0
   fi
 
-  local row="" pnum="" psha="" pbody="" pbranch="" issue_num="" fdir="" parent_sha=""
+  local row="" pnum="" disp_pnum="" disp_inum="" psha="" pbody="" pbranch="" issue_num="" fdir="" parent_sha=""
   local comments_json="" decision_json="" action="" author="" body="" created_at=""
   while IFS= read -r row; do
     [[ -n "$row" ]] || continue
     pnum="$("$JQ_BIN" -r '.number' <<<"$row")"
+    disp_pnum="$("$JQ_BIN" -r '.external_pr_number // .number' <<<"$row")"
+    disp_inum="$("$JQ_BIN" -r '.external_issue_number // ""' <<<"$row")"
     psha="$("$JQ_BIN" -r '.headRefOid // empty' <<<"$row")"
     pbody="$("$JQ_BIN" -r '.body // ""' <<<"$row")"
     pbranch="$("$JQ_BIN" -r '.headRefName // ""' <<<"$row")"
@@ -1331,7 +1347,7 @@ poll_ready_to_merge_owner_decisions() {
 - 反馈内容：
 > ${body//$'\n'/$'\n'> }
 
-系统已自动将 PR #${pnum}${issue_num:+ 与关联 Issue #${issue_num}} 切回 \`${LABEL_PREFIX}changes-requested\`，Dev 将携带上述反馈继续返工。
+系统已自动将 PR #${disp_pnum}${issue_num:+ 与关联 Issue #${disp_inum:-$issue_num}} 切回 \`${LABEL_PREFIX}changes-requested\`，Dev 将携带上述反馈继续返工。
 EOF
 )"
       local requeue_issue_json="false"
@@ -1447,6 +1463,7 @@ evaluate_queue_next_issue() {
   local release_issue_num="$3"
   local created_followups_json="$4"
   local still_open_nums_json="$5"
+  local use_remote="${6:-0}"
 
   if [[ ! "$cand_num" =~ ^[1-9][0-9]*$ ]]; then
     "$JQ_BIN" -cn --arg raw "$cand_num" \
@@ -1471,7 +1488,9 @@ evaluate_queue_next_issue() {
   fi
 
   local live_issue_json=""
-  if ! live_issue_json="$(gh_state get-issue "$cand_num" 2>/dev/null)" \
+  local get_issue_cmd="gh_state"
+  [[ "$use_remote" == "1" ]] && get_issue_cmd="gh_state_remote"
+  if ! live_issue_json="$("$get_issue_cmd" get-issue "$cand_num" 2>/dev/null)" \
     || ! "$JQ_BIN" -e 'type == "object"' >/dev/null 2>&1 <<<"$live_issue_json"; then
     "$JQ_BIN" -cn --argjson n "$cand_num" \
       '{allowed:false, number:$n, title:"", url:"", reason:"无法读取目标 Issue 实时状态"}'
@@ -1576,7 +1595,9 @@ publish_acceptance_defect() (
   title="$("$JQ_BIN" -r '.title' <<<"$live")" || return 1
   fingerprint="$("$SHA256SUM_BIN" < "$file")" || return 1
   key="<!-- gongcao-acceptance-defect:$parent:${fingerprint:0:32} -->"
-  "$JQ_BIN" -r --arg parent "$parent" '
+  local disp_parent=""
+  disp_parent="$("$JQ_BIN" -r '.external_issue_number // .number' <<<"$live")"
+  "$JQ_BIN" -r --arg parent "$disp_parent" '
     "来源验收单 #" + $parent + "，候选 `" + .plan.sha + "`。\n\n" +
     (.report.failure_details | map("实际：" + .observed + "\n预期：" + .expected + "\n复现：" + .reproduction + "\n关闭条件：" + .closure_criteria) | join("\n\n")) +
     "\n\n归档证据：" + .evidence + "\n\n修复预算由 Dev 首轮估算。\n生产代码：0 行\n内部测试：0 行\n长期 QA 预算：0 行"' "$file" > "$dir/defect-issue.md" || return 1
@@ -1734,6 +1755,16 @@ while true; do
   task_start_sec=$SECONDS
 
   pr_num="$("$JQ_BIN" -r '.number' <<<"$next_pr_json")"
+  display_pr_num="$("$JQ_BIN" -r '.external_pr_number // .number' <<<"$next_pr_json")"
+  display_issue_num="$("$JQ_BIN" -r '.external_issue_number // ""' <<<"$next_pr_json")"
+  pr_uses_remote_github=0
+  if [[ "${TASK_BACKEND:-github}" == "hybrid" ]]; then
+    _pr_dmode="$("$JQ_BIN" -r '.delivery_mode // ""' <<<"$next_pr_json")"
+    _pr_src="$("$JQ_BIN" -r '.source // ""' <<<"$next_pr_json")"
+    if [[ "$_pr_dmode" == "github-pr" || "$_pr_src" == "github" ]]; then
+      pr_uses_remote_github=1
+    fi
+  fi
   pr_title="$("$JQ_BIN" -r '.title' <<<"$next_pr_json")"
   pr_body="$("$JQ_BIN" -r '.body // ""' <<<"$next_pr_json")"
   pr_url="$("$JQ_BIN" -r '.url' <<<"$next_pr_json")"
@@ -1891,7 +1922,7 @@ while true; do
       block_md="$("$CAT_BIN" <<EOF
 ### ${ENGINE_NAME} 终审门禁冲突分诊拦截：需人工处理
 
-- PR #${pr_num}（\`${head_branch}\` -> \`${base_branch}\`）存在合并冲突，终审分诊判定需人工介入：${t_reason}
+- PR #${display_pr_num}（\`${head_branch}\` -> \`${base_branch}\`）存在合并冲突，终审分诊判定需人工介入：${t_reason}
 \`\`\`text
 ${t_cfiles:-$mt_conflict_files}
 \`\`\`
@@ -1912,7 +1943,8 @@ EOF
       requeue_for_conflict "$pr_num" "$issue_num" "$head_branch" "$base_branch" \
         "${ENGINE_NAME} 终审门禁冲突分诊：实质性冲突退回开发" \
         "$conflict_detail_md" \
-        "substantive-conflict-requeued"
+        "substantive-conflict-requeued" \
+        "$display_pr_num"
       loop_finish_or_sleep 5 0
       continue
     fi
@@ -2095,8 +2127,12 @@ EOF
       issue_labels="$("$JQ_BIN" -r '([.labels[]?.name] | join(", ")) // "(none)"' <<<"$issue_json")"
       issue_labels_json="$("$JQ_BIN" -c '[.labels[]?.name // empty]' <<<"$issue_json")"
       issue_url="$("$JQ_BIN" -r '.url // ""' <<<"$issue_json")"
+      if [[ -z "$display_issue_num" ]]; then
+        display_issue_num="$("$JQ_BIN" -r '.external_issue_number // ""' <<<"$issue_json")"
+      fi
+      [[ -n "$display_issue_num" ]] || display_issue_num="$issue_num"
       issue_section="$("$CAT_BIN" <<EOF
-- Issue: #${issue_num} (${issue_url})
+- Issue: #${display_issue_num} (${issue_url})
 - 标题: ${issue_title}
 - 标签: ${issue_labels}
 
@@ -2106,6 +2142,7 @@ EOF
 )"
     fi
   fi
+  [[ -n "$display_issue_num" ]] || display_issue_num="$issue_num"
 
   pr_diff_raw="$(gh_state get-pr-diff "$pr_num" 2>/dev/null || true)"
   pr_diff_snippet="${pr_diff_raw:0:MAX_DIFF_BYTES}"
@@ -2120,10 +2157,17 @@ EOF
 
   open_issues_json="[]"
   open_issues_md="- (未获取到现有 Open Issues)"
-  if _oi_json="$(gh_state list-issues open "" "$OPEN_ISSUES_CONTEXT_LIMIT" 2>/dev/null)" \
+  if (( pr_uses_remote_github == 1 )); then
+    if [[ -n "$REPO" ]] \
+      && _oi_json="$(gh_state_remote list-issues open "" "$OPEN_ISSUES_CONTEXT_LIMIT" 2>/dev/null)" \
+      && "$JQ_BIN" -e 'type == "array"' >/dev/null 2>&1 <<<"$_oi_json"; then
+      open_issues_json="$_oi_json"
+      open_issues_md="$(render_open_issues_context "$open_issues_json" "$display_issue_num" "$display_pr_num")"
+    fi
+  elif _oi_json="$(gh_state list-issues open "" "$OPEN_ISSUES_CONTEXT_LIMIT" 2>/dev/null)" \
     && "$JQ_BIN" -e 'type == "array"' >/dev/null 2>&1 <<<"$_oi_json"; then
     open_issues_json="$_oi_json"
-    open_issues_md="$(render_open_issues_context "$open_issues_json" "$issue_num" "$pr_num")"
+    open_issues_md="$(render_open_issues_context "$open_issues_json" "$display_issue_num" "$display_pr_num")"
   fi
 
   if [[ "$pr_is_e2e_skipped" != "1" ]]; then
@@ -2153,7 +2197,7 @@ EOF
 你是本流水线的**终审合入门禁官（Final Gate / Release Reviewer）**。本 PR 通过 \`${e2e_entry_mode_desc}\` 进入终审，请你从发布合入角度，对 **原始 Issue、最终代码、远端 QA 证据/免测依据、CI 状态与 PR 信息** 做最后一次全面对账，决定是否满足合入要求，并生成最终规范化的 PR 标题、PR 正文与 Issue 收口说明。
 
 ## PR 基本信息
-- PR: #${pr_num} (${pr_url})
+- PR: #${display_pr_num} (${pr_url})
 - 当前标题: ${pr_title}
 - 分支: \`${head_branch}\` -> \`${base_branch}\`
 - 最终 Commit SHA: \`${head_sha}\`
@@ -2260,7 +2304,7 @@ ${pr_diff_snippet:-"(空 diff)"}
    - 最多输出 ${MAX_FOLLOWUP_ISSUES} 条；每条需提供简短英文唯一标识 \`slug\`（如 \`pg-zero-column-snapshot\`）、清晰中文 \`title\`、\`priority\`（\`P1\` / \`P2\` / \`P3\`）、简明 \`reason\` 与完整可执行的 Markdown \`body\`（含问题证据、建议改动范围、验收标准，以及按标准格式逐项写明的整单新增行数预算：「生产代码：X–Y 行」「内部测试：X–Y 行」「长期 QA 预算：X–Y 行」，避免后续入队时被 Dev 预算前置校验拦截）；无必要建单时必须输出 \`[]\`。
 5.2 **合并后评估需添加 \`${LABEL_PREFIX}todo\` 入队的既有 Open Issue（\`queue_next_issues\`）**：
    - 仅当 \`verdict == "merge"\` 时评估（其他结论固定输出 \`[]\`）；宿主机仅在实际合并成功后执行硬门禁校验并打标。
-   - **应推荐入队**：结合上方 Open Issues 列表（标签与正文摘要），找出明确依赖当前合入 Issue（\`#${issue_num:-无}\`）/ PR（\`#${pr_num}\`）且在本次合入后全部前置依赖均已满足的下游 Open Issue，或同系列/阶段中紧邻下一顺位且已具备明确验收标准的既有 Open Issue。
+   - **应推荐入队**：结合上方 Open Issues 列表（标签与正文摘要），找出明确依赖当前合入 Issue（\`#${display_issue_num:-无}\`）/ PR（\`#${display_pr_num}\`）且在本次合入后全部前置依赖均已满足的下游 Open Issue，或同系列/阶段中紧邻下一顺位且已具备明确验收标准的既有 Open Issue。
    - **严禁推荐入队**：
      - 仍依赖其他未关闭 Open Issue 的单；
      - 已带有任何 \`${LABEL_PREFIX}*\` 状态标签、入队别名标签（\`${TODO_ALIAS_LABELS}\`）或人工/阻塞类标签（如 \`hold\`、\`blocked\`、\`needs-human\`、\`wontfix\`）的单；
@@ -2588,8 +2632,8 @@ EOF
 
       "$CAT_BIN" > "$fu_body_file" <<EOF
 ### 来源与追踪上下文
-- 来源 PR: #${pr_num} (${pr_url})
-- 关联原 Issue: #${issue_num:-无}
+- 来源 PR: #${display_pr_num} (${pr_url})
+- 关联原 Issue: #${display_issue_num:-无}
 - 合并提交: \`${head_sha:0:10}\`
 - 优先级: \`${fu_priority}\`
 
@@ -2628,8 +2672,14 @@ EOF
   if [[ "$AUTO_QUEUE_NEXT_ISSUES" == "1" ]] && (( merged_ok == 1 )); then
     max_qn=0
     [[ "$MAX_QUEUED_NEXT_ISSUES" =~ ^[0-9]+$ ]] && max_qn="$MAX_QUEUED_NEXT_ISSUES"
+    qn_cur_issue="${issue_num:-}"
+    qn_state_cmd="gh_state"
+    if (( pr_uses_remote_github == 1 )); then
+      qn_cur_issue="${display_issue_num:-}"
+      qn_state_cmd="gh_state_remote"
+    fi
     still_open_nums_json="$("$JQ_BIN" -c \
-      --arg cur_issue "${issue_num:-}" \
+      --arg cur_issue "${qn_cur_issue:-}" \
       --arg rel_issue "${release_issue:-}" '
       [
         .[]?.number | tonumber? | select(. != null)
@@ -2661,7 +2711,7 @@ EOF
         continue
       fi
 
-      qn_eval_json="$(evaluate_queue_next_issue "$qn_num" "$issue_num" "$release_issue" "$created_followups_json" "$still_open_nums_json")"
+      qn_eval_json="$(evaluate_queue_next_issue "$qn_num" "$qn_cur_issue" "$release_issue" "$created_followups_json" "$still_open_nums_json" "$pr_uses_remote_github")"
       qn_allowed="$("$JQ_BIN" -r '.allowed' <<<"$qn_eval_json")"
       qn_title="$("$JQ_BIN" -r '.title // ""' <<<"$qn_eval_json")"
       qn_url="$("$JQ_BIN" -r '.url // ""' <<<"$qn_eval_json")"
@@ -2683,14 +2733,14 @@ EOF
       qn_comment_md="$("$CAT_BIN" <<EOF
 ### Final Gate 自动入队说明
 
-- 前置 PR #${pr_num}（关联 Issue #${issue_num:-无}，Commit \`${head_sha:0:10}\`）已合入。
+- 前置 PR #${display_pr_num}（关联 Issue #${display_issue_num:-无}，Commit \`${head_sha:0:10}\`）已合入。
 - 经终审门禁研判与宿主机校验，本 Issue 已具备进入开发队列条件，已添加 \`${LABEL_PREFIX}todo\` 标签。
 - 入队依据：${qn_reason:-"前置依赖已合入"}
 EOF
 )"
       # 先写说明评论再打入队标签，避免 dev loop 抢在评论落盘前认领任务
-      printf '%s\n' "$qn_comment_md" | gh_state comment issue "$qn_num" - "$AUTO_QUEUE_COMMENT_MARKER" || true
-      if gh_state set-state issue "$qn_num" todo; then
+      printf '%s\n' "$qn_comment_md" | "$qn_state_cmd" comment issue "$qn_num" - "$AUTO_QUEUE_COMMENT_MARKER" || true
+      if "$qn_state_cmd" set-state issue "$qn_num" todo; then
         qn_queued_count=$((qn_queued_count + 1))
         qn_status="queued"
         [[ "$DRY_RUN" == "1" ]] && qn_status="dry-run"
@@ -2726,7 +2776,7 @@ EOF
     fi
   fi
 
-  final_md="$(render_final_gate_markdown "$decision_file" "$pr_num" "$issue_num" "$head_sha" "$current_round" "$final_action" "$ev_web_url" "$effective_merge_method" "$cycle_round")${extra_notice}"
+  final_md="$(render_final_gate_markdown "$decision_file" "$display_pr_num" "$display_issue_num" "$head_sha" "$current_round" "$final_action" "$ev_web_url" "$effective_merge_method" "$cycle_round")${extra_notice}"
   printf '%s\n' "$final_md" > "$comment_file"
 
   # 写回 PR 终审评论与状态

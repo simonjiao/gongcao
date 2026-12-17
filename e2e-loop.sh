@@ -1086,7 +1086,7 @@ build_inline_image_previews_md() {
 publish_e2e_handoff() {
   local pending_file="$1"
   local e2e_dir="${pending_file%/*}"
-  local pr_num issue_num head_sha verification_key verdict final_state run_ts round cycle_round
+  local pr_num issue_num display_pr_num display_issue_num head_sha verification_key verdict final_state run_ts round cycle_round
   local result_file comment_file artifacts_dir archived_list_file checks_hash pr_url handoff_token extra_notice
   local raw_failure_stage reproducible_in_dev_sandbox host_route_override new_consecutive_failures
   local route_category cleanup_ok elapsed attempt_id end_ts iso_now
@@ -1096,6 +1096,10 @@ publish_e2e_handoff() {
   subject_kind="$("$JQ_BIN" -r 'if .meta.pr_number == null then "issue" else "pr" end' "$pending_file")"
   pr_num="$("$JQ_BIN" -r '.meta.pr_number // .meta.issue_number' "$pending_file")" || return 1
   issue_num="$("$JQ_BIN" -r '.meta.issue_number // ""' "$pending_file")" || return 1
+  display_pr_num="$("$JQ_BIN" -r '.meta.display_pr_number // ""' "$pending_file")" || return 1
+  display_issue_num="$("$JQ_BIN" -r '.meta.display_issue_number // ""' "$pending_file")" || return 1
+  [[ -n "$display_pr_num" ]] || display_pr_num="$pr_num"
+  [[ -n "$display_issue_num" ]] || display_issue_num="$issue_num"
   head_sha="$("$JQ_BIN" -r '.meta.head_sha' "$pending_file")" || return 1
   verification_key="$("$JQ_BIN" -r '.verification_key' "$pending_file")" || return 1
   verdict="$("$JQ_BIN" -r '.meta.verdict' "$pending_file")" || return 1
@@ -1144,11 +1148,11 @@ publish_e2e_handoff() {
     return 1
   fi
   if [[ "$E2E_INLINE_IMAGE_PREVIEWS" == "1" && -d "$artifacts_dir" ]]; then
-    generate_visual_review_html "$artifacts_dir" "$pr_num" "$head_sha" || true
+    generate_visual_review_html "$artifacts_dir" "$display_pr_num" "$head_sha" || true
   fi
   if [[ "$PUBLISH_EVIDENCE" == "1" ]] && ! "$JQ_BIN" -e '.evidence_published // false' "$pending_file" >/dev/null; then
     local base_e2e_md="" pub_out="" repo_web_base="" local_lines="" af="" e2e_md="" preview_md=""
-    base_e2e_md="$(render_e2e_markdown "$result_file" "$pr_num" "$issue_num" "$head_sha" "$round" "$final_state" "$artifacts_dir" "" "" "" "" "$cycle_round" "$handoff_token")${extra_notice}"
+    base_e2e_md="$(render_e2e_markdown "$result_file" "$display_pr_num" "$display_issue_num" "$head_sha" "$round" "$final_state" "$artifacts_dir" "" "" "" "" "$cycle_round" "$handoff_token")${extra_notice}"
     printf '%s\n' "$base_e2e_md" > "$comment_file"
     if ! pub_out="$(publish_e2e_evidence "$pr_num" "$issue_num" "$head_sha" "$run_ts" "$verdict" "$final_state" "$result_file" "$comment_file" "$artifacts_dir" "$archived_list_file" "$checks_hash")"; then
       printf '[%s] 警告：归档 '"${subject_kind^^}"' #%s QA 证据到远端分支 %s 失败，将保留待交接记录并重试。\n' \
@@ -1185,7 +1189,7 @@ publish_e2e_handoff() {
         [[ -n "$preview_md" ]] && evidence_files_md+="${preview_md}"
       fi
     fi
-    e2e_md="$(render_e2e_markdown "$result_file" "$pr_num" "$issue_num" "$head_sha" "$round" "$final_state" "$artifacts_dir" "$evidence_url" "$E2E_EVIDENCE_BRANCH" "$evidence_sha" "$evidence_files_md" "$cycle_round" "$handoff_token")${extra_notice}"
+    e2e_md="$(render_e2e_markdown "$result_file" "$display_pr_num" "$display_issue_num" "$head_sha" "$round" "$final_state" "$artifacts_dir" "$evidence_url" "$E2E_EVIDENCE_BRANCH" "$evidence_sha" "$evidence_files_md" "$cycle_round" "$handoff_token")${extra_notice}"
     printf '%s\n' "$e2e_md" > "$comment_file"
     "$JQ_BIN" \
       --arg comment "$e2e_md" \
@@ -1692,6 +1696,11 @@ while true; do
   task_start_sec=$SECONDS
 
   pr_num="$("$JQ_BIN" -r '.number' <<<"$next_pr_json")"
+  display_pr_num="$("$JQ_BIN" -r '.external_pr_number // .number' <<<"$next_pr_json")"
+  display_issue_num="$("$JQ_BIN" -r '.external_issue_number // ""' <<<"$next_pr_json")"
+  if [[ "$subject_kind" == issue ]]; then
+    display_pr_num="${display_issue_num:-$pr_num}"
+  fi
   pr_title="$("$JQ_BIN" -r '.title' <<<"$next_pr_json")"
   pr_body="$("$JQ_BIN" -r '.body // ""' <<<"$next_pr_json")"
   pr_url="$("$JQ_BIN" -r '.url' <<<"$next_pr_json")"
@@ -1707,7 +1716,7 @@ while true; do
     conflict_md="$("$CAT_BIN" <<EOF
 ### ${ENGINE_NAME} E2E 验收前置拦截：存在合并冲突
 
-- PR #${pr_num}（\`${head_branch}\` -> \`${base_branch}\`）当前合并状态为 \`${mergeable:-CONFLICTING}\` / \`${merge_state:-DIRTY}\`。
+- PR #${display_pr_num}（\`${head_branch}\` -> \`${base_branch}\`）当前合并状态为 \`${mergeable:-CONFLICTING}\` / \`${merge_state:-DIRTY}\`。
 - 已将状态切为 \`${LABEL_PREFIX}changes-requested\`，请先同步最新 \`${base_branch}\` 并解决合并冲突后再进入 E2E 验收（本次不消耗 E2E 轮次）。
 EOF
 )"
@@ -1790,8 +1799,13 @@ EOF
       issue_body="$("$JQ_BIN" -r '.body // "(empty)"' <<<"$issue_json")"
       issue_labels="$("$JQ_BIN" -r '([.labels[]?.name] | join(", ")) // "(none)"' <<<"$issue_json")"
       issue_url="$("$JQ_BIN" -r '.url // ""' <<<"$issue_json")"
+      if [[ -z "$display_issue_num" ]]; then
+        display_issue_num="$("$JQ_BIN" -r '.external_issue_number // ""' <<<"$issue_json")"
+      fi
+      [[ -n "$display_issue_num" ]] || display_issue_num="$issue_num"
+      [[ "$subject_kind" == issue ]] && display_pr_num="$display_issue_num"
       issue_section="$("$CAT_BIN" <<EOF
-- Issue: #${issue_num} (${issue_url})
+- Issue: #${display_issue_num} (${issue_url})
 - 标题: ${issue_title}
 - 标签: ${issue_labels}
 
@@ -1801,6 +1815,7 @@ EOF
 )"
     fi
   fi
+  [[ -n "$display_issue_num" ]] || display_issue_num="$issue_num"
 
   required_checks_section=""
   if [[ "$required_checks" != "[]" ]]; then
@@ -2124,7 +2139,7 @@ EOF
 你是一名独立的 E2E（端到端）验收测试工程师。请严格按照目标仓库的验收规范，在目标验收环境中对以下固定提交 执行端到端验收，核实 Issue 要求的功能在真实链路下是否真正可用。
 
 ## 验收对象
-- ${subject_kind}: #${pr_num} (${pr_url})
+- ${subject_kind}: #${display_pr_num} (${pr_url})
 - 标题: ${pr_title}
 - 分支: \`${head_branch}\` -> \`${base_branch}\`
 - 验收 Commit: \`${head_sha}\`
@@ -2292,7 +2307,7 @@ EOF
       crash_notice_md="$("$CAT_BIN" <<EOF
 ### ${ENGINE_NAME} E2E 验收中止（\`${LABEL_PREFIX}blocked\`）
 
-- **关联 Issue**: #${issue_num:-"(未关联)"}
+- **关联 Issue**: #${display_issue_num:-"(未关联)"}
 - **验收 Commit**: \`${head_sha:0:10}\`
 - **中止原因**: ${crash_reason_desc}
 - **宿主机清理状态**: cleanup_ok=\`${cleanup_ok}\`
@@ -2454,7 +2469,7 @@ EOF
     esac
   fi
   # 渲染初始评论报告并原子落盘待交接记录，由 publish_e2e_handoff 幂等完成归档、评论、状态与去重键写入
-  base_e2e_md="$(render_e2e_markdown "$result_file" "$pr_num" "$issue_num" "$head_sha" "$current_round" "$final_state" "$artifacts_dir" "" "" "" "" "$cycle_round" "$handoff_token")${extra_notice}"
+  base_e2e_md="$(render_e2e_markdown "$result_file" "$display_pr_num" "$display_issue_num" "$head_sha" "$current_round" "$final_state" "$artifacts_dir" "" "" "" "" "$cycle_round" "$handoff_token")${extra_notice}"
   printf '%s\n' "$base_e2e_md" > "$comment_file"
   archived_list_file="${e2e_dir}/archived-files-${run_ts}.txt"
   : > "$archived_list_file"
@@ -2481,6 +2496,8 @@ EOF
     --argjson elapsed "$((SECONDS - task_start_sec))" \
     --argjson pr_number "$(subject_pr_number "$pr_num" null)" \
     --arg issue_number "$issue_num" \
+    --arg display_pr_number "$display_pr_num" \
+    --arg display_issue_number "$display_issue_num" \
     --arg pr_url "$pr_url" \
     --arg head_branch "$head_branch" \
     --arg base_branch "$base_branch" \
@@ -2526,6 +2543,8 @@ EOF
       meta: {
         pr_number: $pr_number,
         issue_number: $issue_number,
+        display_pr_number: $display_pr_number,
+        display_issue_number: $display_issue_number,
         issue_body_sha: $issue_body_sha,
         pr_url: $pr_url,
         head_branch: $head_branch,
