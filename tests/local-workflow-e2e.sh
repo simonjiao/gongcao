@@ -505,7 +505,11 @@ done
   for _ in $(seq 1 120); do
     s1="$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$t_loc_id")")"
     s2="$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$t_gh_id")")"
-    [[ "$s1" == "e2e-passed" && "$s2" == "e2e-passed" ]] && break
+    [[ "$s1" == "e2e-passed" && "$s2" == "e2e-passed" \
+      && -s "$HYB_STATE/e2e/pr-${t_loc_id}/meta.json" \
+      && -s "$HYB_STATE/e2e/pr-${t_gh_id}/meta.json" \
+      && ! -f "$HYB_STATE/e2e/pr-${t_loc_id}/pending-e2e.json" \
+      && ! -f "$HYB_STATE/e2e/pr-${t_gh_id}/pending-e2e.json" ]] && break
     sleep 0.5
   done
   kill "$pid" 2>/dev/null || true
@@ -513,6 +517,8 @@ done
 )
 assert_eq "e2e-passed" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_loc_id")")" "hybrid e2e passed local task (log: $(tail -n 25 "$fixture/hyb-e2e.log"))"
 assert_eq "e2e-passed" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_gh_id")")" "hybrid e2e passed github task (log: $(tail -n 25 "$fixture/hyb-e2e.log"))"
+[[ ! -f "$HYB_STATE/e2e/pr-${t_loc_id}/pending-e2e.json" && ! -f "$HYB_STATE/e2e/pr-${t_gh_id}/pending-e2e.json" ]] \
+  || fail "hybrid e2e must finish handoff cleanup before subsequent stages"
 [[ -d "$HYB_STATE/evidence/pr-${t_loc_id}" ]] || fail "local task should archive evidence locally"
 git -C "$fixture/hyb-bare.git" show-ref --verify --quiet refs/heads/qa/e2e-evidence || fail "github task should push remote qa/e2e-evidence branch"
 assert_contains "$(cat "$fixture/hyb-mock/pr-88-e2e-comment.md")" "compare-roi.png?raw=true" "github task PR comment should embed ?raw=true image preview"
