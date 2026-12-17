@@ -726,7 +726,7 @@ assert_eq "origin/main" "$(hyb_env bash -c '
   printf "%s" "$base_ref"
 ' _ "$repo_dir" "$t_gh_id")" "hybrid github-pr task must continue using origin/main baseline"
 
-# 验证 start-gongcao.sh 在默认 TASK_BACKEND=hybrid 下于 gongcao:monitor 挂载 pool-worker.sh maintenance
+# 验证 gongcao.sh 在默认 TASK_BACKEND=hybrid 下于 gongcao:monitor 挂载 pool-worker.sh maintenance
 mkdir -p "$fixture/hyb-tmux-bin" "$fixture/hyb-home/agy"
 cat > "$fixture/hyb-tmux-bin/tmux" <<'EOF'
 #!/usr/bin/bash
@@ -751,7 +751,7 @@ env -u TASK_BACKEND \
   PATH="$fixture/hyb-tmux-bin:$PATH" GONGCAO_HOME="$fixture/hyb-home" \
   FLEET_CONFIG="$fixture/hyb-fleet.json" AUTO_RELOAD_ENABLED=0 \
   WORKFLOW_PRESET="standard" \
-  bash "$repo_dir/start-gongcao.sh" start >"$fixture/hyb-start.out"
+  bash "$repo_dir/gongcao.sh" start >"$fixture/hyb-start.out"
 assert_contains "$(cat "$fixture/hyb-start.out")" "backend=hybrid" "default TASK_BACKEND must be hybrid without explicit env"
 assert_contains "$(cat "$fixture/hyb-tmux.log")" "split-window -v -t gongcao:monitor" "default hybrid mode splits gongcao:monitor for maintenance worker"
 assert_contains "$(cat "$fixture/hyb-tmux.log")" "pool-worker.sh maintenance" "default hybrid mode mounts pool-worker.sh maintenance on gongcao:monitor"

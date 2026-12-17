@@ -208,7 +208,7 @@ if [[ -n "$EXCLUDED_ISSUES" ]]; then
   fi
 fi
 
-# 与 start-gongcao.sh 保持一致：项目状态按 REPO_SLUG 隔离，tmux 运行时统一为 gongcao 会话
+# 与 gongcao.sh 保持一致：项目状态按 REPO_SLUG 隔离，tmux 运行时统一为 gongcao 会话
 REPO_SLUG="${REPO_ARG//\//__}"
 REPO_SLUG="${REPO_SLUG//[^a-zA-Z0-9._-]/_}"
 POOL_SESSION_NAME="gongcao"
@@ -229,10 +229,10 @@ legacy_tmux_session_notice() {
   done < <("$tmux_bin" list-sessions -F '#{session_name}' 2>/dev/null || true)
   if (( has_legacy == 1 )); then
     if (( has_pool == 1 )); then
-      printf '检测到历史单项目会话 %s 仍在运行（统一池会话 %s 已运行，建议执行 %s/start-gongcao.sh reload 清理）' \
+      printf '检测到历史单项目会话 %s 仍在运行（统一池会话 %s 已运行，建议执行 %s/gongcao.sh reload 清理）' \
         "$LEGACY_SESSION_NAME" "$POOL_SESSION_NAME" "$SCRIPT_DIR"
     else
-      printf '统一池会话 %s 当前未运行，但检测到历史单项目会话 %s 仍在运行（建议执行 %s/start-gongcao.sh reload 切换）' \
+      printf '统一池会话 %s 当前未运行，但检测到历史单项目会话 %s 仍在运行（建议执行 %s/gongcao.sh reload 切换）' \
         "$POOL_SESSION_NAME" "$LEGACY_SESSION_NAME" "$SCRIPT_DIR"
     fi
   fi

@@ -548,14 +548,16 @@ grep -q '^merge-pr 11 ' "$fixture/fg-mock/calls" || fail "Final Gate should merg
 grep -q 'owner-approved-requeued' "$fixture/fg-home/state/simonjiao__image_roi_edit/activity.log" || fail "activity.log should record owner-approved-requeued"
 
 # ==============================================================================
-# 5. init-project.sh 脚手架与 start-gongcao.sh 动态阶段编排
+# 5. init-project.sh 脚手架与 gongcao.sh 动态阶段编排
 # ==============================================================================
 mkdir -p "$fixture/scaffold/lib" "$fixture/scaffold/projects"
-cp "$repo_dir/init-project.sh" "$repo_dir/start-gongcao.sh" "$repo_dir/pool-worker.sh" "$fixture/scaffold/"
+cp "$repo_dir/init-project.sh" "$repo_dir/gongcao.sh" "$repo_dir/pool-worker.sh" "$fixture/scaffold/"
 cp "$repo_dir/lib/workflow-config.sh" "$fixture/scaffold/lib/"
 cp -a "$repo_dir/projects/simonjiao__image_roi_edit" "$fixture/scaffold/projects/"
 
-bash "$fixture/scaffold/init-project.sh" acme/demo-vision --preset human-eval --stack python >/dev/null
+init_out="$(bash "$fixture/scaffold/init-project.sh" acme/demo-vision --preset human-eval --stack python)"
+assert_contains "$init_out" "./gongcao.sh reload" "init-project should guide users to ./gongcao.sh reload"
+assert_not_contains "$init_out" "start-""gongcao" "init-project must not mention legacy entry name"
 [[ -f "$fixture/scaffold/projects/acme__demo-vision/workflow.env" ]] || fail "init-project should create workflow.env"
 [[ -x "$fixture/scaffold/projects/acme__demo-vision/hooks/dev-gate.sh" ]] || fail "init-project should create executable dev-gate.sh"
 [[ -x "$fixture/scaffold/projects/acme__demo-vision/hooks/worktree-setup.sh" ]] || fail "init-project should create executable worktree-setup.sh"
@@ -585,7 +587,7 @@ write_fleet_json "$fixture/fleet-he.json" "simonjiao/image_roi_edit"
 TMUX_LOG="$fixture/tmux-human-eval.log" \
   PATH="$fixture/tmux-bin:$PATH" GONGCAO_HOME="$fixture/tmux-home" \
   FLEET_CONFIG="$fixture/fleet-he.json" \
-  bash "$fixture/scaffold/start-gongcao.sh" start >"$fixture/start-he.out"
+  bash "$fixture/scaffold/gongcao.sh" start >"$fixture/start-he.out"
 assert_contains "$(cat "$fixture/start-he.out")" "preset=human-eval" "start summary shows human-eval"
 assert_contains "$(cat "$fixture/start-he.out")" "窗口列表 : dev | review | e2e | final-gate | monitor" "human-eval skips release window"
 assert_not_contains "$(cat "$fixture/tmux-human-eval.log")" "release-loop.sh" "human-eval must not launch release-loop"
@@ -597,7 +599,7 @@ TMUX_LOG="$fixture/tmux-prgate.log" \
   PATH="$fixture/tmux-bin:$PATH" GONGCAO_HOME="$fixture/tmux-home-prgate" \
   FLEET_CONFIG="$fixture/fleet-pg.json" \
   WORKFLOW_PRESET="pr-gate" \
-  bash "$fixture/scaffold/start-gongcao.sh" start >"$fixture/start-pg.out"
+  bash "$fixture/scaffold/gongcao.sh" start >"$fixture/start-pg.out"
 assert_contains "$(cat "$fixture/start-pg.out")" "stages=review,e2e,final-gate,monitor" "pr-gate project stages exclude dev and release"
 assert_contains "$(cat "$fixture/start-pg.out")" "窗口列表 : dev | review | e2e | final-gate | monitor" "unified pool creates 5 fixed windows"
 
@@ -610,9 +612,9 @@ if (
     PATH="$fixture/tmux-bin:$PATH" GONGCAO_HOME="$fixture/tmux-home" \
     FLEET_CONFIG="$fixture/fleet-custom-err.json" \
     WORKFLOW_PRESET="custom" TASK_BACKEND="github" \
-    bash "$fixture/scaffold/start-gongcao.sh" start >/dev/null 2>&1
+    bash "$fixture/scaffold/gongcao.sh" start >/dev/null 2>&1
 ); then
-  fail "start-gongcao with custom preset and unset WORKFLOW_STAGES must fail"
+  fail "gongcao.sh with custom preset and unset WORKFLOW_STAGES must fail"
 fi
 [[ ! -s "$fixture/tmux-custom-err.log" ]] || fail "custom preset error must fail before launching any tmux window"
 
@@ -621,7 +623,7 @@ TMUX_LOG="$fixture/tmux-custom-ok.log" \
   PATH="$fixture/tmux-bin:$PATH" GONGCAO_HOME="$fixture/tmux-home" \
   FLEET_CONFIG="$fixture/fleet-custom-ok.json" \
   WORKFLOW_PRESET="custom" WORKFLOW_STAGES="review,final-gate" TASK_BACKEND="github" \
-  bash "$fixture/scaffold/start-gongcao.sh" start >"$fixture/start-custom-ok.out"
+  bash "$fixture/scaffold/gongcao.sh" start >"$fixture/start-custom-ok.out"
 assert_contains "$(cat "$fixture/start-custom-ok.out")" "stages=review,final-gate" "custom records specified stages"
 assert_contains "$(cat "$fixture/tmux-custom-ok.log")" "pool-worker.sh" "custom launches unified pool workers"
 

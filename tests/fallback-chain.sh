@@ -276,9 +276,9 @@ MOCK_AGY_QUOTA_MODELS="claude-opus-5-5-high,gemini-4-neon-high" MOCK_CODEX_QUOTA
 assert_eq "10" "$rc" "fg4 all-429 exit"
 (( $(quota_ep agy "$fixture/home/agy") > 0 )) && (( $(quota_ep codex "$fixture/home/codex-review") > 0 )) || fail "fg4 cooldown must be recorded"
 
-# 7. start-gongcao.sh 与 pool-worker.sh 环境变量透传
+# 7. gongcao.sh 与 pool-worker.sh 环境变量透传
 for v in AGY_FALLBACK_CHAIN REVIEW_FALLBACK_CHAIN FINAL_GATE_FALLBACK_CHAIN; do
-  grep -Fq "$v" "$repo_dir/start-gongcao.sh" || fail "start-gongcao.sh missing $v forwarding"
+  grep -Fq "$v" "$repo_dir/gongcao.sh" || fail "gongcao.sh missing $v forwarding"
 done
 pw_dir="$fixture/pw"
 mkdir -p "$pw_dir/lib"

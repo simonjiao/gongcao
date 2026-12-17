@@ -31,7 +31,7 @@ assert_contains() {
 for f in \
   "$repo_dir/lib/auto-reload.sh" \
   "$repo_dir/lib/workflow-config.sh" \
-  "$repo_dir/start-gongcao.sh" \
+  "$repo_dir/gongcao.sh" \
   "$repo_dir/lib/issue-loop.sh" \
   "$repo_dir/review-loop.sh" \
   "$repo_dir/e2e-loop.sh" \
@@ -49,7 +49,7 @@ src_repo="$fixture/src-gongcao"
 mkdir -p "$src_repo/lib" "$src_repo/projects/acme__demo"
 cp "$repo_dir/lib/auto-reload.sh" "$src_repo/lib/"
 cp "$repo_dir/lib/workflow-config.sh" "$src_repo/lib/"
-cp "$repo_dir/start-gongcao.sh" "$repo_dir/pool-worker.sh" "$src_repo/"
+cp "$repo_dir/gongcao.sh" "$repo_dir/pool-worker.sh" "$src_repo/"
 
 cat > "$src_repo/lib/sample.py" <<'EOF'
 def version():
@@ -99,7 +99,7 @@ while true; do
   sleep 0.2
 done
 EOF
-chmod +x "$src_repo/demo-loop.sh" "$src_repo/start-gongcao.sh" "$src_repo/pool-worker.sh"
+chmod +x "$src_repo/demo-loop.sh" "$src_repo/gongcao.sh" "$src_repo/pool-worker.sh"
 
 git -C "$src_repo" init -q
 git -C "$src_repo" config user.email "test@example.com"
@@ -247,7 +247,7 @@ wait_for_pattern "$trace_log" "pid=${loop_pid} ver=v0.1.0 gate=none active=v0.1.
 wait "$loop_pid" || fail "demo loop exited non-zero"
 
 # ==============================================================================
-# 4. start-gongcao.sh 以 tag 快照启动 & AUTO_RELOAD_ENABLED=0 禁用回退
+# 4. gongcao.sh 以 tag 快照启动 & AUTO_RELOAD_ENABLED=0 禁用回退
 # ==============================================================================
 mkdir -p "$fixture/tmux-bin" "$fixture/gc-home/agy"
 cat > "$fixture/tmux-bin/tmux" <<'EOF'
@@ -275,7 +275,7 @@ TMUX_LOG="$fixture/tmux-tag.log" \
   GONGCAO_HOME="$fixture/gc-home" \
   FLEET_CONFIG="$fixture/fleet-demo.json" \
   WORKFLOW_PRESET="standard" \
-  bash "$src_repo/start-gongcao.sh" start >"$fixture/start-tag.out"
+  bash "$src_repo/gongcao.sh" start >"$fixture/start-tag.out"
 
 assert_contains "$(cat "$fixture/start-tag.out")" "运行版本 : v0.1.0 (${sha_010:0:7}) | auto_reload=1 (tag=v*)" "start summary should show active tag"
 assert_contains "$(cat "$fixture/tmux-tag.log")" "${fixture}/gc-home/runtime-releases/v0.1.0-${sha_010:0:12}/pool-worker.sh" "panes should launch from materialized tag snapshot"
@@ -289,7 +289,7 @@ TMUX_LOG="$fixture/tmux-off.log" \
   FLEET_CONFIG="$fixture/fleet-demo.json" \
   AUTO_RELOAD_ENABLED=0 \
   WORKFLOW_PRESET="standard" \
-  bash "$src_repo/start-gongcao.sh" start >"$fixture/start-off.out"
+  bash "$src_repo/gongcao.sh" start >"$fixture/start-off.out"
 
 assert_contains "$(cat "$fixture/start-off.out")" "运行版本 : working-tree | auto_reload=0" "disabled mode should run working-tree"
 assert_contains "$(cat "$fixture/tmux-off.log")" "${src_repo}/pool-worker.sh" "disabled mode should launch directly from source repo"
