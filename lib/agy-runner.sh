@@ -125,10 +125,21 @@ EOF
 gongcao_cleanup_agent_tmux_guard() {
   local iso_tmux_dir="$1"
   [[ -n "$iso_tmux_dir" && -d "$iso_tmux_dir" ]] || return 0
-  local real_tmux=""
-  real_tmux="$(PATH="${PATH:-}:/usr/bin:/usr/local/bin" type -P tmux 2>/dev/null || true)"
-  if [[ -n "$real_tmux" && -x "$real_tmux" && "$real_tmux" != "${iso_tmux_dir}/bin/tmux" ]]; then
-    TMUX_TMPDIR="$iso_tmux_dir" "$real_tmux" kill-server 2>/dev/null || true
+  # 仅当隔离目录内实际创建过 tmux socket 时才清退该隔离 server，且必须剥离宿主 TMUX/TMUX_PANE 防止误杀宿主机 tmux
+  if compgen -G "${iso_tmux_dir}/tmux-*/*" >/dev/null 2>&1; then
+    local real_tmux="" cand=""
+    local -a path_parts=()
+    IFS=':' read -r -a path_parts <<<"${PATH:-}:/usr/bin:/usr/local/bin"
+    for cand in "${path_parts[@]}"; do
+      [[ -n "$cand" && "$cand" != *gongcao-agent-tmux* && "$cand" != *gongcao-e2e-tmux* && "$cand" != *gongcao-fg-tmux* && "$cand" != "${iso_tmux_dir}/bin" ]] || continue
+      if [[ -x "${cand}/tmux" && ! -d "${cand}/tmux" ]]; then
+        real_tmux="${cand}/tmux"
+        break
+      fi
+    done
+    if [[ -n "$real_tmux" && -x "$real_tmux" ]]; then
+      env -u TMUX -u TMUX_PANE "TMUX_TMPDIR=${iso_tmux_dir}" "$real_tmux" kill-server 2>/dev/null || true
+    fi
   fi
   rm -rf -- "$iso_tmux_dir" 2>/dev/null || true
 }

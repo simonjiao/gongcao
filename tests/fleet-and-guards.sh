@@ -486,4 +486,36 @@ assert_not_contains "$iso_tmux_log" "TMUX_TMPDIR="$'\n' "tmux wrapper must never
 assert_contains "$iso_tmux_log" "CALL=kill-server TMUX= TMUX_TMPDIR=${tmux_iso_dir}/gongcao-agent-tmux." "missing/empty TMUX_TMPDIR must redirect to isolated dir"
 assert_contains "$iso_tmux_log" "CALL=list-sessions TMUX= TMUX_TMPDIR=${tmux_iso_dir}/custom-tmux" "existing custom TMUX_TMPDIR must pass through"
 
+# 5b. 清理隔离目录时若存在隔离 socket，必须先 unset TMUX/TMUX_PANE 再执行 kill-server，绝不得误连宿主机 $TMUX
+cleanup_iso_dir="$tmux_iso_dir/cleanup-probe"
+mkdir -p "$cleanup_iso_dir/tmux-1000"
+: > "$cleanup_iso_dir/tmux-1000/default"
+: > "$tmux_iso_dir/cleanup-tmux.log"
+TMUX="/tmp/tmux-1000/default,99999,0" TMUX_PANE="%1" \
+  ISO_TMUX_LOG="$tmux_iso_dir/cleanup-tmux.log" \
+  PATH="$tmux_iso_dir/host-bin:$PATH" \
+  bash -c '
+    set -euo pipefail
+    source "$1/lib/agy-runner.sh"
+    gongcao_cleanup_agent_tmux_guard "$2"
+  ' _ "$repo_dir" "$cleanup_iso_dir"
+[[ ! -d "$cleanup_iso_dir" ]] || fail "cleanup must remove isolated tmux dir"
+cleanup_tmux_log="$(cat "$tmux_iso_dir/cleanup-tmux.log")"
+assert_contains "$cleanup_tmux_log" "CALL=kill-server TMUX= TMUX_TMPDIR=${cleanup_iso_dir}" "cleanup kill-server must strip host TMUX and target isolated dir"
+
+# 5c. 若隔离目录未创建任何 socket，清理不得调用 tmux kill-server
+empty_iso_dir="$tmux_iso_dir/empty-probe"
+mkdir -p "$empty_iso_dir"
+: > "$tmux_iso_dir/empty-tmux.log"
+TMUX="/tmp/tmux-1000/default,99999,0" TMUX_PANE="%1" \
+  ISO_TMUX_LOG="$tmux_iso_dir/empty-tmux.log" \
+  PATH="$tmux_iso_dir/host-bin:$PATH" \
+  bash -c '
+    set -euo pipefail
+    source "$1/lib/agy-runner.sh"
+    gongcao_cleanup_agent_tmux_guard "$2"
+  ' _ "$repo_dir" "$empty_iso_dir"
+[[ ! -d "$empty_iso_dir" ]] || fail "cleanup must remove empty isolated dir"
+[[ ! -s "$tmux_iso_dir/empty-tmux.log" ]] || fail "cleanup must not invoke tmux when no isolated socket exists"
+
 printf 'PASS: fleet-and-guards.sh all checks succeeded!\n'
