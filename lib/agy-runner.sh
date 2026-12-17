@@ -88,6 +88,51 @@ agy_output_indicates_quota_limit() {
   return 1
 }
 
+# 为 Agent 子进程构造 tmux 防护 wrapper 目录：
+# 当测试脚本把 TMUX_TMPDIR 设为尚未创建的目录或清空时，tmux 3.4 会静默回退到宿主机 /tmp/tmux-<uid>/default；
+# 此 wrapper 自动将其重定向回 Agent 私有隔离目录，杜绝误杀宿主机 gongcao tmux 会话。
+gongcao_prepare_agent_tmux_guard() {
+  local iso_tmux_dir="$1"
+  local real_tmux="" cand=""
+  local -a path_parts=()
+  IFS=':' read -r -a path_parts <<<"${PATH:-}"
+  for cand in "${path_parts[@]}"; do
+    [[ -n "$cand" && "$cand" != *gongcao-agent-tmux* && "$cand" != *gongcao-e2e-tmux* && "$cand" != *gongcao-fg-tmux* && "$cand" != "${iso_tmux_dir}/bin" ]] || continue
+    if [[ -x "${cand}/tmux" && ! -d "${cand}/tmux" ]]; then
+      real_tmux="${cand}/tmux"
+      break
+    fi
+  done
+  if [[ -z "$real_tmux" ]]; then
+    printf '%s' "${PATH:-}"
+    return 0
+  fi
+  mkdir -p -m 700 "${iso_tmux_dir}" "${iso_tmux_dir}/bin" 2>/dev/null || true
+  local wrapper="${iso_tmux_dir}/bin/tmux"
+  cat > "$wrapper" <<EOF
+#!/usr/bin/bash
+unset TMUX TMUX_PANE
+if [[ -z "\${TMUX_TMPDIR:-}" || ! -d "\${TMUX_TMPDIR}" ]]; then
+  export TMUX_TMPDIR=$(printf '%q' "$iso_tmux_dir")
+  mkdir -p -m 700 $(printf '%q' "$iso_tmux_dir") 2>/dev/null || true
+fi
+exec $(printf '%q' "$real_tmux") "\$@"
+EOF
+  chmod 700 "$wrapper" 2>/dev/null || true
+  printf '%s:%s' "${iso_tmux_dir}/bin" "${PATH:-}"
+}
+
+gongcao_cleanup_agent_tmux_guard() {
+  local iso_tmux_dir="$1"
+  [[ -n "$iso_tmux_dir" && -d "$iso_tmux_dir" ]] || return 0
+  local real_tmux=""
+  real_tmux="$(PATH="${PATH:-}:/usr/bin:/usr/local/bin" type -P tmux 2>/dev/null || true)"
+  if [[ -n "$real_tmux" && -x "$real_tmux" && "$real_tmux" != "${iso_tmux_dir}/bin/tmux" ]]; then
+    TMUX_TMPDIR="$iso_tmux_dir" "$real_tmux" kill-server 2>/dev/null || true
+  fi
+  rm -rf -- "$iso_tmux_dir" 2>/dev/null || true
+}
+
 _run_agy_structured_once() {
   local work_dir="$1"
   local prompt_arg="$2"
@@ -126,24 +171,25 @@ _run_agy_structured_once() {
   done
 
   rm -f -- "$output_file" "$stderr_file"
-  local iso_tmux_dir=""
+  local iso_tmux_dir="" guarded_path=""
   iso_tmux_dir="$(mktemp -d "${tmpdir:-${TMPDIR:-/tmp}}/gongcao-agent-tmux.XXXXXX")"
   chmod 700 "$iso_tmux_dir" 2>/dev/null || true
+  guarded_path="$(gongcao_prepare_agent_tmux_guard "$iso_tmux_dir")"
   local rc=0
   if [[ -n "$tmpdir" ]]; then
     (
       cd -- "$work_dir" &&
         "$timeout_bin" --signal=TERM --kill-after=30s "$timeout_dur" \
-          "$env_bin" -u TMUX -u TMUX_PANE "TMUX_TMPDIR=${iso_tmux_dir}" "TMPDIR=${tmpdir}" "${AGY_CMD[@]}" "${agy_args[@]}"
+          "$env_bin" -u TMUX -u TMUX_PANE "PATH=${guarded_path}" "TMUX_TMPDIR=${iso_tmux_dir}" "TMPDIR=${tmpdir}" "${AGY_CMD[@]}" "${agy_args[@]}"
     ) > "$events_file" 2> "$stderr_file" || rc=$?
   else
     (
       cd -- "$work_dir" &&
         "$timeout_bin" --signal=TERM --kill-after=30s "$timeout_dur" \
-          "$env_bin" -u TMUX -u TMUX_PANE "TMUX_TMPDIR=${iso_tmux_dir}" "${AGY_CMD[@]}" "${agy_args[@]}"
+          "$env_bin" -u TMUX -u TMUX_PANE "PATH=${guarded_path}" "TMUX_TMPDIR=${iso_tmux_dir}" "${AGY_CMD[@]}" "${agy_args[@]}"
     ) > "$events_file" 2> "$stderr_file" || rc=$?
   fi
-  rm -rf -- "$iso_tmux_dir" 2>/dev/null || true
+  gongcao_cleanup_agent_tmux_guard "$iso_tmux_dir"
   if [[ -s "$stderr_file" ]]; then
     cat -- "$stderr_file" >&2
   fi

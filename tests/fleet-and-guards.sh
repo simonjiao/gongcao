@@ -439,18 +439,35 @@ assert_contains "$stop_out" "已停止 tmux 会话: gongcao" "fleet stop stops u
 # 5. Agent 子进程 TMUX 隔离验证（禁止继承宿主机 TMUX/TMUX_PANE，且设置独立 TMUX_TMPDIR）
 # ==============================================================================
 tmux_iso_dir="$fixture/tmux-iso"
-mkdir -p "$tmux_iso_dir"
+mkdir -p "$tmux_iso_dir/host-bin" "$tmux_iso_dir/custom-tmux"
+cat > "$tmux_iso_dir/host-bin/tmux" <<'EOF'
+#!/usr/bin/bash
+set -euo pipefail
+printf 'CALL=%s TMUX=%s TMUX_TMPDIR=%s\n' "$*" "${TMUX:-}" "${TMUX_TMPDIR:-}" >> "$ISO_TMUX_LOG"
+EOF
+chmod +x "$tmux_iso_dir/host-bin/tmux"
 cat > "$tmux_iso_dir/fake-agy" <<'EOF'
 #!/usr/bin/bash
 set -euo pipefail
-printf 'TMUX=%s\nTMUX_PANE=%s\nTMUX_TMPDIR=%s\n' "${TMUX:-}" "${TMUX_PANE:-}" "${TMUX_TMPDIR:-}" > "$ISO_ENV_OUT"
+printf 'TMUX=%s\nTMUX_PANE=%s\nTMUX_TMPDIR=%s\nTMUX_WHICH=%s\n' \
+  "${TMUX:-}" "${TMUX_PANE:-}" "${TMUX_TMPDIR:-}" "$(command -v tmux)" > "$ISO_ENV_OUT"
+# 1) 不存在的 TMUX_TMPDIR：必须被重定向到私有隔离目录（防止 tmux 3.4 回退宿主机 /tmp/tmux-<uid>/default）
+TMUX_TMPDIR="/tmp/nonexistent-gongcao-test-$$" tmux kill-server
+# 2) 清空 TMUX_TMPDIR：同样必须被重定向到私有隔离目录
+(unset TMUX_TMPDIR; tmux kill-server)
+# 3) 已存在的自定义隔离目录：原样透传
+TMUX_TMPDIR="$ISO_CUSTOM_TMUX" tmux list-sessions
 printf '{"event":"result","result":{"status":"SUCCESS","response":"{\\"ok\\":true}"}}\n'
 EOF
 chmod +x "$tmux_iso_dir/fake-agy"
 printf 'prompt\n' > "$tmux_iso_dir/prompt.md"
 printf '{"type":"object","properties":{"ok":{"type":"boolean"}}}\n' > "$tmux_iso_dir/schema.json"
 
-TMUX="/tmp/tmux-1000/default,99999,0" TMUX_PANE="%1" ISO_ENV_OUT="$tmux_iso_dir/env.out" \
+TMUX="/tmp/tmux-1000/default,99999,0" TMUX_PANE="%1" \
+  ISO_ENV_OUT="$tmux_iso_dir/env.out" \
+  ISO_TMUX_LOG="$tmux_iso_dir/tmux-calls.log" \
+  ISO_CUSTOM_TMUX="$tmux_iso_dir/custom-tmux" \
+  PATH="$tmux_iso_dir/host-bin:$PATH" \
   bash -c '
     set -euo pipefail
     source "$1/lib/agy-runner.sh"
@@ -462,5 +479,11 @@ iso_env="$(cat "$tmux_iso_dir/env.out")"
 assert_contains "$iso_env" $'TMUX=\n' "agent subprocess must strip TMUX"
 assert_contains "$iso_env" $'TMUX_PANE=\n' "agent subprocess must strip TMUX_PANE"
 assert_contains "$iso_env" "TMUX_TMPDIR=${tmux_iso_dir}/gongcao-agent-tmux." "agent subprocess must get isolated TMUX_TMPDIR"
+assert_contains "$iso_env" "TMUX_WHICH=${tmux_iso_dir}/gongcao-agent-tmux." "agent subprocess tmux must resolve to guard wrapper"
+iso_tmux_log="$(cat "$tmux_iso_dir/tmux-calls.log")"
+assert_not_contains "$iso_tmux_log" "nonexistent-gongcao-test" "tmux wrapper must never pass non-existent TMUX_TMPDIR to real tmux"
+assert_not_contains "$iso_tmux_log" "TMUX_TMPDIR="$'\n' "tmux wrapper must never pass empty TMUX_TMPDIR to real tmux"
+assert_contains "$iso_tmux_log" "CALL=kill-server TMUX= TMUX_TMPDIR=${tmux_iso_dir}/gongcao-agent-tmux." "missing/empty TMUX_TMPDIR must redirect to isolated dir"
+assert_contains "$iso_tmux_log" "CALL=list-sessions TMUX= TMUX_TMPDIR=${tmux_iso_dir}/custom-tmux" "existing custom TMUX_TMPDIR must pass through"
 
 printf 'PASS: fleet-and-guards.sh all checks succeeded!\n'

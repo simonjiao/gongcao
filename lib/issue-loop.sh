@@ -12,6 +12,9 @@ source "$SCRIPT_DIR/lib/dev-lite-gate.sh"
 source "$SCRIPT_DIR/lib/project-rules.sh"
 source "$SCRIPT_DIR/lib/owner-notes.sh"
 source "$SCRIPT_DIR/lib/workflow-config.sh"
+if [[ -f "$SCRIPT_DIR/lib/agy-runner.sh" ]]; then
+  source "$SCRIPT_DIR/lib/agy-runner.sh"
+fi
 if [[ -f "$SCRIPT_DIR/lib/auto-reload.sh" ]]; then
   source "$SCRIPT_DIR/lib/auto-reload.sh"
 else
@@ -1490,9 +1493,10 @@ run_agy_attempt() {
   if [[ -n "$current_session_id" ]]; then
     args=(--conversation "$current_session_id" "${args[@]}")
   fi
-  local dev_tmux_dir="${dev_tmpdir}/tmux"
+  local dev_tmux_dir="${dev_tmpdir}/tmux" dev_guarded_path=""
   "$MKDIR_BIN" -p -m 700 "$dev_tmux_dir"
-  cd -- "$wt_dir" && "$ENV_BIN" -u TMUX -u TMUX_PANE "TMUX_TMPDIR=${dev_tmux_dir}" "TMPDIR=${dev_tmpdir}" "${dev_command[@]}" "${args[@]}"
+  dev_guarded_path="$(gongcao_prepare_agent_tmux_guard "$dev_tmux_dir")"
+  cd -- "$wt_dir" && "$ENV_BIN" -u TMUX -u TMUX_PANE "PATH=${dev_guarded_path}" "TMUX_TMPDIR=${dev_tmux_dir}" "TMPDIR=${dev_tmpdir}" "${dev_command[@]}" "${args[@]}"
 }
 
 run_codex_attempt() {
@@ -1521,10 +1525,11 @@ run_codex_attempt() {
   if [[ -n "$current_session_id" ]]; then
     args+=(resume "$current_session_id")
   fi
-  local dev_tmux_dir="${dev_tmpdir}/tmux"
+  local dev_tmux_dir="${dev_tmpdir}/tmux" dev_guarded_path=""
   "$MKDIR_BIN" -p -m 700 "$dev_tmux_dir"
+  dev_guarded_path="$(gongcao_prepare_agent_tmux_guard "$dev_tmux_dir")"
   cd -- "$wt_dir" &&
-    "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$DEV_TIMEOUT" "$ENV_BIN" -u TMUX -u TMUX_PANE "TMUX_TMPDIR=${dev_tmux_dir}" "TMPDIR=${dev_tmpdir}" "${dev_command[@]}" "${args[@]}" - <<<"$current_prompt"
+    "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$DEV_TIMEOUT" "$ENV_BIN" -u TMUX -u TMUX_PANE "PATH=${dev_guarded_path}" "TMUX_TMPDIR=${dev_tmux_dir}" "TMPDIR=${dev_tmpdir}" "${dev_command[@]}" "${args[@]}" - <<<"$current_prompt"
 }
 
 write_codex_schema() {

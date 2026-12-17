@@ -2205,12 +2205,13 @@ EOF
     else
       _e2e_tmux_dir="$(mktemp -d "${TMPDIR:-/tmp}/gongcao-e2e-tmux.XXXXXX")"
       chmod 700 "$_e2e_tmux_dir" 2>/dev/null || true
-      if global_run_with_agent_slot "e2e#${subject_kind}-${pr_num}" "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" env -u TMUX -u TMUX_PANE "TMUX_TMPDIR=${_e2e_tmux_dir}" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
+      _e2e_guarded_path="$(gongcao_prepare_agent_tmux_guard "$_e2e_tmux_dir")"
+      if global_run_with_agent_slot "e2e#${subject_kind}-${pr_num}" "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" env -u TMUX -u TMUX_PANE "PATH=${_e2e_guarded_path}" "TMUX_TMPDIR=${_e2e_tmux_dir}" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
         e2e_exec_ok=1
       else
         codex_rc=$?
       fi
-      rm -rf -- "$_e2e_tmux_dir" 2>/dev/null || true
+      gongcao_cleanup_agent_tmux_guard "$_e2e_tmux_dir"
     fi
     if (( e2e_exec_ok == 1 )); then
       if [[ -s "$result_file" ]] && "$JQ_BIN" -e '

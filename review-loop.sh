@@ -1484,7 +1484,8 @@ EOF
   else
     _rev_tmux_dir="${review_tmpdir}/tmux"
     "$MKDIR_BIN" -p -m 700 "$_rev_tmux_dir"
-    if global_run_with_agent_slot "review#pr-${pr_num}" "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "$ENV_BIN" -u TMUX -u TMUX_PANE "TMUX_TMPDIR=${_rev_tmux_dir}" "TMPDIR=${review_tmpdir}" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
+    _rev_guarded_path="$(gongcao_prepare_agent_tmux_guard "$_rev_tmux_dir")"
+    if global_run_with_agent_slot "review#pr-${pr_num}" "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "$ENV_BIN" -u TMUX -u TMUX_PANE "PATH=${_rev_guarded_path}" "TMUX_TMPDIR=${_rev_tmux_dir}" "TMPDIR=${review_tmpdir}" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
       review_exec_ok=1
     else
       codex_rc=$?
