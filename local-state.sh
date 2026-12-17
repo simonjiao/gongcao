@@ -76,18 +76,87 @@ run_gh_remote() {
     "$GH_REMOTE_BIN" "$@"
 }
 
+is_github_sourced_task() {
+  local task_json="$1"
+  local dmode="" src=""
+  dmode="$("$JQ_BIN" -r '.delivery_mode // ""' <<<"$task_json" 2>/dev/null || true)"
+  src="$("$JQ_BIN" -r '.source // ""' <<<"$task_json" 2>/dev/null || true)"
+  [[ "$dmode" == "github-pr" || "$src" == "github" ]]
+}
+
 is_hybrid_github_task() {
   local task_json="$1"
   [[ "$TASK_BACKEND" == "hybrid" ]] || return 1
-  local dmode=""
-  dmode="$("$JQ_BIN" -r '.delivery_mode // ""' <<<"$task_json" 2>/dev/null || true)"
-  [[ "$dmode" == "github-pr" ]]
+  is_github_sourced_task "$task_json"
+}
+
+resolve_gh_repo() {
+  local task_json="$1"
+  local ext_ref=""
+  ext_ref="$("$JQ_BIN" -r '.external_ref // ""' <<<"$task_json" 2>/dev/null || true)"
+  if [[ "$ext_ref" =~ ^github:([^#]+)# ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  printf '%s' "$REPO"
+}
+
+resolve_gh_issue_number() {
+  local task_json="$1"
+  local anchors_json="${2:-}"
+  local gh_num=""
+  if [[ -n "$anchors_json" ]]; then
+    gh_num="$("$JQ_BIN" -r '.gh_issue_number.value // ""' <<<"$anchors_json" 2>/dev/null || true)"
+    if [[ "$gh_num" =~ ^[1-9][0-9]*$ ]]; then
+      printf '%s' "$gh_num"
+      return 0
+    fi
+  fi
+  local ext_ref=""
+  ext_ref="$("$JQ_BIN" -r '.external_ref // ""' <<<"$task_json" 2>/dev/null || true)"
+  if [[ "$ext_ref" =~ ^github:[^#]+#([1-9][0-9]*)$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  fi
+}
+
+resolve_gh_pr_number() {
+  local task_json="$1"
+  local anchors_json="${2:-}"
+  local gh_pr=""
+  if [[ -n "$anchors_json" ]]; then
+    gh_pr="$("$JQ_BIN" -r '.pr_number.value // ""' <<<"$anchors_json" 2>/dev/null || true)"
+    if [[ "$gh_pr" =~ ^[1-9][0-9]*$ ]]; then
+      printf '%s' "$gh_pr"
+      return 0
+    fi
+  fi
+  local ext_ref=""
+  ext_ref="$("$JQ_BIN" -r '.external_ref // ""' <<<"$task_json" 2>/dev/null || true)"
+  if [[ "$ext_ref" =~ ^github:[^#]+#pr-([1-9][0-9]*)$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  fi
 }
 
 # 将单个 SQLite task JSON 渲染为 gh-state.sh 兼容的 issue JSON 对象
 render_issue_json() {
   local task_json="$1"
-  "$JQ_BIN" -c --arg prefix "$LABEL_PREFIX" '
+  local tid="" anchors_json="{}" gh_issue="" gh_pr="" gh_repo="" issue_url=""
+  tid="$("$JQ_BIN" -r '.id' <<<"$task_json")"
+  if is_github_sourced_task "$task_json"; then
+    anchors_json="$(run_task anchor list "$tid" 2>/dev/null || printf '{}')"
+    gh_issue="$(resolve_gh_issue_number "$task_json" "$anchors_json")"
+    gh_pr="$(resolve_gh_pr_number "$task_json" "$anchors_json")"
+    gh_repo="$(resolve_gh_repo "$task_json")"
+    issue_url="$("$JQ_BIN" -r '.gh_issue_url.value // ""' <<<"$anchors_json")"
+    if [[ -z "$issue_url" && -n "$gh_repo" && -n "$gh_issue" ]]; then
+      issue_url="https://github.com/${gh_repo}/issues/${gh_issue}"
+    fi
+  fi
+  "$JQ_BIN" -c \
+    --arg prefix "$LABEL_PREFIX" \
+    --arg issue_url "$issue_url" \
+    --arg gh_issue "$gh_issue" \
+    --arg gh_pr "$gh_pr" '
     . as $t
     | ($t.state == "done" or $t.state == "cancelled") as $closed
     | {
@@ -100,11 +169,13 @@ render_issue_json() {
           [{name: ($prefix + $t.state)}]
           + [($t.labels // [])[] | {name: .}]
         ),
-        url: ("local://task/" + ($t.id | tostring)),
+        url: (if $issue_url != "" then $issue_url else ("local://task/" + ($t.id | tostring)) end),
         updatedAt: $t.updated_at,
         source: $t.source,
         external_ref: $t.external_ref,
-        delivery_mode: $t.delivery_mode
+        delivery_mode: $t.delivery_mode,
+        external_issue_number: (if $gh_issue != "" then ($gh_issue | tonumber? // null) else null end),
+        external_pr_number: (if $gh_pr != "" then ($gh_pr | tonumber? // null) else null end)
       }
   ' <<<"$task_json"
 }
@@ -123,8 +194,16 @@ render_pr_json() {
   pr_body="$("$JQ_BIN" -r '.pr_body.value // ""' <<<"$anchors_json")"
   pr_ready="$("$JQ_BIN" -r '.pr_ready.value // ""' <<<"$anchors_json")"
   merged_sha="$("$JQ_BIN" -r '.merged_sha.value // ""' <<<"$anchors_json")"
-  local pr_url=""
+  local pr_url="" gh_issue="" gh_pr="" gh_repo=""
   pr_url="$("$JQ_BIN" -r '.pr_url.value // ""' <<<"$anchors_json")"
+  if is_github_sourced_task "$task_json"; then
+    gh_issue="$(resolve_gh_issue_number "$task_json" "$anchors_json")"
+    gh_pr="$(resolve_gh_pr_number "$task_json" "$anchors_json")"
+    gh_repo="$(resolve_gh_repo "$task_json")"
+    if [[ -z "$pr_url" && -n "$gh_repo" && -n "$gh_pr" ]]; then
+      pr_url="https://github.com/${gh_repo}/pull/${gh_pr}"
+    fi
+  fi
   head_sha=""
   if [[ -n "$branch" ]]; then
     head_sha="$("$GIT_BIN" -C "$REPO_DIR" rev-parse --verify "refs/heads/${branch}" 2>/dev/null || true)"
@@ -148,6 +227,8 @@ render_pr_json() {
     --arg pr_body "$pr_body" \
     --arg pr_ready "$pr_ready" \
     --arg pr_url "$pr_url" \
+    --arg gh_issue "$gh_issue" \
+    --arg gh_pr "$gh_pr" \
     --arg head_sha "$head_sha" \
     --arg base_branch "$base_branch" \
     --arg merged_sha "$merged_sha" '
@@ -174,7 +255,12 @@ render_pr_json() {
         ),
         url: (if $pr_url != "" then $pr_url else ("local://task/" + ($t.id | tostring)) end),
         updatedAt: $t.updated_at,
-        mergeCommit: (if $merged_sha != "" then {oid: $merged_sha} else null end)
+        mergeCommit: (if $merged_sha != "" then {oid: $merged_sha} else null end),
+        source: $t.source,
+        external_ref: $t.external_ref,
+        delivery_mode: $t.delivery_mode,
+        external_issue_number: (if $gh_issue != "" then ($gh_issue | tonumber? // null) else null end),
+        external_pr_number: (if $gh_pr != "" then ($gh_pr | tonumber? // null) else null end)
       }
   ' <<<"$task_json"
 }
@@ -244,7 +330,19 @@ cmd_close_issue() {
     printf '[DRY_RUN] local-state close-issue %s\n' "$num" >&2
     return 0
   fi
+  local task_json="" anchors_json="" gh_num=""
+  task_json="$(run_task get "$num")"
+  if is_hybrid_github_task "$task_json"; then
+    anchors_json="$(run_task anchor list "$num" 2>/dev/null || printf '{}')"
+    gh_num="$(resolve_gh_issue_number "$task_json" "$anchors_json")"
+    if [[ -n "$gh_num" ]]; then
+      run_gh_remote close-issue "$gh_num"
+    fi
+  fi
   run_task set-state "$num" done --reason "closed" --release-claim >/dev/null
+  if is_hybrid_github_task "$task_json"; then
+    run_task anchor set "$num" "sync.gh_state" "done" >/dev/null
+  fi
 }
 
 cmd_count_linked_prs() {
@@ -551,8 +649,8 @@ cmd_set_state() {
   task_json="$(run_task get "$num")"
   if is_hybrid_github_task "$task_json"; then
     anchors_json="$(run_task anchor list "$num" 2>/dev/null || printf '{}')"
-    gh_num="$("$JQ_BIN" -r '.gh_issue_number.value // ""' <<<"$anchors_json")"
-    gh_pr_num="$("$JQ_BIN" -r '.pr_number.value // ""' <<<"$anchors_json")"
+    gh_num="$(resolve_gh_issue_number "$task_json" "$anchors_json")"
+    gh_pr_num="$(resolve_gh_pr_number "$task_json" "$anchors_json")"
     if [[ "$kind" == "pr" && -n "$gh_pr_num" ]]; then
       run_gh_remote set-state pr "$gh_pr_num" "$state" || true
     elif [[ "$kind" == "issue" && -n "$gh_num" ]]; then
@@ -588,9 +686,9 @@ cmd_comment() {
   if is_hybrid_github_task "$task_json"; then
     anchors_json="$(run_task anchor list "$num" 2>/dev/null || printf '{}')"
     if [[ "$kind" == "pr" ]]; then
-      target_num="$("$JQ_BIN" -r '.pr_number.value // ""' <<<"$anchors_json")"
+      target_num="$(resolve_gh_pr_number "$task_json" "$anchors_json")"
     else
-      target_num="$("$JQ_BIN" -r '.gh_issue_number.value // ""' <<<"$anchors_json")"
+      target_num="$(resolve_gh_issue_number "$task_json" "$anchors_json")"
     fi
     if [[ -n "$target_num" ]]; then
       if printf '%s' "$body" | run_gh_remote comment "$kind" "$target_num" - "$marker" >/dev/null 2>&1; then

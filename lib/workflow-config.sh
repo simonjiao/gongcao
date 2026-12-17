@@ -283,10 +283,10 @@ task_uses_remote_git() {
       [[ -n "$task_id" && "$task_id" =~ ^[0-9]+$ ]] || return 1
       local task_cli="${SCRIPT_DIR}/task.sh"
       [[ -x "$task_cli" ]] || return 1
-      local dmode=""
-      dmode="$(GONGCAO_HOME="${GONGCAO_HOME:-${HOME}/.gongcao}" STATE_ROOT="${STATE_ROOT:-}" TASK_ROLE="host" \
-        "$task_cli" get "$task_id" 2>/dev/null | "${JQ_BIN:-jq}" -r '.delivery_mode // "local-branch"' 2>/dev/null || printf 'local-branch')"
-      [[ "$dmode" == "github-pr" ]]
+      local task_json=""
+      task_json="$(GONGCAO_HOME="${GONGCAO_HOME:-${HOME}/.gongcao}" STATE_ROOT="${STATE_ROOT:-}" TASK_ROLE="host" \
+        "$task_cli" get "$task_id" 2>/dev/null || true)"
+      "${JQ_BIN:-jq}" -e '(.delivery_mode // "local-branch") == "github-pr" or (.source // "") == "github"' >/dev/null 2>&1 <<<"$task_json"
       return $?
       ;;
     *) return 0 ;;

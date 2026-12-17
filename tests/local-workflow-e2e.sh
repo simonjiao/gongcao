@@ -91,7 +91,19 @@ if [[ "$prompt" == *"终审合入门禁官"* ]]; then
     [[ "$prompt" =~ -\ PR:\ #([0-9]+) ]] && pr_tag="pr-${BASH_REMATCH[1]}"
     fu_json="$(jq -cn --arg tag "$pr_tag" '[{slug:("fu-" + $tag), title:("Follow-up for " + $tag), priority:"P2", reason:"hybrid routing test", body:"验证按父任务来源分流"}]')"
   fi
-  jq -n --argjson follow_up_issues "$fu_json" '{
+  qn_json='[]'
+  if [[ "${MOCK_EMIT_QUEUE_NEXT:-0}" == "1" && "$prompt" == *"- #649:"* ]]; then
+    qn_json='[
+      {"issue_number":649,"reason":"前置依赖 #77 已合入，下游可入队"},
+      {"issue_number":650,"reason":"测试已带 agy 标签被门禁拦截"},
+      {"issue_number":651,"reason":"测试禁止自动入队声明被门禁拦截"},
+      {"issue_number":652,"reason":"测试发版单被门禁拦截"},
+      {"issue_number":77,"reason":"测试当前合并单被门禁拦截"}
+    ]'
+  elif [[ "${MOCK_EMIT_QUEUE_NEXT:-0}" == "1" && -n "${MOCK_LOCAL_QN_ID:-}" && "$prompt" == *"- #${MOCK_LOCAL_QN_ID}:"* ]]; then
+    qn_json="$(jq -cn --argjson n "$MOCK_LOCAL_QN_ID" '[{issue_number:$n, reason:"本地单测试自动入队零远端调用"}]')"
+  fi
+  jq -n --argjson follow_up_issues "$fu_json" --argjson queue_next_issues "$qn_json" '{
     verdict: "merge",
     summary: "本地终审核对通过（代码+对比图完整），按 human-eval 等待人工看图放行。",
     pr_title: "fix: sharpen ROI edge blending",
@@ -102,7 +114,7 @@ if [[ "$prompt" == *"终审合入门禁官"* ]]; then
     checklist: [{item:"本地视觉对比图", status:"pass", note:"compare-roi.png 完整"}],
     blocking_issues: [],
     follow_up_issues: $follow_up_issues,
-    queue_next_issues: [],
+    queue_next_issues: $queue_next_issues,
     non_blocking_notes: []
   }' > "$out"
 elif [[ "$prompt" == *"端到端"* && "$prompt" == *"artifacts-"* ]]; then
@@ -116,17 +128,32 @@ d = pathlib.Path(sys.argv[1])
 for name in ("01_raw.png", "compare-roi.png"):
     (d / name).write_bytes(png)
 PY
-  jq -n '{
-    verdict: "pass",
-    summary: "已产出本地对比图 compare-roi.png，待人工看图确认。",
-    environment: "local-offline",
-    failure_stage: "",
-    reproducible_in_dev_sandbox: true,
-    scenarios: [{id:"S1", name:"输出 Before/After 对比图", status:"passed", details:"产出 compare-roi.png", evidence_paths:["compare-roi.png"]}],
-    failure_details: [],
-    evidence_paths: ["compare-roi.png", "01_raw.png"],
-    remaining_risks: ["最终视觉观感由人工看图裁决"]
-  }' > "$out"
+  if [[ "$prompt" == *"纯验收 Issue 附加规则"* ]]; then
+    jq -n '{
+      verdict: "pass",
+      summary: "纯验收场景全部通过，证据已归档。",
+      environment: "hybrid-acceptance",
+      failure_stage: "",
+      prerequisites_verified: true,
+      reproducible_in_dev_sandbox: true,
+      scenarios: [{id:"S1", name:"校验纯验收远端归档", status:"passed", details:"产出 compare-roi.png", evidence_paths:["compare-roi.png"]}],
+      failure_details: [],
+      evidence_paths: ["compare-roi.png", "01_raw.png"],
+      remaining_risks: []
+    }' > "$out"
+  else
+    jq -n '{
+      verdict: "pass",
+      summary: "已产出本地对比图 compare-roi.png，待人工看图确认。",
+      environment: "local-offline",
+      failure_stage: "",
+      reproducible_in_dev_sandbox: true,
+      scenarios: [{id:"S1", name:"输出 Before/After 对比图", status:"passed", details:"产出 compare-roi.png", evidence_paths:["compare-roi.png"]}],
+      failure_details: [],
+      evidence_paths: ["compare-roi.png", "01_raw.png"],
+      remaining_risks: ["最终视觉观感由人工看图裁决"]
+    }' > "$out"
+  fi
 else
   printf '%s' "$prompt" > "$MOCK_DIR/review-prompt.md"
   jq -n '{
@@ -354,8 +381,33 @@ case "$*" in
   'comment pr 88 - <!-- codex-e2e-comment -->')
     cat > "$HYB_MOCK_DIR/pr-88-e2e-comment.md"
     ;;
+  'comment pr 88 - <!-- codex-final-gate-comment -->')
+    cat > "$HYB_MOCK_DIR/pr-88-fg-comment.md"
+    ;;
+  'comment issue 77 - <!-- codex-final-gate-comment -->')
+    cat > "$HYB_MOCK_DIR/issue-77-fg-comment.md"
+    ;;
+  'comment issue 648 - <!-- codex-e2e-comment -->')
+    cat > "$HYB_MOCK_DIR/issue-648-e2e-comment.md"
+    ;;
+  'comment issue 649 - <!-- gongcao-auto-queue-comment -->')
+    cat > "$HYB_MOCK_DIR/issue-649-autoqueue-comment.md"
+    ;;
   'comment '*)
     cat >/dev/null
+    ;;
+  'list-issues open '*)
+    if [[ -f "$HYB_MOCK_DIR/remote-open-issues.json" ]]; then
+      cat "$HYB_MOCK_DIR/remote-open-issues.json"
+    else
+      printf '[]\n'
+    fi
+    ;;
+  'get-issue '*)
+    num="${2:-}"
+    if [[ -f "$HYB_MOCK_DIR/remote-open-issues.json" ]]; then
+      jq -c --argjson n "$num" 'map(select(.number == $n)) | first // empty' "$HYB_MOCK_DIR/remote-open-issues.json"
+    fi
     ;;
   'get-pr-comments '*|'get-issue-comments '*)
     printf '[]\n'
@@ -367,7 +419,7 @@ case "$*" in
     printf '%s\t%s\t%s\n' "${2:-}" "${4:-}" "${5:-}" >> "$HYB_MOCK_DIR/remote-create-issue"
     printf '199\thttps://github.com/acme/hybrid-demo/issues/199\tcreated\n'
     ;;
-  'init-labels'|'set-state '*|'update-pr '*|'mark-pr-ready '*|'merge-pr '*)
+  'init-labels'|'set-state '*|'update-pr '*|'mark-pr-ready '*|'merge-pr '*|'close-issue '*)
     ;;
   *)
     printf 'unexpected hyb gh-state call: %s\n' "$*" >&2
@@ -423,6 +475,18 @@ assert_eq "https://github.com/acme/hybrid-demo/pull/88" "$url_b" "hybrid github 
 assert_contains "$(cat "$fixture/hyb-mock/pr-77-body.md")" "Closes #77" "hybrid rewrites local task id to real GitHub issue #77"
 assert_eq "88" "$(hyb_env "$repo_dir/task.sh" anchor get "$t_gh_id" pr_number)" "pr_number anchor stored"
 
+# 验证 local-state.sh 为 source=github 渲染真实远端 URL 与 external_*_number 字段，纯本地任务保持 local://
+loc_issue_json="$(hyb_env "$repo_dir/local-state.sh" get-issue "$t_loc_id")"
+gh_issue_json="$(hyb_env "$repo_dir/local-state.sh" get-issue "$t_gh_id")"
+gh_pr_json="$(hyb_env "$repo_dir/local-state.sh" get-pr "$t_gh_id")"
+assert_eq "local://task/${t_loc_id}" "$(jq -r '.url' <<<"$loc_issue_json")" "local issue keeps local:// url"
+assert_eq "null" "$(jq -r '.external_issue_number' <<<"$loc_issue_json")" "local issue external_issue_number is null"
+assert_eq "https://github.com/acme/hybrid-demo/issues/77" "$(jq -r '.url' <<<"$gh_issue_json")" "github issue renders real remote url"
+assert_eq "77" "$(jq -r '.external_issue_number' <<<"$gh_issue_json")" "github issue exposes external_issue_number"
+assert_eq "88" "$(jq -r '.external_pr_number' <<<"$gh_pr_json")" "github pr exposes external_pr_number"
+assert_eq "77" "$(jq -r '.external_issue_number' <<<"$gh_pr_json")" "github pr exposes external_issue_number"
+assert_eq "github-pr" "$(jq -r '.delivery_mode' <<<"$gh_pr_json")" "github pr exposes delivery_mode"
+
 # 直接写入两个任务的评审签核评论并切至 approved，让同一个 e2e-loop.sh 进程连续处理本地与远端两个任务！
 for pair in "${t_loc_id}:${HYB_LOCAL_SHA}" "${t_gh_id}:${HYB_GH_SHA}"; do
   _id="${pair%%:*}"
@@ -441,7 +505,11 @@ done
   for _ in $(seq 1 120); do
     s1="$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$t_loc_id")")"
     s2="$(jq -r '.state' <<<"$("$repo_dir/task.sh" get "$t_gh_id")")"
-    [[ "$s1" == "e2e-passed" && "$s2" == "e2e-passed" ]] && break
+    [[ "$s1" == "e2e-passed" && "$s2" == "e2e-passed" \
+      && -s "$HYB_STATE/e2e/pr-${t_loc_id}/meta.json" \
+      && -s "$HYB_STATE/e2e/pr-${t_gh_id}/meta.json" \
+      && ! -f "$HYB_STATE/e2e/pr-${t_loc_id}/pending-e2e.json" \
+      && ! -f "$HYB_STATE/e2e/pr-${t_gh_id}/pending-e2e.json" ]] && break
     sleep 0.5
   done
   kill "$pid" 2>/dev/null || true
@@ -449,16 +517,32 @@ done
 )
 assert_eq "e2e-passed" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_loc_id")")" "hybrid e2e passed local task (log: $(tail -n 25 "$fixture/hyb-e2e.log"))"
 assert_eq "e2e-passed" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_gh_id")")" "hybrid e2e passed github task (log: $(tail -n 25 "$fixture/hyb-e2e.log"))"
+[[ ! -f "$HYB_STATE/e2e/pr-${t_loc_id}/pending-e2e.json" && ! -f "$HYB_STATE/e2e/pr-${t_gh_id}/pending-e2e.json" ]] \
+  || fail "hybrid e2e must finish handoff cleanup before subsequent stages"
 [[ -d "$HYB_STATE/evidence/pr-${t_loc_id}" ]] || fail "local task should archive evidence locally"
 git -C "$fixture/hyb-bare.git" show-ref --verify --quiet refs/heads/qa/e2e-evidence || fail "github task should push remote qa/e2e-evidence branch"
 assert_contains "$(cat "$fixture/hyb-mock/pr-88-e2e-comment.md")" "compare-roi.png?raw=true" "github task PR comment should embed ?raw=true image preview"
+assert_contains "$(cat "$fixture/hyb-mock/pr-88-e2e-comment.md")" "| 关联 Issue | #77 |" "github PR E2E comment must display real GitHub issue #77"
+! grep -Fq "| 关联 Issue | #${t_gh_id} |" "$fixture/hyb-mock/pr-88-e2e-comment.md" || fail "github PR E2E comment must NOT display local task id #${t_gh_id}"
+
+# 准备远端 GitHub 未打标/受门禁保护的 Open Issues 快照（验证 hybrid final-gate 远端自动接续闭环与硬门禁）
+cat > "$fixture/hyb-mock/remote-open-issues.json" <<'EOF'
+[
+  {"number":77,"title":"远端任务 B","body":"当前合并单","state":"OPEN","url":"https://github.com/acme/hybrid-demo/issues/77","labels":[{"name":"agy:e2e-passed"}]},
+  {"number":649,"title":"下游任务：#77 合并后自动接续","body":"前置依赖: #77\n\n验收标准齐全。","state":"OPEN","url":"https://github.com/acme/hybrid-demo/issues/649","labels":[]},
+  {"number":650,"title":"已有活动标签任务","body":"前置依赖: #77","state":"OPEN","url":"https://github.com/acme/hybrid-demo/issues/650","labels":[{"name":"agy:in-progress"}]},
+  {"number":651,"title":"人工确认任务","body":"前置依赖: #77\n禁止自动入队，待人工确认。","state":"OPEN","url":"https://github.com/acme/hybrid-demo/issues/651","labels":[]},
+  {"number":652,"title":"发版追踪单","body":"<!-- gongcao-release -->\n前置依赖: #77","state":"OPEN","url":"https://github.com/acme/hybrid-demo/issues/652","labels":[]}
+]
+EOF
 
 # 同一个 final-gate-loop.sh 实例自动分流：
-#   - Task #1 (local-merge) 执行本地 git merge，follow-up 仅落本地 SQLite backlog（零远端 create-issue）
-#   - Task #2 (github-pr) 调用远端 merge-pr 88，follow-up 委托远端 GitHub 建单（不带 agy:todo）
+#   - Task #1 (local-merge) 执行本地 git merge，follow-up 仅落本地 SQLite backlog，queue_next_issues 零远端调用
+#   - Task #2 (github-pr) 调用远端 merge-pr 88，follow-up 委托远端建单，queue_next_issues 委托远端拉取/校验/评论/打标 #649 并拦截 #650/#651/#652/#77
 (
   export_hyb_env
   export CREATE_FOLLOWUP_ISSUES="1" MOCK_EMIT_FOLLOWUPS="1"
+  export AUTO_QUEUE_NEXT_ISSUES="1" MAX_QUEUED_NEXT_ISSUES="3" MOCK_EMIT_QUEUE_NEXT="1"
   timeout --kill-after=5 60 bash "$repo_dir/final-gate-loop.sh" >"$fixture/hyb-fg.log" 2>&1 &
   pid=$!
   trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
@@ -480,6 +564,19 @@ grep -q "local-change" "$fixture/hyb-repo/app.py" || fail "hybrid local task sho
 grep -q "^merge-pr 88 " "$fixture/hyb-mock/remote-calls" || fail "hybrid github task MUST call remote merge-pr 88"
 grep -Fxq "set-state issue 77 done" "$fixture/hyb-mock/remote-calls" || fail "hybrid github task must mark remote issue #77 done"
 
+# 验证 hybrid 模式下 final-gate 评论使用真实远端编号 (#77 / PR #88)，以及远端自动接续闭环与硬门禁
+assert_contains "$(cat "$fixture/hyb-mock/pr-88-fg-comment.md")" "| 关联 Issue | #77 |" "github PR final-gate comment must display real GitHub issue #77"
+! grep -Fq "| 关联 Issue | #${t_gh_id} |" "$fixture/hyb-mock/pr-88-fg-comment.md" || fail "github PR final-gate comment must NOT display local task id #${t_gh_id}"
+assert_contains "$(cat "$fixture/hyb-mock/issue-77-fg-comment.md")" "| 关联 Issue | #77 |" "github Issue final-gate comment must display real GitHub issue #77"
+grep -q "^list-issues open " "$fixture/hyb-mock/remote-calls" || fail "hybrid github-pr final-gate must list remote open issues"
+grep -Fxq "get-issue 649" "$fixture/hyb-mock/remote-calls" || fail "hybrid queue_next_issues must evaluate remote issue #649"
+grep -Fxq "set-state issue 649 todo" "$fixture/hyb-mock/remote-calls" || fail "hybrid queue_next_issues must label remote issue #649 todo"
+assert_contains "$(cat "$fixture/hyb-mock/issue-649-autoqueue-comment.md")" "PR #88" "remote auto-queue comment must reference real PR #88"
+assert_contains "$(cat "$fixture/hyb-mock/issue-649-autoqueue-comment.md")" "Issue #77" "remote auto-queue comment must reference real Issue #77"
+for blocked_qn in 650 651 652 77; do
+  ! grep -Fxq "set-state issue ${blocked_qn} todo" "$fixture/hyb-mock/remote-calls" || fail "host guard must block auto-queue for remote issue #${blocked_qn}"
+done
+
 # 验证 hybrid 模式下 final-gate follow_up_issues 按父任务 delivery_mode 分流：
 hyb_tasks_after_fg="$(hyb_env "$repo_dir/task.sh" list --limit 50)"
 loc_fg_fu_json="$(jq -c --arg t "Follow-up for pr-${t_loc_id}" '[.[] | select(.title == $t)]' <<<"$hyb_tasks_after_fg")"
@@ -489,11 +586,73 @@ assert_eq "local" "$(jq -r '.[0].source' <<<"$loc_fg_fu_json")" "hybrid local pa
 ! grep -q "^create-issue Follow-up for pr-${t_loc_id} " "$fixture/hyb-mock/remote-calls" || fail "hybrid local parent follow-up must NOT invoke remote gh-state"
 assert_contains "$(jq -r '.follow_up_issues[0].url // ""' "$HYB_STATE/final-gate/pr-${t_loc_id}/meta.json")" "local://task/" "local parent final-gate meta should record local:// follow-up url"
 
-assert_eq "0" "$(jq --arg t "Follow-up for pr-${t_gh_id}" '[.[] | select(.title == $t)] | length' <<<"$hyb_tasks_after_fg")" "hybrid github parent follow-up must NOT create local SQLite task"
-grep -q "^create-issue Follow-up for pr-${t_gh_id} " "$fixture/hyb-mock/remote-calls" || fail "hybrid github parent follow-up MUST invoke remote gh-state"
-gh_fg_fu_rec="$(grep -F "Follow-up for pr-${t_gh_id}" "$fixture/hyb-mock/remote-create-issue" | head -n 1)"
+assert_eq "0" "$(jq --arg t "Follow-up for pr-88" '[.[] | select(.title == $t)] | length' <<<"$hyb_tasks_after_fg")" "hybrid github parent follow-up must NOT create local SQLite task"
+grep -q "^create-issue Follow-up for pr-88 " "$fixture/hyb-mock/remote-calls" || fail "hybrid github parent follow-up MUST invoke remote gh-state"
+gh_fg_fu_rec="$(grep -F "Follow-up for pr-88" "$fixture/hyb-mock/remote-create-issue" | head -n 1)"
 assert_eq "" "$(printf '%s\n' "$gh_fg_fu_rec" | cut -f2)" "hybrid github parent follow-up must NOT carry agy:todo label"
 assert_eq "https://github.com/acme/hybrid-demo/issues/199" "$(jq -r '.follow_up_issues[0].url // ""' "$HYB_STATE/final-gate/pr-${t_gh_id}/meta.json")" "github parent final-gate meta should record remote follow-up url"
+
+# PART 3.1: hybrid 纯验收 GitHub Issue (#648) 端到端闭环（真实远端 URL -> 永久证据直链 -> 真实编号评论 -> 远端 close-issue 648）
+#           + hybrid 纯本地任务 close-issue 与 final-gate queue_next_issues 零远端调用守卫
+HYB_MAIN_SHA="$(git -C "$fixture/hyb-repo" rev-parse origin/main)"
+t_acc_id="$(jq -r '.id' <<<"$(hyb_env "$repo_dir/task.sh" create --title "纯验收远端单 #648" --description "验收基线提交" --source github --external-ref "github:acme/hybrid-demo#648" --delivery-mode github-pr --state ready-for-e2e)")"
+hyb_env "$repo_dir/task.sh" anchor set "$t_acc_id" gh_issue_number "648" >/dev/null
+acc_body_sha="$(printf '%s' "验收基线提交" | sha256sum | awk '{print substr($1,1,16)}')"
+mkdir -p "$HYB_STATE/e2e/issue-${t_acc_id}"
+jq -n --arg sha "$HYB_MAIN_SHA" --arg bsha "$acc_body_sha" '{
+  sha: $sha,
+  branch: "main",
+  issue_body_sha: $bsha,
+  plan: [{
+    id: "S1",
+    scenario: "校验纯验收远端归档",
+    entrypoint: "app.py",
+    capability_basis: "cli",
+    preflight_hint: "python3",
+    action: "run",
+    expected: "pass"
+  }]
+}' > "$HYB_STATE/e2e/issue-${t_acc_id}/acceptance.json"
+(
+  export_hyb_env
+  timeout --kill-after=5 45 bash "$repo_dir/e2e-loop.sh" --once >"$fixture/hyb-acc-e2e.log" 2>&1 || true
+)
+assert_eq "done" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_acc_id")")" "hybrid acceptance github issue should complete to done (log: $(tail -n 25 "$fixture/hyb-acc-e2e.log"))"
+grep -Fxq "close-issue 648" "$fixture/hyb-mock/remote-calls" || fail "hybrid acceptance github issue MUST delegate close-issue 648 to remote gh-state"
+assert_contains "$(cat "$fixture/hyb-mock/issue-648-e2e-comment.md")" "https://github.com/acme/hybrid-demo/tree/" "acceptance github issue comment must include permanent evidence tree url"
+assert_contains "$(cat "$fixture/hyb-mock/issue-648-e2e-comment.md")" "https://github.com/acme/hybrid-demo/blob/" "acceptance github issue comment must include permanent evidence blob file links"
+assert_contains "$(cat "$fixture/hyb-mock/issue-648-e2e-comment.md")" "| 关联 Issue | #648 |" "acceptance github issue comment must display real GitHub issue #648"
+! grep -Fq "(仅本地)" "$fixture/hyb-mock/issue-648-e2e-comment.md" || fail "acceptance github issue comment must NOT claim evidence is local-only"
+! grep -Fq "| 关联 Issue | #${t_acc_id} |" "$fixture/hyb-mock/issue-648-e2e-comment.md" || fail "acceptance github issue comment must NOT display local SQLite id #${t_acc_id}"
+
+# 纯本地任务 close-issue 与 final-gate queue_next_issues 在 hybrid 模式下均零远端调用
+t_loc_close_id="$(jq -r '.id' <<<"$(hyb_env "$repo_dir/task.sh" create --title "纯本地关单任务" --delivery-mode local-branch)")"
+remote_calls_before_loc_ops="$(wc -l < "$fixture/hyb-mock/remote-calls" | tr -d ' ')"
+hyb_env "$repo_dir/local-state.sh" close-issue "$t_loc_close_id"
+assert_eq "done" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_loc_close_id")")" "local close-issue must mark local task done"
+git -C "$fixture/hyb-repo" checkout -q main
+git -C "$fixture/hyb-repo" checkout -q -b feat/local-qn-zero-remote
+printf 'local-qn\n' >> "$fixture/hyb-repo/app.py"
+git -C "$fixture/hyb-repo" add app.py
+git -C "$fixture/hyb-repo" commit -q -m "feat: local zero remote qn"
+HYB_LOC_QN_SHA="$(git -C "$fixture/hyb-repo" rev-parse HEAD)"
+git -C "$fixture/hyb-repo" checkout -q main
+t_loc_fg_id="$(jq -r '.id' <<<"$(hyb_env "$repo_dir/task.sh" create --title "纯本地终审零远端" --delivery-mode local-branch)")"
+printf 'Closes #%s\n' "$t_loc_fg_id" > "$fixture/hyb-loc-fg-body.md"
+hyb_env "$repo_dir/local-state.sh" ensure-pr "$t_loc_fg_id" "feat/local-qn-zero-remote" "main" "feat: local qn" "$fixture/hyb-loc-fg-body.md" >/dev/null
+printf '<!-- codex-review-comment -->\n<!-- codex-review-meta:{"head_sha":"%s","verdict":"approve","e2e_decision":"skip_not_needed","e2e_checks":[],"e2e_plan":[]} -->\n' "$HYB_LOC_QN_SHA" \
+  | hyb_env "$repo_dir/task.sh" comment set pr "$t_loc_fg_id" --marker "<!-- codex-review-comment -->" --body-file - >/dev/null
+hyb_env "$repo_dir/task.sh" set-state "$t_loc_fg_id" e2e-skipped >/dev/null
+(
+  export_hyb_env
+  export AUTO_QUEUE_NEXT_ISSUES="1" MAX_QUEUED_NEXT_ISSUES="2" MOCK_EMIT_QUEUE_NEXT="1" MOCK_LOCAL_QN_ID="$t_loc_fg_id"
+  timeout --kill-after=5 30 bash "$repo_dir/final-gate-loop.sh" --once >"$fixture/hyb-loc-fg.log" 2>&1 || true
+)
+assert_eq "done" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_loc_fg_id")")" "local-branch task should finish final-gate"
+remote_calls_after_loc_ops="$(wc -l < "$fixture/hyb-mock/remote-calls" | tr -d ' ')"
+# 仅允许 get-repo-merge-settings（全局读），禁止任何 list-issues / get-issue / comment / set-state / close-issue 远端调用
+loc_remote_delta="$(sed -n "$((remote_calls_before_loc_ops + 1)),\$p" "$fixture/hyb-mock/remote-calls" | grep -v '^get-repo-merge-settings$' || true)"
+assert_eq "" "$loc_remote_delta" "hybrid pure-local close-issue and final-gate list-issues/queue_next must make ZERO remote issue/pr calls"
 
 # 验证 start-gongcao.sh 在默认 TASK_BACKEND=hybrid 下于 gongcao:monitor 挂载 pool-worker.sh maintenance
 mkdir -p "$fixture/hyb-tmux-bin" "$fixture/hyb-home/agy"

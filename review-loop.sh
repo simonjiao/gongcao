@@ -913,6 +913,8 @@ while true; do
   task_start_sec=$SECONDS
 
   pr_num="$("$JQ_BIN" -r '.number' <<<"$next_pr_json")"
+  display_pr_num="$("$JQ_BIN" -r '.external_pr_number // .number' <<<"$next_pr_json")"
+  display_issue_num="$("$JQ_BIN" -r '.external_issue_number // ""' <<<"$next_pr_json")"
   pr_title="$("$JQ_BIN" -r '.title' <<<"$next_pr_json")"
   pr_body="$("$JQ_BIN" -r '.body // ""' <<<"$next_pr_json")"
   pr_url="$("$JQ_BIN" -r '.url' <<<"$next_pr_json")"
@@ -928,7 +930,7 @@ while true; do
     conflict_md="$("$CAT_BIN" <<EOF
 ### ${ENGINE_NAME} 独立评审前置拦截：存在合并冲突
 
-- PR #${pr_num}（\`${head_branch}\` -> \`${base_branch}\`）当前合并状态为 \`${mergeable:-CONFLICTING}\` / \`${merge_state:-DIRTY}\`。
+- PR #${display_pr_num}（\`${head_branch}\` -> \`${base_branch}\`）当前合并状态为 \`${mergeable:-CONFLICTING}\` / \`${merge_state:-DIRTY}\`。
 - 已将状态切为 \`${LABEL_PREFIX}changes-requested\`，请先同步最新 \`${base_branch}\` 并解决合并冲突后再进入评审（本次不消耗评审轮次）。
 EOF
 )"
@@ -1044,8 +1046,12 @@ EOF
       _ib_hash="$(printf '%s' "$issue_body" | "$SHA256SUM_BIN")"
       issue_body_sha="${_ib_hash%% *}"
       issue_body_sha="${issue_body_sha:0:16}"
+      if [[ -z "$display_issue_num" ]]; then
+        display_issue_num="$("$JQ_BIN" -r '.external_issue_number // ""' <<<"$issue_json")"
+      fi
+      [[ -n "$display_issue_num" ]] || display_issue_num="$issue_num"
       issue_section="$("$CAT_BIN" <<EOF
-- Issue: #${issue_num} (${issue_url})
+- Issue: #${display_issue_num} (${issue_url})
 - 标题: ${issue_title}
 - 标签: ${issue_labels}
 
@@ -1055,6 +1061,7 @@ EOF
 )"
     fi
   fi
+  [[ -n "$display_issue_num" ]] || display_issue_num="$issue_num"
 
   invalid_state="${review_dir}/invalid-report.json"
   [[ "$DRY_RUN" == "1" ]] && invalid_state="${review_dir}/invalid-report-dry-run.json"
@@ -1169,7 +1176,7 @@ EOF
     budget_block_md="$("$CAT_BIN" <<EOF
 ### ${ENGINE_NAME} 独立评审前置拦截：Issue 预算格式无效
 
-- PR #${pr_num}（关联 Issue #${issue_num:-"(未关联)"}）当前有效预算无法解析：${review_budget_error}
+- PR #${display_pr_num}（关联 Issue #${display_issue_num:-"(未关联)"}）当前有效预算无法解析：${review_budget_error}
 - 已将状态切为 \`${LABEL_PREFIX}blocked\`，请修正预算声明后再重新进入评审（本次不消耗评审轮次）。
 EOF
 )"
@@ -1326,7 +1333,7 @@ EOF
 你是一名独立、严谨的代码评审者（Independent Reviewer）。请严格依据原始 Issue 要求，评审以下 Pull Request 的实际代码变更。
 
 ## PR 信息
-- PR: #${pr_num} (${pr_url})
+- PR: #${display_pr_num} (${pr_url})
 - 标题: ${pr_title}
 - 分支: \`${head_branch}\` -> \`${base_branch}\`
 - 最新 Commit: \`${head_sha}\`
@@ -1813,7 +1820,7 @@ EOF
     fi
   fi
 
-  review_md="$(render_review_markdown "$verdict_file" "$pr_num" "$issue_num" "$head_sha" "$current_round" "$final_pr_state" "$effective_e2e_decision" "$e2e_reused_sha" "$e2e_downgrade_note" "$round_effort" "$cycle_round" "${review_dir}/round-history.jsonl" "$new_stalled_rounds")${extra_notice}"
+  review_md="$(render_review_markdown "$verdict_file" "$display_pr_num" "$display_issue_num" "$head_sha" "$current_round" "$final_pr_state" "$effective_e2e_decision" "$e2e_reused_sha" "$e2e_downgrade_note" "$round_effort" "$cycle_round" "${review_dir}/round-history.jsonl" "$new_stalled_rounds")${extra_notice}"
   printf '%s\n' "$review_md" > "$comment_file"
 
   iso_now="$("$DATE_BIN" --iso-8601=seconds)"
