@@ -1772,7 +1772,7 @@ assert_calls 1 agy-review
 grep -Fq 'sandbox=1' "$fixture/last-agy-flags" || fail '17a agy review 应启用 --sandbox'
 grep -Fq 'model=claude-sonnet-5-5-high' "$fixture/last-agy-flags" || fail '17a agy review 默认模型应为 claude-sonnet-5-5-high'
 grep -Fq '### agy 独立评审报告' "$fixture/reviews-agy/pr-7/review-comment.md" || fail '17a agy review 报告标题应显示 agy'
-grep -Fq '`claude-sonnet-5-5-high`' "$fixture/reviews-agy/pr-7/review-comment.md" || fail '17a agy review 报告模型应显示 claude-sonnet-5-5-high'
+grep -Fq '`agy:claude-sonnet-5-5-high`' "$fixture/reviews-agy/pr-7/review-comment.md" || fail '17a agy review 报告模型应显示 agy:claude-sonnet-5-5-high'
 
 AGENT_ENGINE=agy CODEX_E2E_BYPASS_APPROVALS=1 E2E_ROOT="$fixture/e2e-agy" run_loop e2e 1
 assert_calls 1 agy-e2e
@@ -1787,7 +1787,7 @@ assert_calls 1 agy-final
 grep -Fq 'sandbox=1' "$fixture/last-agy-flags" || fail '17c agy final-gate 应启用 --sandbox'
 grep -Fq 'model=claude-opus-5-5-high' "$fixture/last-agy-flags" || fail '17c agy final-gate 默认模型应为 claude-opus-5-5-high'
 grep -Fq '### agy 终审合入门禁报告（Final Gate）' "$fixture/final-agy/pr-7/final-gate-comment.md" || fail '17c agy final-gate 报告标题应显示 agy'
-grep -Fq '`claude-opus-5-5-high`' "$fixture/final-agy/pr-7/final-gate-comment.md" || fail '17c agy final-gate 报告模型应显示 claude-opus-5-5-high'
+grep -Fq '`agy:claude-opus-5-5-high`' "$fixture/final-agy/pr-7/final-gate-comment.md" || fail '17c agy final-gate 报告模型应显示 agy:claude-opus-5-5-high'
 
 # 17d. 超过 110 KiB 的超长 prompt 应自动转为 --add-dir + 读取路径，避免 Linux MAX_ARG_STRLEN (E2BIG)
 big_prompt="$fixture/big-prompt.md"
