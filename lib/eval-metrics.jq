@@ -14,7 +14,8 @@ def parse_activity_line:
   | ($base.rest | cap_num("Issue #(?<n>[0-9]+)")) as $issue_num
   | ($base.rest | cap_num(", r(?<n>[0-9]+)\\)")) as $round_num
   | ($base.rest | cap_num("\\((?<n>[0-9]+)s\\)")) as $dur1
-  | ($base.rest | cap_num(", (?<n>[0-9]+)s\\)")) as $dur2
+  | ($base.rest | cap_num(", (?:exec=)?(?<n>[0-9]+)s(?:,|\\))")) as $dur2
+  | ($base.rest | cap_num("wait=(?<n>[0-9]+)s")) as $wait_sec
   | ($base.rest | cap_str("-> (?<v>[^ (]+)")) as $outcome
   | ($base.rest | sub(" \\[model=[^\\]]+\\]$"; "") | cap_str("(?<v>agy:[a-z0-9-]+)")) as $target_state
   | {
@@ -27,6 +28,7 @@ def parse_activity_line:
       outcome: ($outcome // ""),
       target_state: ($target_state // ""),
       duration_sec: ($dur1 // $dur2),
+      wait_sec: $wait_sec,
       raw: $base.rest
     };
 

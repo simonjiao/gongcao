@@ -76,14 +76,25 @@ cat > "$fixture/bin/codex" <<'EOF'
 #!/usr/bin/bash
 set -euo pipefail
 out=""
+workdir="$PWD"
 while (( $# > 0 )); do
   case "$1" in
     -o|--output-last-message) out="$2"; shift 2 ;;
+    -C) workdir="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
 prompt="$(cat)"
-if [[ "$prompt" == *"终审合入门禁官"* ]]; then
+if [[ "$prompt" == *"终审冲突分诊与合并处理官"* ]]; then
+  printf '%s' "$prompt" > "$MOCK_DIR/conflict-prompt.md"
+  printf 'v1\nmain-local-ahead\nbranch-local-change\n' > "$workdir/app.py"
+  jq -n '{
+    action: "resolved",
+    reason: "相邻新增行机械冲突，保留主干与分支双方改动",
+    resolved_files: ["app.py"],
+    verification_note: "syntax ok"
+  }' > "$out"
+elif [[ "$prompt" == *"终审合入门禁官"* ]]; then
   printf '%s' "$prompt" > "$MOCK_DIR/final-prompt.md"
   fu_json='[]'
   if [[ "${MOCK_EMIT_FOLLOWUPS:-0}" == "1" ]]; then
@@ -211,6 +222,7 @@ assert_eq "$FEAT_SHA" "$("$repo_dir/task.sh" anchor get "$tid" e2e_passed_sha)" 
 art_list="$("$repo_dir/task.sh" artifact list "$tid")"
 assert_contains "$art_list" "compare-roi.png" "compare-roi.png registered in SQLite artifacts"
 assert_contains "$art_list" "visual-review.html" "visual-review.html registered in SQLite artifacts"
+assert_eq "0" "$(jq -r '.wait_sec' "$STATE_ROOT/e2e/pr-${tid}/attempts.jsonl" | tail -n 1)" "no-wait e2e records wait_sec=0"
 
 # 1.4 运行 final-gate-loop.sh -> human-eval 必须暂停在 ready-to-merge 等待人工看图
 run_loop_until_state "$repo_dir/final-gate-loop.sh" "ready-to-merge" "$fixture/fg1.log"
@@ -524,6 +536,7 @@ git -C "$fixture/hyb-bare.git" show-ref --verify --quiet refs/heads/qa/e2e-evide
 assert_contains "$(cat "$fixture/hyb-mock/pr-88-e2e-comment.md")" "compare-roi.png?raw=true" "github task PR comment should embed ?raw=true image preview"
 assert_contains "$(cat "$fixture/hyb-mock/pr-88-e2e-comment.md")" "| 关联 Issue | #77 |" "github PR E2E comment must display real GitHub issue #77"
 ! grep -Fq "| 关联 Issue | #${t_gh_id} |" "$fixture/hyb-mock/pr-88-e2e-comment.md" || fail "github PR E2E comment must NOT display local task id #${t_gh_id}"
+grep -qE "PR #${t_loc_id} .*agy:e2e-passed, [0-9]+s\)" "$HYB_STATE/activity.log" || fail "no-wait e2e should keep concise Xs format in activity.log: $(cat "$HYB_STATE/activity.log")"
 
 # 准备远端 GitHub 未打标/受门禁保护的 Open Issues 快照（验证 hybrid final-gate 远端自动接续闭环与硬门禁）
 cat > "$fixture/hyb-mock/remote-open-issues.json" <<'EOF'
@@ -653,6 +666,65 @@ remote_calls_after_loc_ops="$(wc -l < "$fixture/hyb-mock/remote-calls" | tr -d '
 # 仅允许 get-repo-merge-settings（全局读），禁止任何 list-issues / get-issue / comment / set-state / close-issue 远端调用
 loc_remote_delta="$(sed -n "$((remote_calls_before_loc_ops + 1)),\$p" "$fixture/hyb-mock/remote-calls" | grep -v '^get-repo-merge-settings$' || true)"
 assert_eq "" "$loc_remote_delta" "hybrid pure-local close-issue and final-gate list-issues/queue_next must make ZERO remote issue/pr calls"
+
+# 3b. hybrid local-branch：
+#   - E2E 等资源锁时拆分记录 wait_sec 与 exec_sec（终端摘要、activity.log、attempts.jsonl）
+#   - final-gate 冲突分诊在 origin/main 滞后时仍以本地 main 为基线，就地消解并仅更新本地 ref（零 push）
+hyb_base_old="$(git -C "$fixture/hyb-repo" rev-parse origin/main)"
+git -C "$fixture/hyb-repo" checkout -q main
+printf 'main-local-ahead\n' >> "$fixture/hyb-repo/app.py"
+git -C "$fixture/hyb-repo" add app.py
+git -C "$fixture/hyb-repo" commit -q -m "local main ahead of stale origin/main"
+git -C "$fixture/hyb-repo" checkout -q -b feat/local-conflict "$hyb_base_old"
+printf 'branch-local-change\n' >> "$fixture/hyb-repo/app.py"
+git -C "$fixture/hyb-repo" add app.py
+git -C "$fixture/hyb-repo" commit -q -m "feat: local branch conflicting with local main only"
+HYB_CONF_SHA="$(git -C "$fixture/hyb-repo" rev-parse HEAD)"
+git -C "$fixture/hyb-repo" checkout -q main
+
+t_conf_id="$(jq -r '.id' <<<"$(hyb_env "$repo_dir/task.sh" create --title "本地冲突分诊与等锁计时验证" --delivery-mode local-branch)")"
+printf 'Summary conflict\n\nCloses #%s\n' "$t_conf_id" > "$fixture/hyb-body-conf.md"
+hyb_env "$repo_dir/local-state.sh" ensure-pr "$t_conf_id" "feat/local-conflict" "main" "feat: local conflict" "$fixture/hyb-body-conf.md" >/dev/null
+printf '<!-- codex-review-comment -->\n<!-- codex-review-meta:{"head_sha":"%s","verdict":"approve","e2e_decision":"run_e2e","e2e_checks":["输出 Before/After 对比图"],"e2e_plan":[{"id":"S1","scenario":"输出 Before/After 对比图","capability_basis":"cli","entrypoint":"app.py","preflight_hint":"python3","preserve_first_run":false}]} -->\n' "$HYB_CONF_SHA" \
+  | hyb_env "$repo_dir/task.sh" comment set pr "$t_conf_id" --marker "<!-- codex-review-comment -->" --body-file - >/dev/null
+hyb_env "$repo_dir/task.sh" set-state "$t_conf_id" approved >/dev/null
+
+mkdir -p "$fixture/hyb-home/locks"
+: > "$fixture/hyb-e2e-wait.log"
+(
+  flock -x 9
+  for _ in $(seq 1 100); do
+    grep -q '等待释放' "$fixture/hyb-e2e-wait.log" 2>/dev/null && break
+    sleep 0.1
+  done
+  sleep 2
+) 9>"$fixture/hyb-home/locks/resource-gpu-wait-test.lock" &
+lock_holder_pid=$!
+sleep 0.2
+hyb_env env E2E_RESOURCE_GROUP="gpu-wait-test" "$repo_dir/e2e-loop.sh" --once >"$fixture/hyb-e2e-wait.log" 2>&1
+wait "$lock_holder_pid" 2>/dev/null || true
+assert_eq "e2e-passed" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_conf_id")")" "hybrid wait-split e2e passed (log: $(cat "$fixture/hyb-e2e-wait.log"))"
+grep -qE '耗时 exec=[0-9]+s, wait=[1-9][0-9]*s\)' "$fixture/hyb-e2e-wait.log" || fail "e2e terminal summary missing split exec/wait timing: $(cat "$fixture/hyb-e2e-wait.log")"
+grep -qE "PR #${t_conf_id} .*exec=[0-9]+s, wait=[1-9][0-9]*s\)" "$HYB_STATE/activity.log" || fail "activity.log missing split exec/wait timing: $(cat "$HYB_STATE/activity.log")"
+jq -e '(.wait_sec >= 1) and (.duration_sec >= 0)' "$HYB_STATE/e2e/pr-${t_conf_id}/attempts.jsonl" >/dev/null || fail "attempts.jsonl missing wait_sec/duration_sec"
+
+rm -f "$fixture/mock/conflict-prompt.md" "$fixture/mock/final-prompt.md"
+hyb_env "$repo_dir/final-gate-loop.sh" --once >"$fixture/hyb-fg-conf.log" 2>&1
+assert_eq "done" "$(jq -r '.state' <<<"$(hyb_env "$repo_dir/task.sh" get "$t_conf_id")")" "hybrid local-branch conflict resolved & done (log: $(tail -n 30 "$fixture/hyb-fg-conf.log"))"
+[[ -s "$fixture/mock/conflict-prompt.md" ]] || fail "hybrid local-branch must detect conflict against local main (not stale origin/main)"
+assert_contains "$(cat "$fixture/mock/conflict-prompt.md")" '与最新 `main` 演练合并' "conflict triage prompt must use local main baseline"
+assert_contains "$(cat "$fixture/mock/final-prompt.md")" '领先 `main`' "final-gate prompt must use local main baseline for local-branch task"
+new_conf_sha="$(git -C "$fixture/hyb-repo" rev-parse refs/heads/feat/local-conflict)"
+[[ "$new_conf_sha" != "$HYB_CONF_SHA" ]] || fail "local branch ref must advance to resolved merge commit"
+assert_eq "$HYB_CONF_SHA" "$(git -C "$fixture/hyb-repo" rev-parse "${new_conf_sha}^1")" "resolved merge commit parent1 preserves E2E SHA"
+! git -C "$fixture/hyb-bare.git" show-ref --verify --quiet refs/heads/feat/local-conflict || fail "hybrid local-branch conflict resolution must NOT push to origin"
+assert_eq "origin/main" "$(hyb_env bash -c '
+  SCRIPT_DIR="$1"; REPO_ROOT="$REPO_DIR"; GIT_BIN="$(command -v git)"; JQ_BIN="$(command -v jq)"
+  source "$SCRIPT_DIR/lib/workflow-config.sh"
+  base_ref="origin/main"
+  if ! task_uses_remote_git "$2" || ! "$GIT_BIN" -C "$REPO_ROOT" rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then base_ref="main"; fi
+  printf "%s" "$base_ref"
+' _ "$repo_dir" "$t_gh_id")" "hybrid github-pr task must continue using origin/main baseline"
 
 # 验证 start-gongcao.sh 在默认 TASK_BACKEND=hybrid 下于 gongcao:monitor 挂载 pool-worker.sh maintenance
 mkdir -p "$fixture/hyb-tmux-bin" "$fixture/hyb-home/agy"

@@ -425,6 +425,17 @@ prepare_evidence_checkout() {
   fi
 }
 
+# 统一判定任务基准分支引用：local 或 hybrid 本地任务使用本地 <base_branch>，远端任务优先使用 origin/<base_branch>
+resolve_task_base_ref() {
+  local base_branch="$1"
+  local task_id="${2:-}"
+  local base_ref="origin/${base_branch}"
+  if ! task_uses_remote_git "$task_id" || ! "$GIT_BIN" -C "$REPO_ROOT" rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
+    base_ref="${base_branch}"
+  fi
+  printf '%s' "$base_ref"
+}
+
 # 确定性本地 Git 合并演练与拓扑检查（无副作用，不修改工作区）
 # 参数: <base_branch> <head_sha> [do_fetch=0|1]
 # 输出 JSON: {status, behind_count, ahead_count, merge_commit_count, conflict_files, conflict_detail, overlap_files, base_commits, pr_commits}
@@ -433,10 +444,8 @@ inspect_git_merge_state() {
   local head_sha="$2"
   local do_fetch="${3:-0}"
   local task_id="${4:-}"
-  local base_ref="origin/${base_branch}"
-  if ! task_uses_remote_git "$task_id" || ! "$GIT_BIN" -C "$REPO_ROOT" rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
-    base_ref="${base_branch}"
-  fi
+  local base_ref=""
+  base_ref="$(resolve_task_base_ref "$base_branch" "$task_id")"
 
   local mt_status="unknown"
   local behind_count=0
@@ -619,10 +628,9 @@ triage_and_resolve_conflict() {
   local stage_tag="$7"
 
   local resolve_wt="${WORKTREE_ROOT}/final-resolve-pr-${pr_num}"
-  local base_ref="origin/${base_branch}"
-  if is_local_task_backend || ! "$GIT_BIN" -C "$REPO_ROOT" rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
-    base_ref="${base_branch}"
-  fi
+  local use_remote_git=0
+  task_uses_remote_git "$pr_num" && use_remote_git=1
+  local base_ref=""
 
   emit_triage_json() {
     "$JQ_BIN" -n \
@@ -659,10 +667,12 @@ triage_and_resolve_conflict() {
   (
     "$FLOCK_BIN" -x 9
     "$GIT_BIN" -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
-    "$GIT_BIN" -C "$REPO_ROOT" fetch --prune origin "$base_branch" >&2 || true
-    if ! "$GIT_BIN" -C "$REPO_ROOT" cat-file -e "${head_sha}^{commit}" 2>/dev/null; then
-      "$GIT_BIN" -C "$REPO_ROOT" fetch origin "pull/${pr_num}/head" >&2 || \
-        "$GIT_BIN" -C "$REPO_ROOT" fetch origin "$head_branch" >&2 || true
+    if (( use_remote_git == 1 )); then
+      "$GIT_BIN" -C "$REPO_ROOT" fetch --prune origin "$base_branch" >&2 || true
+      if ! "$GIT_BIN" -C "$REPO_ROOT" cat-file -e "${head_sha}^{commit}" 2>/dev/null; then
+        "$GIT_BIN" -C "$REPO_ROOT" fetch origin "pull/${pr_num}/head" >&2 || \
+          "$GIT_BIN" -C "$REPO_ROOT" fetch origin "$head_branch" >&2 || true
+      fi
     fi
 
     if [[ -e "${resolve_wt}/.git" ]]; then
@@ -674,6 +684,7 @@ triage_and_resolve_conflict() {
     fi
   ) 9>"$REPO_GIT_LOCK"
 
+  base_ref="$(resolve_task_base_ref "$base_branch" "$pr_num")"
   if "$GIT_BIN" -C "$resolve_wt" merge --no-commit --no-ff "$base_ref" >/dev/null 2>&1; then
     merge_clean=1
   fi
@@ -857,7 +868,11 @@ EOF
       exit 1
     fi
 
-    "$GIT_BIN" -C "$resolve_wt" push origin "HEAD:refs/heads/${head_branch}" >&2
+    if (( use_remote_git == 1 )); then
+      "$GIT_BIN" -C "$resolve_wt" push origin "HEAD:refs/heads/${head_branch}" >&2
+    else
+      "$GIT_BIN" -C "$REPO_ROOT" update-ref "refs/heads/${head_branch}" "$committed_sha" "$head_sha" >&2
+    fi
     printf '%s\n' "$committed_sha" > "${final_dir}/.resolved-sha-${stage_tag}-${run_ts}"
   ) 9>"$REPO_GIT_LOCK" && push_ok=1 || commit_err="提交或推送合并提交失败"
 
@@ -2125,10 +2140,11 @@ EOF
   fi
   [[ -n "$display_issue_num" ]] || display_issue_num="$issue_num"
 
+  prompt_base_ref="$(resolve_task_base_ref "$base_branch" "$pr_num")"
   pr_diff_raw="$(gh_state get-pr-diff "$pr_num" 2>/dev/null || true)"
   pr_diff_snippet="${pr_diff_raw:0:MAX_DIFF_BYTES}"
   if (( ${#pr_diff_raw} > MAX_DIFF_BYTES )); then
-    pr_diff_snippet="${pr_diff_snippet}"$'\n\n'"... (diff 已截断，请在当前只读工作区使用 git diff origin/${base_branch}...HEAD 查看完整变更)"
+    pr_diff_snippet="${pr_diff_snippet}"$'\n\n'"... (diff 已截断，请在当前只读工作区使用 git diff ${prompt_base_ref}...HEAD 查看完整变更)"
   fi
 
   ev_delta_section=""
@@ -2168,7 +2184,7 @@ EOF
 
   mt_base_commits_section=""
   if [[ -n "$mt_base_commits" ]]; then
-    mt_base_commits_section=$'\n'"- 目标分支 \`origin/${base_branch}\` 自公共祖先以来的新提交（最多 15 条）:"$'\n''```text'$'\n'"${mt_base_commits}"$'\n''```'
+    mt_base_commits_section=$'\n'"- 目标分支 \`${prompt_base_ref}\` 自公共祖先以来的新提交（最多 15 条）:"$'\n''```text'$'\n'"${mt_base_commits}"$'\n''```'
   fi
 
   project_rules_section="$(render_project_rules_section final-gate "$REPO_SLUG")"
@@ -2199,12 +2215,12 @@ ${ci_failed_section}
 - 默认首选合并方式: \`${MERGE_METHOD}\`（终审裁定开关: \`${FINAL_GATE_JUDGE_MERGE_METHOD}\`）
 - 仓库允许的合并方式: \`merge=${allow_merge_commit}\`, \`squash=${allow_squash_merge}\`, \`rebase=${allow_rebase_merge}\`
 - 本地 \`git merge-tree\` 合并演练结果: \`${mt_status}\`
-- 分支拓扑: 领先 \`origin/${base_branch}\` **${mt_ahead}** 个提交，落后 **${mt_behind}** 个提交，包含 **${mt_merge_commits}** 个 merge commit
-- 与 \`origin/${base_branch}\` 同时修改的重叠文件（语义冲突风险提示）:
+- 分支拓扑: 领先 \`${prompt_base_ref}\` **${mt_ahead}** 个提交，落后 **${mt_behind}** 个提交，包含 **${mt_merge_commits}** 个 merge commit
+- 与 \`${prompt_base_ref}\` 同时修改的重叠文件（语义冲突风险提示）:
 \`\`\`text
 ${mt_overlap_files:-"(无重叠文件)"}
 \`\`\`
-- PR 分支提交列表（\`origin/${base_branch}..HEAD\`）:
+- PR 分支提交列表（\`${prompt_base_ref}..HEAD\`）:
 \`\`\`text
 ${mt_pr_commits:-"(空)"}
 \`\`\`
@@ -2261,7 +2277,7 @@ ${pr_diff_snippet:-"(空 diff)"}
      - 若为 \`skip_already_passed\`：复核先前的 E2E 归档（\`${ev_tested_sha:-(缺失)}\`）结论为 \`pass\`、属于当前提交的祖先，且增量改动（\`${ev_tested_sha:0:10}..${head_sha:0:10}\`）为非运行时改动**或严格落在 Issue 正文 Owner 明确授权免重跑 E2E 的窄范围修订内并通过完整单测**，不破坏既有 E2E 结论；若确认属实，可直接放行 \`merge\`；若超出上述范围且影响了运行时行为需重新 E2E，必须输出 \`verdict: "require_e2e"\`。
 2. **核对 Issue 与 QA 证据/免测闭环**：按需检查 \`${ev_entry_dir}\` 中的真实日志与报告（\`skip_not_needed\` 除外），确认 Issue 核心验收标准均有真实代码与验收闭环，且证据目录无敏感凭据泄漏、无未清理临时文件。
 3. **核对合并冲突风险并裁定合并方式（\`merge_method\`）**：
-   - 若 \`origin/${base_branch}\` 已有新提交（\`behind > 0\`）且与本 PR **修改了重叠文件或关联接口**，务必通过只读 \`git diff\` / \`git log\` 评估是否存在**语义冲突风险**（即便 Git 自动合并不报错，逻辑上也可能互相破坏）；若存在语义冲突风险或主干变更需要重新 E2E 回归，必须输出 \`request_changes\` 要求先同步主干再验证，不得盲目合入。
+   - 若 \`${prompt_base_ref}\` 已有新提交（\`behind > 0\`）且与本 PR **修改了重叠文件或关联接口**，务必通过只读 \`git diff\` / \`git log\` 评估是否存在**语义冲突风险**（即便 Git 自动合并不报错，逻辑上也可能互相破坏）；若存在语义冲突风险或主干变更需要重新 E2E 回归，必须输出 \`request_changes\` 要求先同步主干再验证，不得盲目合入。
    - 请结合仓库允许的合并策略、PR 提交历史与冲突风险，裁定最终 \`merge_method\`（\`merge\` / \`squash\` / \`rebase\`）并在 \`merge_method_reason\` 中简明说明理由：
      - 仓库允许且无冲突时，**默认优先使用 \`${MERGE_METHOD}\`**（通常是 \`merge\`，保留分支历史与 merge commit）；
      - **严禁在包含 merge commit（\`merge_commits > 0\`）或存在多提交重放冲突风险的分支上选择 \`rebase\`**；
