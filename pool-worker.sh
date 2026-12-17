@@ -37,6 +37,7 @@ done
 GONGCAO_HOME="${GONGCAO_HOME:-${HOME}/.gongcao}"; FLEET_CONFIG="${FLEET_CONFIG:-${GONGCAO_HOME}/fleet.json}"
 HARD_MAX_ONLINE_PROJECTS=3; POOL_WORKER_ID="${POOL_WORKER_ID:-1}"
 POOL_POLL_INTERVAL="${POOL_POLL_INTERVAL:-15}"; POOL_MAINT_INTERVAL="${POOL_MAINT_INTERVAL:-45}"
+POOL_CLEANUP_INTERVAL="${POOL_CLEANUP_INTERVAL:-300}"; [[ "$POOL_CLEANUP_INTERVAL" =~ ^[0-9]+$ ]] || POOL_CLEANUP_INTERVAL=300
 POOL_BUSY_PAUSE_SEC="${POOL_BUSY_PAUSE_SEC:-1}"; POOL_DOWNSTREAM_PRIORITY="${POOL_DOWNSTREAM_PRIORITY:-1}"
 ONCE_IDLE_EXIT_CODE="${ONCE_IDLE_EXIT_CODE:-10}"; [[ "$ONCE_IDLE_EXIT_CODE" =~ ^[0-9]+$ ]] || ONCE_IDLE_EXIT_CODE=10
 POOL_RR_STATE_FILE="${POOL_RR_STATE_FILE:-${GONGCAO_HOME}/state/.pool-rr-${ROLE}.cursor}"
@@ -163,6 +164,21 @@ project_has_free_dev_slot() {
 
 read_rr_cursor() { local cur=0; [[ -f "$POOL_RR_STATE_FILE" ]] && IFS= read -r cur < "$POOL_RR_STATE_FILE" || true; [[ "$cur" =~ ^[0-9]+$ ]] || cur=0; printf '%d' "$cur"; }
 write_rr_cursor() { "$MKDIR_BIN" -p "${POOL_RR_STATE_FILE%/*}" 2>/dev/null || true; printf '%d\n' "$1" > "${POOL_RR_STATE_FILE}.tmp.$$" 2>/dev/null && mv -f "${POOL_RR_STATE_FILE}.tmp.$$" "$POOL_RR_STATE_FILE" 2>/dev/null || true; }
+cleanup_ts_file() { printf '%s/state/.pool-cleanup-%s.ts' "$GONGCAO_HOME" "$1"; }
+maintenance_cleanup_due() {
+  local slug="$1" now_epoch="$2" ts_file="" last_ts=""
+  (( ONCE == 1 || POOL_CLEANUP_INTERVAL <= 0 )) && return 0
+  ts_file="$(cleanup_ts_file "$slug")"
+  [[ -f "$ts_file" ]] && IFS= read -r last_ts < "$ts_file" || true
+  [[ "$last_ts" =~ ^[0-9]+$ ]] || return 0
+  (( now_epoch < last_ts || now_epoch - last_ts >= POOL_CLEANUP_INTERVAL ))
+}
+write_maintenance_cleanup_ts() {
+  local ts_file=""
+  ts_file="$(cleanup_ts_file "$1")"
+  "$MKDIR_BIN" -p "${ts_file%/*}" 2>/dev/null || true
+  printf '%d\n' "$2" > "${ts_file}.tmp.$$" 2>/dev/null && mv -f "${ts_file}.tmp.$$" "$ts_file" 2>/dev/null || true
+}
 
 load_fleet_projects() {
   FLEET_ITEMS=(); FLEET_EFF_MAX_PROJECTS="$HARD_MAX_ONLINE_PROJECTS"; FLEET_EFF_MAX_AGENTS=3
@@ -265,7 +281,18 @@ run_maintenance_pass() {
       run_child_wait 0 "$ENV_BIN" "${env_args[@]}" ${p_rdir:+"REPO_DIR=${p_rdir}"} "$BASH_BIN" "${runtime_dir}/sync-github.sh" sync || printf '[%s] [pool:maintenance] 警告：%s sync-github 失败。\n' "$("$DATE_BIN" '+%F %T')" "$repo" >&2
     }
     [[ -f "${runtime_dir}/cleanup-merged.sh" ]] && is_git_repo_dir "$p_rdir" && {
-      run_child_wait 0 "$ENV_BIN" "${env_args[@]}" "$BASH_BIN" "${runtime_dir}/cleanup-merged.sh" --once || printf '[%s] [pool:maintenance] 警告：%s cleanup-merged 失败。\n' "$("$DATE_BIN" '+%F %T')" "$repo" >&2
+      local slug="" cleanup_now="" cleanup_rc=0
+      slug="$(normalize_repo_slug "$repo")"
+      cleanup_now="$("$DATE_BIN" '+%s')"
+      if maintenance_cleanup_due "$slug" "$cleanup_now"; then
+        run_child_wait 0 "$ENV_BIN" "${env_args[@]}" "$BASH_BIN" "${runtime_dir}/cleanup-merged.sh" --once || cleanup_rc=$?
+        if (( cleanup_rc == 0 )); then
+          write_maintenance_cleanup_ts "$slug" "$("$DATE_BIN" '+%s')"
+        elif (( cleanup_rc != 130 && cleanup_rc != 143 )); then
+          printf '[%s] [pool:maintenance] 警告：%s cleanup-merged 失败。\n' "$("$DATE_BIN" '+%F %T')" "$repo" >&2
+          write_maintenance_cleanup_ts "$slug" "$("$DATE_BIN" '+%s')"
+        fi
+      fi
     }
     stages_include "$p_stages" "release" && [[ -f "${runtime_dir}/release-loop.sh" ]] && {
       run_child_wait 0 "$ENV_BIN" "${env_args[@]}" "$BASH_BIN" "${runtime_dir}/release-loop.sh" --once || printf '[%s] [pool:maintenance] 警告：%s release-loop 失败。\n' "$("$DATE_BIN" '+%F %T')" "$repo" >&2

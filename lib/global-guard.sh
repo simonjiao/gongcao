@@ -6,8 +6,10 @@
 _GLOBAL_AGENT_SLOT_FD=""
 _GLOBAL_AGENT_SLOT_NUM=""
 _GLOBAL_AGENT_SLOT_OWNER_FILE=""
+_GLOBAL_AGENT_SLOT_LAST_WAIT_SEC=0
 _GLOBAL_RESOURCE_FD=""
 _GLOBAL_RESOURCE_OWNER_FILE=""
+_GLOBAL_RESOURCE_LAST_WAIT_SEC=0
 
 _global_guard_resolve_bin() {
   local name="$1"
@@ -226,11 +228,15 @@ global_agent_slot_try_acquire() {
 global_agent_slot_acquire() {
   local stage_label="${1:-agent}" max_slots="${GLOBAL_MAX_AGENTS:-3}"
   [[ "$max_slots" =~ ^[0-9]+$ ]] || max_slots=3
-  local sleep_bin="" date_bin="" poll_sec="${GLOBAL_SLOT_POLL_SEC:-3}" announced=0 wait_ticks=0 now_ts=""
+  _GLOBAL_AGENT_SLOT_LAST_WAIT_SEC=0
+  local sleep_bin="" date_bin="" poll_sec="${GLOBAL_SLOT_POLL_SEC:-3}" announced=0 wait_ticks=0 now_ts="" wait_t0=$SECONDS
   sleep_bin="$(_global_guard_resolve_bin sleep || true)"
   date_bin="$(_global_guard_resolve_bin date || true)"
   while true; do
     if global_agent_slot_try_acquire "$stage_label" "$max_slots"; then
+      if (( wait_ticks > 0 )); then
+        _GLOBAL_AGENT_SLOT_LAST_WAIT_SEC=$((SECONDS - wait_t0))
+      fi
       if (( announced == 1 )); then
         now_ts="$("${date_bin:-date}" '+%F %T' 2>/dev/null || printf 'now')"
         printf '[%s] [global-guard] 已获取全局 Agent 槽位 %d/%d (%s)，继续执行。\n' \
@@ -331,6 +337,7 @@ global_agent_slots_summary() {
 global_resource_lock_acquire() {
   local group="${1:-${E2E_RESOURCE_GROUP:-}}"
   local stage_label="${2:-e2e}"
+  _GLOBAL_RESOURCE_LAST_WAIT_SEC=0
   [[ -n "$group" && "$group" != "none" ]] || return 0
 
   if [[ -n "${_GLOBAL_RESOURCE_FD:-}" ]]; then
@@ -351,10 +358,12 @@ global_resource_lock_acquire() {
 
   exec {fd}>>"$lock_path"
   if ! "$flock_bin" -n "$fd"; then
+    local wait_t0=$SECONDS
     now_ts="$("${date_bin:-date}" '+%F %T' 2>/dev/null || printf 'now')"
     printf '[%s] [global-guard] 宿主机资源组 %s 已被占用，等待释放 (%s)...\n' \
       "$now_ts" "$group" "$stage_label" >&2
     "$flock_bin" -x "$fd"
+    _GLOBAL_RESOURCE_LAST_WAIT_SEC=$((SECONDS - wait_t0))
   fi
 
   _GLOBAL_RESOURCE_FD="$fd"

@@ -158,8 +158,8 @@ printf '{"issue_number":30,"title":"测试细化指标","pr_url":"https://github
 printf '{"issue_number":"30"}\n' > "$fixture/state/e2e/pr-300/meta.json"
 cat >> "$fixture/state/activity.log" <<'EOF'
 [2026-11-27 10:00:00] [codex-e2e] PR #300 (Issue #30, r1) -> return_to_dev (agy:changes-requested, 20s) preflight
-[2026-11-27 10:05:00] [codex-e2e] PR #300 (Issue #30, r2) -> return_to_review (agy:in-review, 15s) preflight
-[2026-11-27 10:10:00] [codex-e2e] PR #300 (Issue #30, r3) -> crash-blocked (agy:blocked, 100s) events.log
+[2026-11-27 10:05:00] [codex-e2e] PR #300 (Issue #30, r2) -> return_to_review (agy:in-review, exec=15s, wait=90s) preflight
+[2026-11-27 10:10:00] [codex-e2e] PR #300 (Issue #30, r3) -> crash-blocked (agy:blocked, exec=100s, wait=300s) events.log
 EOF
 cat > "$fixture/state/e2e/pr-300/attempts.jsonl" <<'EOF'
 {"attempt_id":"a1","pr_number":300,"issue_number":"30","head_sha":"aaa","round":1,"verdict":"return_to_dev","final_state":"changes-requested","route_category":"preflight_return_to_dev","cleanup_ok":true,"duration_sec":20,"ts":"2026-11-27T10:00:00+08:00"}
@@ -178,6 +178,7 @@ jq -e '
   and .summary.stage_totals.e2e_cleanup_failures == 2
   and .summary.stage_totals.e2e_crashes == 1
   and .summary.stage_totals.e2e_blocked == 1
+  and .prs[0].durations_sec.e2e == 135
 ' "$bd_json" >/dev/null || { cat "$bd_json" >&2; fail 'E2E 细分统计与 crash-blocked 计入不符合预期'; }
 grep -Fq 'QA退Dev1/退Review1' "$fixture/out-breakdown.md" || fail 'Markdown 报告未渲染 E2E 细分统计'
 

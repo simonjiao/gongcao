@@ -201,6 +201,43 @@ assert_not_contains "$mcalls" "sync-github.sh|repo=acme/loc|" "maintenance skips
 assert_contains "$mcalls" "cleanup-merged.sh|repo=acme/loc|" "maintenance runs cleanup-merged for loc"
 assert_not_contains "$mcalls" "release-loop.sh|repo=acme/loc|" "maintenance skips release-loop when release disabled"
 
+# 4a. maintenance cleanup-merged 独立按 POOL_CLEANUP_INTERVAL 节流（sync-github 保持高频，--once 不跳过，项目间互不影响）
+rm -f "$ghome/state"/.pool-cleanup-*.ts; : > "$log_dir/calls.log"
+GONGCAO_HOME="$ghome" FLEET_CONFIG="$ghome/fleet.json" AUTO_RELOAD_ENABLED=0 \
+  POOL_MAINT_INTERVAL=1 POOL_CLEANUP_INTERVAL=60 MOCK_CALLS="$log_dir/calls.log" \
+  bash "$ws/pool-worker.sh" maintenance >/dev/null 2>&1 &
+maint_pid=$!
+for _ in $(seq 1 80); do
+  _sc="$(grep -c '^sync-github\.sh|repo=acme/hyb|' "$log_dir/calls.log" 2>/dev/null || true)"
+  (( ${_sc:-0} >= 3 )) && break
+  sleep 0.1
+done
+kill -TERM "$maint_pid" 2>/dev/null || true; wait "$maint_pid" 2>/dev/null || true
+(( "$(grep -c '^sync-github\.sh|repo=acme/hyb|' "$log_dir/calls.log")" >= 3 )) || fail "sync-github must keep running at POOL_MAINT_INTERVAL"
+assert_eq "1" "$(grep -c '^cleanup-merged\.sh|repo=acme/hyb|' "$log_dir/calls.log")" "cleanup-merged for hyb must be throttled within POOL_CLEANUP_INTERVAL"
+assert_eq "1" "$(grep -c '^cleanup-merged\.sh|repo=acme/loc|' "$log_dir/calls.log")" "cleanup-merged for loc must be throttled within POOL_CLEANUP_INTERVAL"
+
+# --once 模式即使刚清理过也不跳过 cleanup-merged
+: > "$log_dir/calls.log"
+POOL_CLEANUP_INTERVAL=60 run_pool maintenance --once >/dev/null
+assert_eq "1" "$(grep -c '^cleanup-merged\.sh|repo=acme/hyb|' "$log_dir/calls.log")" "maintenance --once must not skip cleanup-merged for hyb"
+assert_eq "1" "$(grep -c '^cleanup-merged\.sh|repo=acme/loc|' "$log_dir/calls.log")" "maintenance --once must not skip cleanup-merged for loc"
+
+# 仅让 acme/loc 超过清理间隔 -> 下次常驻轮询仅清理 loc，继续跳过 hyb
+printf '%d\n' "$(( $(date '+%s') - 120 ))" > "$ghome/state/.pool-cleanup-acme__loc.ts"
+: > "$log_dir/calls.log"
+GONGCAO_HOME="$ghome" FLEET_CONFIG="$ghome/fleet.json" AUTO_RELOAD_ENABLED=0 \
+  POOL_MAINT_INTERVAL=30 POOL_CLEANUP_INTERVAL=60 MOCK_CALLS="$log_dir/calls.log" \
+  bash "$ws/pool-worker.sh" maintenance >/dev/null 2>&1 &
+maint_pid=$!
+for _ in $(seq 1 40); do
+  grep -q '^sync-github\.sh|repo=acme/hyb|' "$log_dir/calls.log" 2>/dev/null && grep -q '^cleanup-merged\.sh|repo=acme/loc|' "$log_dir/calls.log" 2>/dev/null && break
+  sleep 0.1
+done
+kill -TERM "$maint_pid" 2>/dev/null || true; wait "$maint_pid" 2>/dev/null || true
+assert_eq "0" "$(grep -c '^cleanup-merged\.sh|repo=acme/hyb|' "$log_dir/calls.log" || true)" "fresh hyb must remain throttled"
+assert_eq "1" "$(grep -c '^cleanup-merged\.sh|repo=acme/loc|' "$log_dir/calls.log")" "expired loc must trigger cleanup-merged"
+
 # 4b. maintenance 真实 sync-github 必须加载 projects/<slug>/workflow.env（MERGE_APPROVERS 白名单防绕过）
 cat > "$fixture/mock-gh-approver.sh" <<'EOF'
 #!/usr/bin/bash
@@ -375,9 +412,10 @@ for p_cmd in new-session new-window split-window; do
   assert_contains "$(grep "^${p_cmd} " "$fixture/tmux.log" | head -n 1)" "-u WORKFLOW_PRESET -u WORKFLOW_STAGES -u TASK_BACKEND" "${p_cmd} pane env must unset leaked workflow vars"
 done
 rm -f "$tmux_state/gongcao"; : > "$fixture/tmux.log"
-WORKFLOW_PRESET=pr-gate run_start start >/dev/null
+WORKFLOW_PRESET=pr-gate POOL_CLEANUP_INTERVAL=600 run_start start >/dev/null
 assert_contains "$(grep '^new-session ' "$fixture/tmux.log")" "-u WORKFLOW_PRESET -u WORKFLOW_STAGES -u TASK_BACKEND" "explicit WORKFLOW_PRESET still unsets first"
 assert_contains "$(grep '^new-session ' "$fixture/tmux.log")" "WORKFLOW_PRESET=pr-gate" "explicit WORKFLOW_PRESET forwarded after -u"
+assert_contains "$(grep 'pool-worker\.sh maintenance' "$fixture/tmux.log")" "POOL_CLEANUP_INTERVAL=600" "POOL_CLEANUP_INTERVAL forwarded to maintenance pane"
 
 assert_contains "$(run_start status)" "在线项目 : 2/3" "status reports 2/3 enabled online projects"
 assert_eq "ATTACHED:gongcao" "$(run_start attach)" "attach targets unified gongcao session"

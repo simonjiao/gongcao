@@ -26,6 +26,8 @@ fi
 if [[ -f "$SCRIPT_DIR/lib/global-guard.sh" ]]; then
   source "$SCRIPT_DIR/lib/global-guard.sh"
 else
+  _GLOBAL_AGENT_SLOT_LAST_WAIT_SEC=0
+  _GLOBAL_RESOURCE_LAST_WAIT_SEC=0
   global_quota_get_reset_epoch() { printf '0'; }
   global_resource_lock_acquire() { :; }
   global_resource_lock_release() { :; }
@@ -868,6 +870,15 @@ classify_e2e_route_category() {
   esac
 }
 
+format_e2e_duration() {
+  local exec_sec="${1:-0}" wait_sec="${2:-0}"
+  if [[ "$wait_sec" =~ ^[0-9]+$ ]] && (( wait_sec > 0 )); then
+    printf 'exec=%ds, wait=%ds' "$exec_sec" "$wait_sec"
+  else
+    printf '%ds' "$exec_sec"
+  fi
+}
+
 record_e2e_attempt() {
   local e2e_dir="$1"
   local attempt_id="$2"
@@ -884,6 +895,7 @@ record_e2e_attempt() {
   local cleanup_ok="${13:-true}"
   local duration_sec="${14:-0}"
   local ts="${15:-}"
+  local wait_sec="${16:-0}"
 
   [[ "$DRY_RUN" == "1" ]] && return 0
   local attempts_file="${e2e_dir}/attempts.jsonl"
@@ -905,6 +917,7 @@ record_e2e_attempt() {
     --arg host_route_override "$host_route_override" \
     --arg cleanup_ok "$cleanup_ok" \
     --argjson duration_sec "$duration_sec" \
+    --argjson wait_sec "$wait_sec" \
     --arg ts "$ts" \
     '{
       attempt_id: $attempt_id,
@@ -920,6 +933,7 @@ record_e2e_attempt() {
       host_route_override: $host_route_override,
       cleanup_ok: ($cleanup_ok == "true"),
       duration_sec: $duration_sec,
+      wait_sec: $wait_sec,
       ts: $ts
     }' >> "$attempts_file"
 }
@@ -1089,7 +1103,7 @@ publish_e2e_handoff() {
   local pr_num issue_num head_sha verification_key verdict final_state run_ts round cycle_round
   local result_file comment_file artifacts_dir archived_list_file checks_hash pr_url handoff_token extra_notice
   local raw_failure_stage reproducible_in_dev_sandbox host_route_override new_consecutive_failures
-  local route_category cleanup_ok elapsed attempt_id end_ts iso_now
+  local route_category cleanup_ok exec_sec wait_sec duration_label attempt_id end_ts iso_now
   local evidence_sha evidence_rel_dir evidence_url evidence_files_md
 
   local subject_kind
@@ -1117,7 +1131,9 @@ publish_e2e_handoff() {
   new_consecutive_failures="$("$JQ_BIN" -r '.meta.consecutive_failures // 0' "$pending_file")" || return 1
   route_category="$("$JQ_BIN" -r '.route_category // ""' "$pending_file")" || return 1
   cleanup_ok="$("$JQ_BIN" -r 'if .cleanup_ok == false then "false" else "true" end' "$pending_file")" || return 1
-  elapsed="$("$JQ_BIN" -r '.elapsed // 0' "$pending_file")" || return 1
+  exec_sec="$("$JQ_BIN" -r '.exec_sec // .elapsed // 0' "$pending_file")" || return 1
+  wait_sec="$("$JQ_BIN" -r '.wait_sec // 0' "$pending_file")" || return 1
+  duration_label="$(format_e2e_duration "$exec_sec" "$wait_sec")"
   attempt_id="$("$JQ_BIN" -r '.attempt_id' "$pending_file")" || return 1
 
   # 若 PR 尚未切标且远端已推送新提交，作废旧 SHA 的待交接结果，避免覆盖新提交状态
@@ -1257,7 +1273,7 @@ publish_e2e_handoff() {
         local c_file="${e2e_dir}/consecutive_failures.txt"
         record_e2e_attempt "$e2e_dir" "$attempt_id" "$pr_num" "$issue_num" "$head_sha" "$round" \
           "$verdict" "$final_state" "$route_category" "$raw_failure_stage" "$reproducible_in_dev_sandbox" \
-          "$host_route_override" "$cleanup_ok" "$elapsed" "$iso_now"
+          "$host_route_override" "$cleanup_ok" "$exec_sec" "$iso_now" "$wait_sec"
         if [[ "$verdict" == "pass" || -n "$host_route_override" ]]; then
           : > "$fh_file"
         elif [[ "$verdict" != "blocked" && "$final_state" != "blocked" ]]; then
@@ -1347,14 +1363,14 @@ publish_e2e_handoff() {
       "$RM_BIN" -- "$pending_file" || exit 1
       end_ts="$("$DATE_BIN" '+%F %T')"
       printf '\n============================================================\n'
-      printf '[%s] [DONE] ISSUE #%s %s E2E 验收完成 (本周期第 %d/%d 轮, 累计第 %d/%d 轮, 耗时 %ds)\n' \
-        "$end_ts" "$pr_num" "$ENGINE_NAME" "$cycle_round" "$MAX_E2E_ROUNDS" "$round" "$MAX_TOTAL_E2E_ROUNDS" "$elapsed"
+      printf '[%s] [DONE] ISSUE #%s %s E2E 验收完成 (本周期第 %d/%d 轮, 累计第 %d/%d 轮, 耗时 %s)\n' \
+        "$end_ts" "$pr_num" "$ENGINE_NAME" "$cycle_round" "$MAX_E2E_ROUNDS" "$round" "$MAX_TOTAL_E2E_ROUNDS" "$duration_label"
       printf '  E2E 结论 : %s -> %s%s\n' "$verdict" "$LABEL_PREFIX" "$final_state"
       printf '  证据目录 : %s\n' "$artifacts_dir"
       [[ -n "$evidence_url" ]] && printf '  远端归档 : %s\n' "$evidence_url"
       printf '============================================================\n\n'
-      printf '[%s] [codex-e2e] ISSUE #%s (Issue #%s, r%d) -> %s (%s%s, %ds) %s\n' \
-        "$end_ts" "$pr_num" "${issue_num:-?}" "$round" "$verdict" "$LABEL_PREFIX" "$final_state" "$elapsed" "${evidence_url:-$artifacts_dir}" >> "$ACTIVITY_LOG"
+      printf '[%s] [codex-e2e] ISSUE #%s (Issue #%s, r%d) -> %s (%s%s, %s) %s\n' \
+        "$end_ts" "$pr_num" "${issue_num:-?}" "$round" "$verdict" "$LABEL_PREFIX" "$final_state" "$duration_label" "${evidence_url:-$artifacts_dir}" >> "$ACTIVITY_LOG"
     ) 8>"$dev_lock_file"
     return $?
   fi
@@ -1375,7 +1391,7 @@ publish_e2e_handoff() {
       local c_file="${e2e_dir}/consecutive_failures.txt"
       record_e2e_attempt "$e2e_dir" "$attempt_id" "$pr_num" "$issue_num" "$head_sha" "$round" \
         "$verdict" "$final_state" "$route_category" "$raw_failure_stage" "$reproducible_in_dev_sandbox" \
-        "$host_route_override" "$cleanup_ok" "$elapsed" "$iso_now"
+        "$host_route_override" "$cleanup_ok" "$exec_sec" "$iso_now" "$wait_sec"
       if [[ "$verdict" == "pass" || -n "$host_route_override" ]]; then
         : > "$fh_file"
       elif [[ "$verdict" != "blocked" && "$final_state" != "blocked" ]]; then
@@ -1485,14 +1501,14 @@ publish_e2e_handoff() {
   "$RM_BIN" -- "$pending_file" || return 1
   end_ts="$("$DATE_BIN" '+%F %T')"
   printf '\n============================================================\n'
-  printf '[%s] [DONE] '"${subject_kind^^}"' #%s %s E2E 验收完成 (本周期第 %d/%d 轮, 累计第 %d/%d 轮, 耗时 %ds)\n' \
-    "$end_ts" "$pr_num" "$ENGINE_NAME" "$cycle_round" "$MAX_E2E_ROUNDS" "$round" "$MAX_TOTAL_E2E_ROUNDS" "$elapsed"
+  printf '[%s] [DONE] '"${subject_kind^^}"' #%s %s E2E 验收完成 (本周期第 %d/%d 轮, 累计第 %d/%d 轮, 耗时 %s)\n' \
+    "$end_ts" "$pr_num" "$ENGINE_NAME" "$cycle_round" "$MAX_E2E_ROUNDS" "$round" "$MAX_TOTAL_E2E_ROUNDS" "$duration_label"
   printf '  E2E 结论 : %s -> %s%s\n' "$verdict" "$LABEL_PREFIX" "$final_state"
   printf '  证据目录 : %s\n' "$artifacts_dir"
   [[ -n "$evidence_url" ]] && printf '  远端归档 : %s\n' "$evidence_url"
   printf '============================================================\n\n'
-  printf '[%s] [codex-e2e] '"${subject_kind^^}"' #%s (Issue #%s, r%d) -> %s (%s%s, %ds) %s\n' \
-    "$end_ts" "$pr_num" "${issue_num:-?}" "$round" "$verdict" "$LABEL_PREFIX" "$final_state" "$elapsed" "${evidence_url:-$artifacts_dir}" >> "$ACTIVITY_LOG"
+  printf '[%s] [codex-e2e] '"${subject_kind^^}"' #%s (Issue #%s, r%d) -> %s (%s%s, %s) %s\n' \
+    "$end_ts" "$pr_num" "${issue_num:-?}" "$round" "$verdict" "$LABEL_PREFIX" "$final_state" "$duration_label" "${evidence_url:-$artifacts_dir}" >> "$ACTIVITY_LOG"
 }
 
 retry_e2e_handoff() {
@@ -1690,6 +1706,7 @@ while true; do
   fi
   idle_announced=0
   task_start_sec=$SECONDS
+  lock_wait_sec=0
 
   pr_num="$("$JQ_BIN" -r '.number' <<<"$next_pr_json")"
   pr_title="$("$JQ_BIN" -r '.title' <<<"$next_pr_json")"
@@ -1867,7 +1884,11 @@ EOF
   prepare_section=""
   e2e_wt=""
   if (( preflight_short_circuited == 0 )); then
+    _GLOBAL_RESOURCE_LAST_WAIT_SEC=0
     global_resource_lock_acquire "${E2E_RESOURCE_GROUP:-}" "e2e#${subject_kind}-${pr_num}"
+    if [[ "${_GLOBAL_RESOURCE_LAST_WAIT_SEC:-0}" =~ ^[0-9]+$ ]]; then
+      lock_wait_sec=$((lock_wait_sec + _GLOBAL_RESOURCE_LAST_WAIT_SEC))
+    fi
     if ! e2e_wt="$(prepare_e2e_worktree "$pr_num" "$head_branch" "$head_sha")"; then
       printf '[%s] 警告：为 '"${subject_kind^^}"' #%s 准备 E2E worktree 失败，%ss 后重试...\n' \
         "$("$DATE_BIN" '+%F %T')" "$pr_num" "$POLL_INTERVAL" >&2
@@ -2193,6 +2214,7 @@ EOF
       write_e2e_lease "$pr_num" "$issue_num" "$head_sha" "$run_ts" "$e2e_wt"
     fi
     e2e_exec_ok=0
+    _GLOBAL_AGENT_SLOT_LAST_WAIT_SEC=0
     if [[ "$E2E_ENGINE" == "agy" ]]; then
       agy_e2e_sandbox="0"
       [[ "$CODEX_E2E_BYPASS_APPROVALS" == "1" ]] || agy_e2e_sandbox="1"
@@ -2212,6 +2234,9 @@ EOF
         codex_rc=$?
       fi
       gongcao_cleanup_agent_tmux_guard "$_e2e_tmux_dir"
+    fi
+    if [[ "${_GLOBAL_AGENT_SLOT_LAST_WAIT_SEC:-0}" =~ ^[0-9]+$ ]]; then
+      lock_wait_sec=$((lock_wait_sec + _GLOBAL_AGENT_SLOT_LAST_WAIT_SEC))
     fi
     if (( e2e_exec_ok == 1 )); then
       if [[ -s "$result_file" ]] && "$JQ_BIN" -e '
@@ -2312,13 +2337,17 @@ EOF
         : > "$crash_file"
       fi
       total_elapsed=$((SECONDS - task_start_sec))
+      wait_sec="${lock_wait_sec:-0}"
+      (( wait_sec > total_elapsed )) && wait_sec="$total_elapsed"
+      exec_sec=$((total_elapsed - wait_sec))
+      duration_label="$(format_e2e_duration "$exec_sec" "$wait_sec")"
       end_ts="$("$DATE_BIN" '+%F %T')"
       record_e2e_attempt "$e2e_dir" "${run_ts}-${head_sha:0:10}" "$pr_num" "$issue_num" "$head_sha" "$current_round" \
-        "crash-blocked" "blocked" "crash_blocked" "crash" "false" "crash" "$cleanup_ok" "$total_elapsed" "$("$DATE_BIN" --iso-8601=seconds)"
-      printf '[%s] 错误：%s E2E 验收 '"${subject_kind^^}"' #%s %s，已切为 %sblocked（日志：%s）\n' \
-        "$end_ts" "$ENGINE_NAME" "$pr_num" "$crash_reason_desc" "$LABEL_PREFIX" "$events_file" >&2
-      printf '[%s] [codex-e2e] '"${subject_kind^^}"' #%s (Issue #%s, r%d) -> crash-blocked (%sblocked, %ds) %s\n' \
-        "$end_ts" "$pr_num" "${issue_num:-?}" "$current_round" "$LABEL_PREFIX" "$total_elapsed" "$events_file" >> "$ACTIVITY_LOG"
+        "crash-blocked" "blocked" "crash_blocked" "crash" "false" "crash" "$cleanup_ok" "$exec_sec" "$("$DATE_BIN" --iso-8601=seconds)" "$wait_sec"
+      printf '[%s] 错误：%s E2E 验收 '"${subject_kind^^}"' #%s %s，已切为 %sblocked（耗时 %s，日志：%s）\n' \
+        "$end_ts" "$ENGINE_NAME" "$pr_num" "$crash_reason_desc" "$LABEL_PREFIX" "$duration_label" "$events_file" >&2
+      printf '[%s] [codex-e2e] '"${subject_kind^^}"' #%s (Issue #%s, r%d) -> crash-blocked (%sblocked, %s) %s\n' \
+        "$end_ts" "$pr_num" "${issue_num:-?}" "$current_round" "$LABEL_PREFIX" "$duration_label" "$events_file" >> "$ACTIVITY_LOG"
       loop_finish_or_sleep 5 0
       continue
     fi
@@ -2463,6 +2492,10 @@ EOF
   if (( codex_ok == 0 )); then
     route_category=crash_blocked
   fi
+  total_elapsed=$((SECONDS - task_start_sec))
+  wait_sec="${lock_wait_sec:-0}"
+  (( wait_sec > total_elapsed )) && wait_sec="$total_elapsed"
+  exec_sec=$((total_elapsed - wait_sec))
   iso_now="$("$DATE_BIN" --iso-8601=seconds)"
   "$JQ_BIN" -n \
     --arg verification_key "$verification_key" \
@@ -2478,7 +2511,9 @@ EOF
     --arg route_category "$route_category" \
     --arg cleanup_ok "$cleanup_ok" \
     --rawfile comment "$comment_file" \
-    --argjson elapsed "$((SECONDS - task_start_sec))" \
+    --argjson elapsed "$exec_sec" \
+    --argjson exec_sec "$exec_sec" \
+    --argjson wait_sec "$wait_sec" \
     --argjson pr_number "$(subject_pr_number "$pr_num" null)" \
     --arg issue_number "$issue_num" \
     --arg pr_url "$pr_url" \
@@ -2515,6 +2550,8 @@ EOF
       cleanup_ok: ($cleanup_ok == "true"),
       comment: $comment,
       elapsed: $elapsed,
+      exec_sec: $exec_sec,
+      wait_sec: $wait_sec,
       evidence_published: false,
       evidence_rel_dir: "",
       evidence_files_md: "",
