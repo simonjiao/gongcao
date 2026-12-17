@@ -24,6 +24,7 @@ if [[ -f "$SCRIPT_DIR/lib/global-guard.sh" ]]; then
   source "$SCRIPT_DIR/lib/global-guard.sh"
 else
   global_quota_get_reset_epoch() { printf '0'; }
+  global_quota_record() { :; }
   global_run_with_agent_slot() { shift; "$@"; }
   global_release_all_guards() { :; }
 fi
@@ -197,6 +198,7 @@ gh_state() {
   "$GH_STATE_BIN" "$@"
 }
 
+REVIEW_FALLBACK_CHAIN_RESOLVED="$(resolve_stage_fallback_chain "$REVIEW_ENGINE" "REVIEW_FALLBACK_CHAIN")"
 printf '[%s] 启动 review-loop (engine=%s)\n' "$("$DATE_BIN" '+%F %T')" "$REVIEW_ENGINE"
 if [[ "$REVIEW_ENGINE" == "agy" ]]; then
   printf '  agy 命令   : %s (model=%s, effort=%s, rereview_effort=%s, sandbox=1)\n' \
@@ -207,6 +209,7 @@ else
     "$CODEX_BIN" "${CODEX_MODEL:-(codex 默认)}" "${CODEX_REASONING_EFFORT:-(默认)}" "${CODEX_REREVIEW_REASONING_EFFORT:-(同默认)}" "$CODEX_SANDBOX"
   printf '  Codex 配置 : %s\n' "$CODEX_PROFILE_DIR"
 fi
+printf '  降级链     : %s\n' "${REVIEW_FALLBACK_CHAIN_RESOLVED:-(禁用)}"
 printf '  工作主目录 : %s\n' "$GONGCAO_HOME"
 printf '  主仓库目录 : %s\n' "$REPO_ROOT"
 printf '  评审档案根 : %s\n' "$REVIEWS_ROOT"
@@ -551,6 +554,8 @@ render_review_markdown() {
   local cycle_round="${11:-$round}"
   local round_history_file="${12:-}"
   local stalled_rounds="${13:-0}"
+  local eff_engine="${14:-$REVIEW_ENGINE}" eff_model="${15:-$ACTIVE_MODEL}" eff_engine_name="" eff_model_label=""
+  eff_engine_name="$(format_engine_display_name "$eff_engine")"; eff_model_label="$(format_engine_model_label "$eff_engine" "$eff_model" "$eff_effort")"
   local now_ts
   now_ts="$("$DATE_BIN" --iso-8601=seconds)"
 
@@ -562,10 +567,14 @@ render_review_markdown() {
   local meta_json
   meta_json="$("$JQ_BIN" -c \
     --arg head_sha "$head_sha" \
+    --arg engine "$eff_engine" \
+    --arg model "$eff_model_label" \
     --arg e2e_decision "$eff_e2e_decision" \
     --arg e2e_reused_sha "$e2e_reused_sha" \
     '{
       head_sha: $head_sha,
+      engine: $engine,
+      model: $model,
       verdict,
       e2e_decision: $e2e_decision,
       e2e_reused_sha: $e2e_reused_sha,
@@ -588,8 +597,8 @@ render_review_markdown() {
     --arg e2e_note "$e2e_downgrade_note" \
     --arg meta_json "$meta_json" \
     --argjson prior_rounds "$prior_rounds_json" \
-    --arg engine_name "$ENGINE_NAME" \
-    --arg model "${ACTIVE_MODEL:-(${REVIEW_ENGINE} 默认)}${eff_effort:+ (${eff_effort})}" \
+    --arg engine_name "$eff_engine_name" \
+    --arg model "$eff_model_label" \
     --arg now "$now_ts" \
     '
     include "workflow-e2e";
@@ -765,16 +774,20 @@ publish_review() {
   stalled_rounds="$("$JQ_BIN" -r '.meta.stalled_rounds // 0' "$pending_file")" || return 1
   verdict="$("$JQ_BIN" -r '.meta.verdict' "$pending_file")" || return 1
   elapsed="$("$JQ_BIN" -r '.elapsed' "$pending_file")" || return 1
+  local done_engine="" done_model="" done_engine_name=""
+  done_engine="$("$JQ_BIN" -r '.meta.engine // ""' "$pending_file")" || return 1; done_model="$("$JQ_BIN" -r '.meta.model // ""' "$pending_file")" || return 1
+  done_engine_name="$(format_engine_display_name "${done_engine:-$REVIEW_ENGINE}")"
   "$RM_BIN" -- "$pending_file" || return 1
   end_ts="$("$DATE_BIN" '+%F %T')"
   printf '\n============================================================\n'
   printf '[%s] [DONE] PR #%s %s 评审完成 (本周期第 %d 轮, 同条件连续失败 %d/%d, 累计第 %d/%d 轮, 耗时 %ds)\n' \
-    "$end_ts" "$pr_num" "$ENGINE_NAME" "$cycle_round" "$stalled_rounds" "$MAX_STALLED_REVIEW_ROUNDS" "$round" "$MAX_TOTAL_REVIEW_ROUNDS" "$elapsed"
+    "$end_ts" "$pr_num" "$done_engine_name" "$cycle_round" "$stalled_rounds" "$MAX_STALLED_REVIEW_ROUNDS" "$round" "$MAX_TOTAL_REVIEW_ROUNDS" "$elapsed"
+  printf '  评审模型 : %s\n' "${done_model:-$ACTIVE_MODEL}"
   printf '  评审结论 : %s -> %s%s\n' "$verdict" "$LABEL_PREFIX" "$final_state"
   printf '  评审报告 : %s\n' "${review_dir}/review-comment.md"
   printf '============================================================\n\n'
-  printf '[%s] [codex-review] PR #%s (Issue #%s, r%d) -> %s (%s%s, %ds)\n' \
-    "$end_ts" "$pr_num" "${issue_num:-?}" "$round" "$verdict" "$LABEL_PREFIX" "$final_state" "$elapsed" >> "$ACTIVITY_LOG"
+  printf '[%s] [codex-review] PR #%s (Issue #%s, r%d) -> %s (%s%s, %ds) [model=%s]\n' \
+    "$end_ts" "$pr_num" "${issue_num:-?}" "$round" "$verdict" "$LABEL_PREFIX" "$final_state" "$elapsed" "${done_model:-$ACTIVE_MODEL}" >> "$ACTIVITY_LOG"
 }
 
 retry_review_handoff() {
@@ -814,9 +827,7 @@ ACTIVITY_LOG="${STATE_ROOT}/activity.log"
 while true; do
   (( ONCE == 0 )) && auto_reload_check_and_exec "review-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
 
-  _review_profile_dir="${AGY_PROFILE_DIR:-}"
-  [[ "$REVIEW_ENGINE" == "codex" ]] && _review_profile_dir="${CODEX_PROFILE_DIR:-}"
-  _q_reset_epoch="$(global_quota_get_reset_epoch "$REVIEW_ENGINE" "$_review_profile_dir")"
+  _q_reset_epoch="$(fallback_chain_min_cooldown_epoch "$REVIEW_ENGINE" "$REVIEW_FALLBACK_CHAIN_RESOLVED")"
   if [[ "$_q_reset_epoch" =~ ^[0-9]+$ ]] && (( _q_reset_epoch > 0 )); then
     _q_now="$("$DATE_BIN" '+%s')"
     _q_rem=$(( _q_reset_epoch - _q_now ))
@@ -1430,19 +1441,6 @@ EOF
   review_tmpdir="${TMP_ROOT}/review-pr-${pr_num}-${run_ts}"
   "$MKDIR_BIN" -p "$review_tmpdir"
 
-  codex_args=(
-    exec
-    -c 'approval_policy="never"'
-    -s "$CODEX_SANDBOX"
-    -C "$review_wt"
-    --output-schema "$schema_file"
-    -o "$verdict_file"
-    --json
-    --color never
-  )
-  if [[ "$CODEX_SANDBOX" != "read-only" ]]; then
-    codex_args+=(--add-dir "$review_tmpdir")
-  fi
   local_review_add_dirs=()
   if [[ -n "${REVIEW_EXTRA_ADD_DIRS:-}" ]]; then
     _red=""
@@ -1451,17 +1449,9 @@ EOF
     for _red in "${_red_list[@]}"; do
       if [[ -n "$_red" && -d "$_red" ]]; then
         local_review_add_dirs+=("$_red")
-        codex_args+=(--add-dir "$_red")
       fi
     done
   fi
-  if [[ -n "$CODEX_MODEL" ]]; then
-    codex_args+=(-m "$CODEX_MODEL")
-  fi
-  if [[ -n "$round_effort" ]]; then
-    codex_args+=(-c "model_reasoning_effort=\"${round_effort}\"")
-  fi
-  codex_args+=(-)
 
   prev_blocker_ids_json='[]'
   prior_defects='{}'
@@ -1474,23 +1464,17 @@ EOF
   codex_rc=0
   validation_error=""
   review_exec_ok=0
-  if [[ "$REVIEW_ENGINE" == "agy" ]]; then
-    if global_run_with_agent_slot "review#pr-${pr_num}" run_agy_structured_exec "$review_wt" "$prompt_file" "$schema_file" "$verdict_file" "$events_file" \
-      "${review_dir}/agy-cli-${run_ts}.log" "$CODEX_TIMEOUT" "$AGY_MODEL" "$round_effort" "auto" "1" "1" "$review_tmpdir" "${local_review_add_dirs[@]}"; then
-      review_exec_ok=1
-    else
-      codex_rc=$?
-    fi
+  if global_run_with_agent_slot "review#pr-${pr_num}" run_structured_exec_with_fallback \
+    "$REVIEW_ENGINE" "$ACTIVE_MODEL" "$round_effort" "$REVIEW_FALLBACK_CHAIN_RESOLVED" \
+    "$review_wt" "$prompt_file" "$schema_file" "$verdict_file" "$events_file" \
+    "${review_dir}/agy-cli-${run_ts}.log" "$CODEX_TIMEOUT" \
+    "auto" "1" "1" "$CODEX_SANDBOX" "$review_tmpdir" "${local_review_add_dirs[@]}"; then
+    review_exec_ok=1
   else
-    _rev_tmux_dir="${review_tmpdir}/tmux"
-    "$MKDIR_BIN" -p -m 700 "$_rev_tmux_dir"
-    _rev_guarded_path="$(gongcao_prepare_agent_tmux_guard "$_rev_tmux_dir")"
-    if global_run_with_agent_slot "review#pr-${pr_num}" "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" "$ENV_BIN" -u TMUX -u TMUX_PANE "PATH=${_rev_guarded_path}" "TMUX_TMPDIR=${_rev_tmux_dir}" "TMPDIR=${review_tmpdir}" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
-      review_exec_ok=1
-    else
-      codex_rc=$?
-    fi
+    codex_rc=$?
   fi
+  actual_engine="${LAST_EXEC_ENGINE:-$REVIEW_ENGINE}"; actual_model="${LAST_EXEC_MODEL:-$ACTIVE_MODEL}"; actual_effort="${LAST_EXEC_EFFORT:-$round_effort}"
+  actual_engine_name="$(format_engine_display_name "$actual_engine")"; actual_model_label="$(format_engine_model_label "$actual_engine" "$actual_model" "$actual_effort")"
   if (( review_exec_ok == 1 )); then
     if [[ -s "$verdict_file" ]] && validation_error="$("$JQ_BIN" -e -L "$SCRIPT_DIR" \
       --arg lite_review "$lite_review_state" \
@@ -1603,7 +1587,11 @@ EOF
   "$RM_BIN" -rf -- "$review_tmpdir" 2>/dev/null || true
 
   if (( codex_ok == 0 )); then
-    if (( codex_rc == 0 || invalid_count == 1 )); then
+    if (( ${LAST_EXEC_QUOTA_EXHAUSTED:-0} == 1 )); then
+      _invalid_blocked_ok=0
+      printf '[%s] 警告：PR #%s 评审降级链全部层级触发配额/限流或冷却中（已登记冷却 %ss，日志：%s），稍后重试...\n' \
+        "$("$DATE_BIN" '+%F %T')" "$pr_num" "${LAST_EXEC_QUOTA_WAIT_SEC:-$POLL_INTERVAL}" "$events_file" >&2
+    elif (( codex_rc == 0 || invalid_count == 1 )); then
       invalid_reason="报告未通过宿主机字段校验，见 ${verdict_file##*/}"
       if (( codex_rc != 0 )); then
         invalid_reason="修正报告失败（exit=$codex_rc）"
@@ -1631,11 +1619,11 @@ EOF
     elif (( codex_rc == 124 )); then
       _invalid_blocked_ok=0
       printf '[%s] 警告：%s 评审 PR #%s 超时（上限 %s，日志：%s），%ss 后重试...\n' \
-        "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "$CODEX_TIMEOUT" "$events_file" "$POLL_INTERVAL" >&2
+        "$("$DATE_BIN" '+%F %T')" "$actual_engine_name" "$pr_num" "$CODEX_TIMEOUT" "$events_file" "$POLL_INTERVAL" >&2
     else
       _invalid_blocked_ok=0
       printf '[%s] 警告：%s 评审 PR #%s 失败或输出不符合 Schema（exit=%d，未记录该 SHA，日志：%s），%ss 后重试...\n' \
-        "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "$codex_rc" "$events_file" "$POLL_INTERVAL" >&2
+        "$("$DATE_BIN" '+%F %T')" "$actual_engine_name" "$pr_num" "$codex_rc" "$events_file" "$POLL_INTERVAL" >&2
     fi
     loop_finish_or_sleep "$POLL_INTERVAL" "$(( _invalid_blocked_ok ? 0 : ONCE_IDLE_EXIT_CODE ))"
     continue
@@ -1813,7 +1801,7 @@ EOF
     fi
   fi
 
-  review_md="$(render_review_markdown "$verdict_file" "$pr_num" "$issue_num" "$head_sha" "$current_round" "$final_pr_state" "$effective_e2e_decision" "$e2e_reused_sha" "$e2e_downgrade_note" "$round_effort" "$cycle_round" "${review_dir}/round-history.jsonl" "$new_stalled_rounds")${extra_notice}"
+  review_md="$(render_review_markdown "$verdict_file" "$pr_num" "$issue_num" "$head_sha" "$current_round" "$final_pr_state" "$effective_e2e_decision" "$e2e_reused_sha" "$e2e_downgrade_note" "$actual_effort" "$cycle_round" "${review_dir}/round-history.jsonl" "$new_stalled_rounds" "$actual_engine" "$actual_model")${extra_notice}"
   printf '%s\n' "$review_md" > "$comment_file"
 
   iso_now="$("$DATE_BIN" --iso-8601=seconds)"
@@ -1830,8 +1818,9 @@ EOF
     --arg head_branch "$head_branch" \
     --arg base_branch "$base_branch" \
     --arg head_sha "$head_sha" \
-    --arg model "$ACTIVE_MODEL" \
-    --arg reasoning_effort "$round_effort" \
+    --arg engine "$actual_engine" \
+    --arg model "$actual_model_label" \
+    --arg reasoning_effort "$actual_effort" \
     --argjson round "$current_round" \
     --argjson cycle_round "$cycle_round" \
     --argjson consecutive_rejections "$new_consecutive_rejections" \
@@ -1865,6 +1854,7 @@ EOF
         head_branch: $head_branch,
         base_branch: $base_branch,
         head_sha: $head_sha,
+        engine: $engine,
         model: $model,
         reasoning_effort: $reasoning_effort,
         round: $round,

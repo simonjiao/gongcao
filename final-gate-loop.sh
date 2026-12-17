@@ -25,6 +25,7 @@ if [[ -f "$SCRIPT_DIR/lib/global-guard.sh" ]]; then
   source "$SCRIPT_DIR/lib/global-guard.sh"
 else
   global_quota_get_reset_epoch() { printf '0'; }
+  global_quota_record() { :; }
   global_run_with_agent_slot() { shift; "$@"; }
   global_release_all_guards() { :; }
 fi
@@ -214,6 +215,7 @@ gh_state() {
   "$GH_STATE_BIN" "$@"
 }
 
+FINAL_GATE_FALLBACK_CHAIN_RESOLVED="$(resolve_stage_fallback_chain "$FINAL_GATE_ENGINE" "FINAL_GATE_FALLBACK_CHAIN")"
 printf '[%s] 启动 final-gate-loop (engine=%s)\n' "$("$DATE_BIN" '+%F %T')" "$FINAL_GATE_ENGINE"
 if [[ "$FINAL_GATE_ENGINE" == "agy" ]]; then
   printf '  agy 命令   : %s (model=%s, effort=%s, sandbox=1, timeout=%s)\n' \
@@ -224,6 +226,7 @@ else
     "$CODEX_BIN" "${CODEX_MODEL:-(codex 默认)}" "${CODEX_REASONING_EFFORT:-(默认)}" "$CODEX_SANDBOX" "$CODEX_TIMEOUT"
   printf '  Codex 配置 : %s\n' "$CODEX_PROFILE_DIR"
 fi
+printf '  降级链     : %s\n' "${FINAL_GATE_FALLBACK_CHAIN_RESOLVED:-(禁用)}"
 printf '  工作主目录 : %s\n' "$GONGCAO_HOME"
 printf '  主仓库目录 : %s\n' "$REPO_ROOT"
 printf '  终审档案根 : %s\n' "$FINAL_ROOT"
@@ -735,36 +738,14 @@ EOF
   printf '[%s] PR #%s (%s) 检测到合并冲突，启动 %s 终审冲突分诊（判断可直接解决还是退回开发）...\n' \
     "$("$DATE_BIN" '+%F %T')" "$pr_num" "$stage_tag" "$ENGINE_NAME" >&2
 
-  local -a c_args=(
-    exec
-    -c 'approval_policy="never"'
-    -s workspace-write
-    -C "$resolve_wt"
-    --output-schema "$triage_schema"
-    -o "$triage_decision"
-    --json
-    --color never
-  )
-  [[ -n "$CODEX_MODEL" ]] && c_args+=(-m "$CODEX_MODEL")
-  [[ -n "$CODEX_REASONING_EFFORT" ]] && c_args+=(-c "model_reasoning_effort=\"${CODEX_REASONING_EFFORT}\"")
-  c_args+=(-)
-
   local c_ok=0
   local c_exec_ok=0
-  if [[ "$FINAL_GATE_ENGINE" == "agy" ]]; then
-    if global_run_with_agent_slot "final-gate-conflict#pr-${pr_num}" run_agy_structured_exec "$resolve_wt" "$triage_prompt" "$triage_schema" "$triage_decision" "$triage_events" \
-      "${triage_events%.jsonl}.agy.log" "$CONFLICT_RESOLVE_TIMEOUT" "$AGY_MODEL" "$AGY_EFFORT" "accept-edits" "1" "1" ""; then
-      c_exec_ok=1
-    fi
-  else
-    local _fg_c_tmux_dir="" _fg_c_guarded_path=""
-    _fg_c_tmux_dir="$(mktemp -d "${TMPDIR:-/tmp}/gongcao-fg-tmux.XXXXXX")"
-    chmod 700 "$_fg_c_tmux_dir" 2>/dev/null || true
-    _fg_c_guarded_path="$(gongcao_prepare_agent_tmux_guard "$_fg_c_tmux_dir")"
-    if global_run_with_agent_slot "final-gate-conflict#pr-${pr_num}" "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CONFLICT_RESOLVE_TIMEOUT" env -u TMUX -u TMUX_PANE "PATH=${_fg_c_guarded_path}" "TMUX_TMPDIR=${_fg_c_tmux_dir}" "${CODEX_CMD[@]}" "${c_args[@]}" < "$triage_prompt" > "$triage_events"; then
-      c_exec_ok=1
-    fi
-    gongcao_cleanup_agent_tmux_guard "$_fg_c_tmux_dir"
+  if global_run_with_agent_slot "final-gate-conflict#pr-${pr_num}" run_structured_exec_with_fallback \
+    "$FINAL_GATE_ENGINE" "$ACTIVE_MODEL" "$ACTIVE_EFFORT" "$FINAL_GATE_FALLBACK_CHAIN_RESOLVED" \
+    "$resolve_wt" "$triage_prompt" "$triage_schema" "$triage_decision" "$triage_events" \
+    "${triage_events%.jsonl}.agy.log" "$CONFLICT_RESOLVE_TIMEOUT" \
+    "accept-edits" "1" "1" "workspace-write" ""; then
+    c_exec_ok=1
   fi
   if (( c_exec_ok == 1 )); then
     if [[ -s "$triage_decision" ]] && "$JQ_BIN" -e '.action == "resolved" or .action == "requeue_dev" or .action == "blocked"' "$triage_decision" >/dev/null 2>&1; then
@@ -920,6 +901,8 @@ render_final_gate_markdown() {
   local evidence_url="$7"
   local eff_method="$8"
   local cycle_round="${9:-$round}"
+  local eff_engine="${10:-$FINAL_GATE_ENGINE}" eff_model="${11:-$ACTIVE_MODEL}" eff_effort="${12-$ACTIVE_EFFORT}" eff_engine_name="" eff_model_label=""
+  eff_engine_name="$(format_engine_display_name "$eff_engine")"; eff_model_label="$(format_engine_model_label "$eff_engine" "$eff_model" "$eff_effort")"
   local now_ts
   now_ts="$("$DATE_BIN" --iso-8601=seconds)"
 
@@ -934,8 +917,8 @@ render_final_gate_markdown() {
     --arg action "$final_action" \
     --arg ev_url "${evidence_url:-(无远端证据直链)}" \
     --arg eff_method "$eff_method" \
-    --arg engine_name "$ENGINE_NAME" \
-    --arg model "${ACTIVE_MODEL:-(${FINAL_GATE_ENGINE} 默认)}${ACTIVE_EFFORT:+ (${ACTIVE_EFFORT})}" \
+    --arg engine_name "$eff_engine_name" \
+    --arg model "$eff_model_label" \
     --arg now "$now_ts" \
     '
     def esc: tostring | gsub("\n"; " ") | gsub("\\|"; "\\|");
@@ -1615,9 +1598,7 @@ ACTIVITY_LOG="${STATE_ROOT}/activity.log"
 while true; do
   (( ONCE == 0 )) && auto_reload_check_and_exec "final-gate-loop.sh" "${AUTO_RELOAD_ORIG_ARGS[@]}"
 
-  _fg_profile_dir="${AGY_PROFILE_DIR:-}"
-  [[ "$FINAL_GATE_ENGINE" == "codex" ]] && _fg_profile_dir="${CODEX_PROFILE_DIR:-}"
-  _q_reset_epoch="$(global_quota_get_reset_epoch "$FINAL_GATE_ENGINE" "$_fg_profile_dir")"
+  _q_reset_epoch="$(fallback_chain_min_cooldown_epoch "$FINAL_GATE_ENGINE" "$FINAL_GATE_FALLBACK_CHAIN_RESOLVED")"
   if [[ "$_q_reset_epoch" =~ ^[0-9]+$ ]] && (( _q_reset_epoch > 0 )); then
     _q_now="$("$DATE_BIN" '+%s')"
     _q_rem=$(( _q_reset_epoch - _q_now ))
@@ -2270,45 +2251,20 @@ ${pr_diff_snippet:-"(空 diff)"}
 6. 最终输出必须严格符合 JSON Schema。
 EOF
 
-  codex_args=(
-    exec
-    -c 'approval_policy="never"'
-    -s "$CODEX_SANDBOX"
-    -C "$final_wt"
-    --output-schema "$schema_file"
-    -o "$decision_file"
-    --json
-    --color never
-  )
-  if [[ -n "$CODEX_MODEL" ]]; then
-    codex_args+=(-m "$CODEX_MODEL")
-  fi
-  if [[ -n "$CODEX_REASONING_EFFORT" ]]; then
-    codex_args+=(-c "model_reasoning_effort=\"${CODEX_REASONING_EFFORT}\"")
-  fi
-  codex_args+=(-)
-
   codex_ok=0
   codex_rc=0
   final_exec_ok=0
-  if [[ "$FINAL_GATE_ENGINE" == "agy" ]]; then
-    if global_run_with_agent_slot "final-gate#pr-${pr_num}" run_agy_structured_exec "$final_wt" "$prompt_file" "$schema_file" "$decision_file" "$events_file" \
-      "${final_dir}/agy-cli-${run_ts}.log" "$CODEX_TIMEOUT" "$AGY_MODEL" "$AGY_EFFORT" "auto" "1" "1" ""; then
-      final_exec_ok=1
-    else
-      codex_rc=$?
-    fi
+  if global_run_with_agent_slot "final-gate#pr-${pr_num}" run_structured_exec_with_fallback \
+    "$FINAL_GATE_ENGINE" "$ACTIVE_MODEL" "$ACTIVE_EFFORT" "$FINAL_GATE_FALLBACK_CHAIN_RESOLVED" \
+    "$final_wt" "$prompt_file" "$schema_file" "$decision_file" "$events_file" \
+    "${final_dir}/agy-cli-${run_ts}.log" "$CODEX_TIMEOUT" \
+    "auto" "1" "1" "$CODEX_SANDBOX" ""; then
+    final_exec_ok=1
   else
-    _fg_tmux_dir="$(mktemp -d "${TMPDIR:-/tmp}/gongcao-fg-tmux.XXXXXX")"
-    chmod 700 "$_fg_tmux_dir" 2>/dev/null || true
-    _fg_guarded_path="$(gongcao_prepare_agent_tmux_guard "$_fg_tmux_dir")"
-    if global_run_with_agent_slot "final-gate#pr-${pr_num}" "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$CODEX_TIMEOUT" env -u TMUX -u TMUX_PANE "PATH=${_fg_guarded_path}" "TMUX_TMPDIR=${_fg_tmux_dir}" "${CODEX_CMD[@]}" "${codex_args[@]}" < "$prompt_file" > "$events_file"; then
-      final_exec_ok=1
-    else
-      codex_rc=$?
-    fi
-    gongcao_cleanup_agent_tmux_guard "$_fg_tmux_dir"
+    codex_rc=$?
   fi
+  actual_engine="${LAST_EXEC_ENGINE:-$FINAL_GATE_ENGINE}"; actual_model="${LAST_EXEC_MODEL:-$ACTIVE_MODEL}"; actual_effort="${LAST_EXEC_EFFORT:-$ACTIVE_EFFORT}"
+  actual_engine_name="$(format_engine_display_name "$actual_engine")"; actual_model_label="$(format_engine_model_label "$actual_engine" "$actual_model" "$actual_effort")"
   if (( final_exec_ok == 1 )); then
     if [[ -s "$decision_file" ]] && "$JQ_BIN" -e '.verdict == "merge" or .verdict == "require_e2e" or .verdict == "request_changes" or .verdict == "blocked"' "$decision_file" >/dev/null 2>&1; then
       codex_ok=1
@@ -2316,12 +2272,15 @@ EOF
   fi
 
   if (( codex_ok == 0 )); then
-    if (( codex_rc == 124 )); then
+    if (( ${LAST_EXEC_QUOTA_EXHAUSTED:-0} == 1 )); then
+      printf '[%s] 警告：PR #%s 终审降级链全部层级触发配额/限流或冷却中（已登记冷却 %ss，日志：%s），稍后重试...\n' \
+        "$("$DATE_BIN" '+%F %T')" "$pr_num" "${LAST_EXEC_QUOTA_WAIT_SEC:-$POLL_INTERVAL}" "$events_file" >&2
+    elif (( codex_rc == 124 )); then
       printf '[%s] 警告：%s 终审 PR #%s 超时（上限 %s，日志：%s），%ss 后重试...\n' \
-        "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "$CODEX_TIMEOUT" "$events_file" "$POLL_INTERVAL" >&2
+        "$("$DATE_BIN" '+%F %T')" "$actual_engine_name" "$pr_num" "$CODEX_TIMEOUT" "$events_file" "$POLL_INTERVAL" >&2
     else
       printf '[%s] 警告：%s 终审 PR #%s 执行异常或输出不符合 Schema（exit=%d，日志：%s），%ss 后重试...\n' \
-        "$("$DATE_BIN" '+%F %T')" "$ENGINE_NAME" "$pr_num" "$codex_rc" "$events_file" "$POLL_INTERVAL" >&2
+        "$("$DATE_BIN" '+%F %T')" "$actual_engine_name" "$pr_num" "$codex_rc" "$events_file" "$POLL_INTERVAL" >&2
     fi
     loop_finish_or_sleep "$POLL_INTERVAL" "$ONCE_IDLE_EXIT_CODE"
     continue
@@ -2726,7 +2685,7 @@ EOF
     fi
   fi
 
-  final_md="$(render_final_gate_markdown "$decision_file" "$pr_num" "$issue_num" "$head_sha" "$current_round" "$final_action" "$ev_web_url" "$effective_merge_method" "$cycle_round")${extra_notice}"
+  final_md="$(render_final_gate_markdown "$decision_file" "$pr_num" "$issue_num" "$head_sha" "$current_round" "$final_action" "$ev_web_url" "$effective_merge_method" "$cycle_round" "$actual_engine" "$actual_model" "$actual_effort")${extra_notice}"
   printf '%s\n' "$final_md" > "$comment_file"
 
   # 写回 PR 终审评论与状态
@@ -2769,8 +2728,9 @@ EOF
     --arg head_sha "$head_sha" \
     --arg evidence_url "$ev_web_url" \
     --arg evidence_tested_sha "$ev_tested_sha" \
-    --arg model "$ACTIVE_MODEL" \
-    --arg reasoning_effort "$ACTIVE_EFFORT" \
+    --arg engine "$actual_engine" \
+    --arg model "$actual_model_label" \
+    --arg reasoning_effort "$actual_effort" \
     --argjson round "$current_round" \
     --argjson cycle_round "$cycle_round" \
     --argjson consecutive_rejections "$new_consecutive_rejections" \
@@ -2790,6 +2750,7 @@ EOF
       head_sha: $head_sha,
       evidence_url: $evidence_url,
       evidence_tested_sha: $evidence_tested_sha,
+      engine: $engine,
       model: $model,
       reasoning_effort: $reasoning_effort,
       round: $round,
@@ -2810,14 +2771,15 @@ EOF
   end_ts="$("$DATE_BIN" '+%F %T')"
   printf '\n============================================================\n'
   printf '[%s] [DONE] PR #%s %s 终审合入完成 (本周期第 %d/%d 轮, 累计第 %d/%d 轮, 耗时 %ds)\n' \
-    "$end_ts" "$pr_num" "$ENGINE_NAME" "$cycle_round" "$MAX_FINAL_ROUNDS" "$current_round" "$MAX_TOTAL_FINAL_ROUNDS" "$total_elapsed"
+    "$end_ts" "$pr_num" "$actual_engine_name" "$cycle_round" "$MAX_FINAL_ROUNDS" "$current_round" "$MAX_TOTAL_FINAL_ROUNDS" "$total_elapsed"
+  printf '  终审模型 : %s\n' "$actual_model_label"
   printf '  终审结果 : %s -> %s (merge_method=%s)\n' "$verdict" "$final_action" "$effective_merge_method"
   printf '  关联Issue: #%s | Commit: %s\n' "${issue_num:-?}" "${head_sha:0:10}"
   [[ -n "$ev_web_url" ]] && printf '  QA 证据  : %s\n' "$ev_web_url"
   printf '  终审报告 : %s\n' "$comment_file"
   printf '============================================================\n\n'
-  printf '[%s] [codex-final-gate] PR #%s (Issue #%s, r%d) -> %s (%s, %ds)\n' \
-    "$end_ts" "$pr_num" "${issue_num:-?}" "$current_round" "$verdict" "$final_action" "$total_elapsed" >> "$ACTIVITY_LOG"
+  printf '[%s] [codex-final-gate] PR #%s (Issue #%s, r%d) -> %s (%s, %ds) [model=%s]\n' \
+    "$end_ts" "$pr_num" "${issue_num:-?}" "$current_round" "$verdict" "$final_action" "$total_elapsed" "$actual_model_label" >> "$ACTIVITY_LOG"
 
   loop_finish_or_sleep 5 0
 done
